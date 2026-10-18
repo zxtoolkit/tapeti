@@ -155,6 +155,7 @@ fn from_decoded(path: &Path, d: Decoded, audio: bool) -> Decode {
                 | Found::TrackedBaseline
                 | Found::FromChannel { .. }
                 | Found::BothChannels { .. }
+                | Found::FadeSlicer { .. }
                 | Found::StrayZero { .. }
                 | Found::MergedSync { .. } => NoteClass::Info,
             },
