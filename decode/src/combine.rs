@@ -252,10 +252,9 @@ const POSITION_TOL: f64 = 1000.0;
 ///
 /// Nothing a donor failed to read enters. The block before a block put in plays its pause up
 /// to where that block starts, and what a donor said of the block (its sync, its band, its
-/// leader, a stray zero, a partial last byte, asymmetric halves, that it is raw signal) comes with
-/// it. Donors are
-/// asked in order, each block by block against `base` as merged so far; each block placed is
-/// reported ([`Finding::FromChannel`], [`Finding::FromBaseline`], or [`Finding::BothChannels`] where
+/// leader, a stray zero, a partial last byte, asymmetric halves, drag, that it is raw signal)
+/// comes with it. Donors are asked in order, each block by block against `base` as merged so
+/// far; each block placed is reported ([`Finding::FromChannel`], [`Finding::FromBaseline`], or [`Finding::BothChannels`] where
 /// readings alike decided).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     if donors.is_empty() {
@@ -409,6 +408,7 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
                 | Finding::StrayZero { .. }
                 | Finding::PartialFinalByte { .. }
                 | Finding::Asymmetric { .. }
+                | Finding::Drag { .. }
         );
         if said && f.block() == Some(j) {
             let mut f = f.clone();

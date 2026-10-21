@@ -326,6 +326,10 @@ pub enum Finding {
     /// ([`crate::framing::ASYMMETRIC_HALVES`]). A reading of the block through fewer ranks above it
     /// ([`crate::combine::merge`]).
     Asymmetric { block: usize, bits: usize },
+    /// The tape slowed inside the block past the speed its pilot measured, as drag in the
+    /// transport holds it back, and the block was read again at the speed of the bits before
+    /// each pair, where its checksum holds ([`crate::framing::SPEED_BITS`]).
+    Drag { block: usize },
 }
 
 impl Finding {
@@ -352,6 +356,7 @@ impl Finding {
             | Finding::Overrun { block }
             | Finding::Voted { block, .. }
             | Finding::Asymmetric { block, .. }
+            | Finding::Drag { block }
             | Finding::Lost { block: Some(block), .. } => Some(block),
             Finding::Lost { block: None, .. }
             | Finding::LeadIn { .. }
@@ -381,7 +386,8 @@ impl Finding {
             | Finding::StrayZero { .. }
             | Finding::MergedSync { .. }
             | Finding::Voted { .. }
-            | Finding::Asymmetric { .. } => false,
+            | Finding::Asymmetric { .. }
+            | Finding::Drag { .. } => false,
         }
     }
 
@@ -469,6 +475,9 @@ impl Finding {
                 "{bits} of its bits {} read from two half-waves that differ as no saver writes them: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
                 if bits == 1 { "is" } else { "are" }
             ),
+            Finding::Drag { .. } => {
+                "The tape slows inside the block, as drag in the transport holds it back; its bits were read at the speed of the bits before each one, and the checksum holds.".into()
+            }
             Finding::ShortLeader { .. } => {
                 "The pilot tone in front is too short for a Spectrum to load the block, cut or broken by a dropout; it was read from what is left, a header its fields prove or the block a header asked for.".into()
             }
@@ -1111,6 +1120,9 @@ fn decode_pulses_from(
         }
         if b.asymmetric > 0 {
             out.findings.push(Finding::Asymmetric { block: index, bits: b.asymmetric });
+        }
+        if b.drag {
+            out.findings.push(Finding::Drag { block: index });
         }
         if b.short {
             let expected = expected.unwrap_or(0);
