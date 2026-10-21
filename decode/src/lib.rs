@@ -4,7 +4,7 @@
 //! Tape recordings to `tapeti-core` blocks. No I/O, and no dependency but `tapeti-core`.
 
 pub mod capture;
-pub mod channels;
+pub mod combine;
 pub mod entry;
 pub mod fallback;
 pub mod framing;
