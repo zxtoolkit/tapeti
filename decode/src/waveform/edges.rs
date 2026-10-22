@@ -210,7 +210,7 @@ pub fn detect_on<I: Iterator<Item = f32>>(
     baseline: Baseline,
 ) -> Result<Vec<Edge>, FilterError> {
     let stats = measure(&samples, rate_hz, filter)?;
-    edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak)
+    edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak, None)
 }
 
 /// The pulses of a recording at `rate_hz` on the zero line, each marked quiet where it never
@@ -233,7 +233,7 @@ pub fn detect_pulses<I: Iterator<Item = f32>>(
 ///
 /// The pulses are cut as [`detect_pulses`] cuts them. The recording's statistics are measured
 /// once, and one baseline's pulses are let go before the next is walked. `samples` is called
-/// once, and twice more for each baseline walked.
+/// once, then twice more for the zero line and once more for the tracked baseline.
 pub fn detect_pulses_each<I: Iterator<Item = f32>, T>(
     samples: impl Fn() -> I,
     rate_hz: u32,
@@ -244,14 +244,11 @@ pub fn detect_pulses_each<I: Iterator<Item = f32>, T>(
     let stats = measure(&samples, rate_hz, filter)?;
     let mut out = Vec::with_capacity(baselines.len());
     for &baseline in baselines {
-        let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak)?;
+        let mut about = (baseline == Baseline::Tracked).then(Vec::new);
+        let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak, about.as_mut())?;
         let mut pulses = pulses(&edges, rate_hz, stats.samples);
         drop(edges);
-        // Measured on the zero line for either: where a pulse is quiet the tracked baseline is the
-        // noise's own midpoint, about zero.
-        if let Some(floor) = stats.noise {
-            mark_quiet(&mut pulses, condition(samples(), rate_hz, filter)?, rate_hz, floor);
-        }
+        mark_quiet_on(&mut pulses, &samples, rate_hz, filter, &stats, about)?;
         match each(baseline, pulses) {
             ControlFlow::Continue(t) => out.push(t),
             ControlFlow::Break(t) => {
@@ -264,7 +261,7 @@ pub fn detect_pulses_each<I: Iterator<Item = f32>, T>(
 }
 
 /// The pulses of a recording at `rate_hz` on `baseline`, cut by `slicer`, each marked quiet as
-/// [`detect_pulses`] marks them. `samples` is called three times.
+/// [`detect_pulses`] marks them. `samples` is called three times, twice for the tracked baseline.
 pub fn detect_pulses_sliced<I: Iterator<Item = f32>>(
     samples: impl Fn() -> I,
     rate_hz: u32,
@@ -273,12 +270,47 @@ pub fn detect_pulses_sliced<I: Iterator<Item = f32>>(
     slicer: Slicer,
 ) -> Result<Vec<Pulse>, FilterError> {
     let stats = measure(&samples, rate_hz, filter)?;
-    let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, slicer)?;
+    let mut about = (baseline == Baseline::Tracked).then(Vec::new);
+    let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, slicer, about.as_mut())?;
     let mut pulses = pulses(&edges, rate_hz, stats.samples);
-    if let Some(floor) = stats.noise {
-        mark_quiet(&mut pulses, condition(samples(), rate_hz, filter)?, rate_hz, floor);
-    }
+    mark_quiet_on(&mut pulses, &samples, rate_hz, filter, &stats, about)?;
     Ok(pulses)
+}
+
+/// Marks quiet each of `pulses` that never rises over the noise floor of the signal its baseline
+/// cuts ([`mark_quiet`]): the samples about the tracked baseline the edge pass walked (`about`, kept by
+/// [`edges_on`]), or the zero line's, conditioned again, where there are none.
+///
+/// On the zero line that is the recording's noise floor. The tracked baseline follows a wander the zero
+/// line keeps, and a noise floor measured about zero holds the wander: a dull tape's small
+/// lobes, riding on it, fall under it, half of the tracked baseline's pulses and more under a wander of
+/// 0.4 of the tape's level. So on the tracked baseline the noise floor is measured over the envelope of the
+/// signal about it instead, with the pulses held to it there; the reference level and the
+/// minimum levels stay the recording's.
+fn mark_quiet_on<I: Iterator<Item = f32>>(
+    pulses: &mut [Pulse],
+    samples: &impl Fn() -> I,
+    rate_hz: u32,
+    filter: Filter,
+    stats: &Stats,
+    about: Option<Vec<f32>>,
+) -> Result<(), FilterError> {
+    let (Some(peak), Some(floor)) = (stats.peak, stats.noise) else { return Ok(()) };
+    match about {
+        None => mark_quiet(pulses, condition(samples(), rate_hz, filter)?, rate_hz, floor),
+        Some(about) => {
+            let mut env = Vec::new();
+            walk(about.iter().copied(), stats.half_win, None, 0, |i, e, _| {
+                if i.is_multiple_of(stats.stride) {
+                    env.push(e);
+                }
+            });
+            if let Some(floor) = noise_floor(&env, &stats.moved, stats.per_sec, peak) {
+                mark_quiet(pulses, about.into_iter(), rate_hz, floor);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the detector measures over the whole recording before it looks for edges.
@@ -294,6 +326,11 @@ struct Stats {
     noise: Option<f32>,
     /// How many samples it holds.
     samples: usize,
+    /// Every how many samples the envelope's statistics read it, how many such reads a second
+    /// holds, and for each read whether the samples moved inside it and into it.
+    stride: usize,
+    per_sec: usize,
+    moved: Vec<(bool, bool)>,
 }
 
 fn measure<I: Iterator<Item = f32>>(
@@ -322,16 +359,37 @@ fn measure<I: Iterator<Item = f32>>(
     if peak <= 0.0 {
         let min_levels = MinLevels { blk: 1, v: vec![0.0] };
         let fade_min_levels = MinLevels { blk: 1, v: vec![0.0] };
-        return Ok(Stats { half_win, peak: None, min_levels, fade_min_levels, noise: None, samples: count });
+        return Ok(Stats {
+            half_win,
+            peak: None,
+            min_levels,
+            fade_min_levels,
+            noise: None,
+            samples: count,
+            stride,
+            per_sec,
+            moved,
+        });
     }
     let mark = quiet_level(&sorted, &env, &moved, per_sec, peak);
     let min_levels = MinLevels::local(&env, per_sec, stride, peak, mark, Slicer::Peak);
     let fade_min_levels = MinLevels::local(&env, per_sec, stride, peak, mark, Slicer::Fade);
     let noise = noise_floor(&env, &moved, per_sec, peak);
-    Ok(Stats { half_win, peak: Some(peak), min_levels, fade_min_levels, noise, samples: count })
+    Ok(Stats {
+        half_win,
+        peak: Some(peak),
+        min_levels,
+        fade_min_levels,
+        noise,
+        samples: count,
+        stride,
+        per_sec,
+        moved,
+    })
 }
 
-/// The edges of the recording on `baseline`, at `band`.
+/// The edges of the recording on `baseline`, by `slicer`. On the tracked baseline `about`, if given, keeps the
+/// samples about it as they are walked, so they are not made again to be marked quiet.
 fn edges_on<I: Iterator<Item = f32>>(
     samples: &impl Fn() -> I,
     rate_hz: u32,
@@ -339,6 +397,7 @@ fn edges_on<I: Iterator<Item = f32>>(
     stats: &Stats,
     baseline: Baseline,
     slicer: Slicer,
+    about: Option<&mut Vec<f32>>,
 ) -> Result<Vec<Edge>, FilterError> {
     let Some(peak) = stats.peak else { return Ok(Vec::new()) };
     let conditioned = condition(samples(), rate_hz, filter)?;
@@ -348,13 +407,16 @@ fn edges_on<I: Iterator<Item = f32>>(
     };
     Ok(match baseline {
         Baseline::Zero => find_edges(conditioned, rate_hz, filter, stats, slicer),
-        Baseline::Tracked => find_edges(
-            BaselineTracker::new(conditioned, rate_hz, peak, min_levels),
-            rate_hz,
-            filter,
-            stats,
-            slicer,
-        ),
+        Baseline::Tracked => {
+            let tracked = BaselineTracker::new(conditioned, rate_hz, peak, min_levels);
+            match about {
+                Some(kept) => {
+                    kept.reserve(stats.samples);
+                    find_edges(tracked.inspect(|&x| kept.push(x)), rate_hz, filter, stats, slicer)
+                }
+                None => find_edges(tracked, rate_hz, filter, stats, slicer),
+            }
+        }
     })
 }
 
