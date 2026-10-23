@@ -200,20 +200,27 @@ start they are restored to their panes, still marked as unsaved, and a message s
 
 ## Building from source
 
-1. Install a Rust toolchain from [rustup](https://rustup.rs) and Node 22 or newer. On macOS, install
-   the Xcode command line tools. On Linux, install `libasound2-dev` and `libxkbcommon-dev`.
-2. For the browser build, add the wasm target: `rustup target add wasm32-unknown-unknown`.
-3. Clone the repository and run `npm ci --prefix web` in it.
-4. Build what you want:
+The desktop app needs a Rust toolchain from [rustup](https://rustup.rs). On macOS, install the Xcode
+command line tools. On Linux, install `libasound2-dev` and `libxkbcommon-dev`.
 
 ```sh
-npm run desktop     # desktop app, into desktop/dist/ (Tapeti.app on macOS)
+cargo run --release              # build and start the desktop app
+cargo build --release            # the binary, in target/release/
+cargo test                       # every crate's tests
+cargo xtask bundle               # Tapeti.app on macOS, into desktop/dist/
+cargo xtask package              # the release installers, into desktop/dist/
+```
+
+`cargo xtask package` writes `.dmg` and `.zip` on macOS (`--universal` for both architectures),
+`.AppImage` and `.tar.gz` on Linux, `.msi` and portable `.exe` on Windows.
+
+The browser app also needs Node 22 or newer and the wasm target
+(`rustup target add wasm32-unknown-unknown`). Run `npm ci --prefix web` once, then:
+
+```sh
 npm run dev         # browser app at http://localhost:5173
 npm run build       # browser app as a static site, into web/dist/
 ```
-
-`npm run desktop:package` also builds the release installers (`.dmg` and `.zip`, `.AppImage` and
-`.tar.gz`, `.msi` and portable `.exe`) into `desktop/dist/`.
 
 ## Credits
 

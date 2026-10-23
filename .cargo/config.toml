@@ -1,0 +1,3 @@
+# `cargo xtask …`: the packaging steps Cargo has no command for (xtask/).
+[alias]
+xtask = "run --quiet --package xtask --"

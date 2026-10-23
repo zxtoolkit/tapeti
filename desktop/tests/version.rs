@@ -4,7 +4,7 @@
 //! One version number across the repo: this crate's `CARGO_PKG_VERSION`.
 //!
 //! `CARGO_PKG_VERSION` is what ships: the About dialog, the macOS About panel, the
-//! first line of a crash log, and what `scripts/build-desktop.mjs` names a dmg, an
+//! first line of a crash log, and what `cargo xtask package` names a dmg, an
 //! msi and an AppImage after. `core/Cargo.toml`, `decode/Cargo.toml` and `package.json`
 //! carry the same number, but nothing that ships reads them, so only this test catches them
 //! drifting.

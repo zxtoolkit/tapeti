@@ -23,7 +23,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - run: npm ci --prefix web
       - run: npm run headers -- --check
-      - run: npm run core:test
+      - run: cargo test -p tapeti-core
       # The decoder is not in the web bundle yet; this keeps it building for the browser.
       - run: cargo build -p tapeti-decode --target wasm32-unknown-unknown --profile wasm
       - run: npm run typecheck
@@ -61,7 +61,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
-      # The whole workspace: the core's tests run here too, on all three platforms.
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # The whole workspace: the core's tests run here too, on all three platforms, and
+      # `--workspace` takes in xtask/, which the root's default members leave out.
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace

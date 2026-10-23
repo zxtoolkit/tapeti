@@ -1,7 +1,11 @@
 # One workspace for the three crates: one lock file, one target directory, one `cargo test`.
 # The build profiles live here because cargo reads them from the workspace root only.
+# `cargo run` and `cargo build` at the root are the desktop app's; xtask/ is the packaging
+# (`cargo xtask bundle`, `cargo xtask package`), left out of the defaults so that `cargo run`
+# has one binary to pick.
 [workspace]
-members = ["core", "decode", "desktop"]
+members = ["core", "decode", "desktop", "xtask"]
+default-members = ["core", "decode", "desktop"]
 resolver = "2"
 
 # The desktop binary. `strip = "debuginfo"` rather than `true`: the symbol table is what

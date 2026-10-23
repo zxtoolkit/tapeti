@@ -1,0 +1,9 @@
+[package]
+name = "xtask"
+description = "Bundles and packages the desktop app: `cargo xtask bundle`, `cargo xtask package`"
+license = "GPL-2.0-or-later"
+edition = "2021"
+publish = false
+
+# No dependencies: everything it does is files and the platform's own tools.
+[dependencies]
