@@ -108,6 +108,7 @@ fn trailing_number(s: &str) -> Option<f64> {
 /// The program between `start` and `end` of `data`, one entry per line.
 pub fn basic_source(data: &[u8], start: usize, end: usize, opts: SourceOptions) -> Vec<SourceLine> {
     let end = end.min(data.len());
+    let keywords = keywords(opts);
     let mut lines = Vec::new();
     let mut p = start;
     while p + 4 <= end {
@@ -117,7 +118,7 @@ pub fn basic_source(data: &[u8], start: usize, end: usize, opts: SourceOptions) 
         }
         let length = usize::from(data[p + 2]) | usize::from(data[p + 3]) << 8;
         let body_end = end.min(p + 4 + length);
-        let text = format!("{number:>4} {}", line_source(&data[p + 4..body_end], opts));
+        let text = format!("{number:>4} {}", line_source(&data[p + 4..body_end], &keywords, opts));
         lines.push(SourceLine { text: text.trim_end().to_string(), offset: p, len: body_end - p });
         p = body_end;
         if length == 0 {
@@ -133,8 +134,12 @@ pub fn basic_source_text(data: &[u8], start: usize, end: usize, opts: SourceOpti
     lines.join("\n")
 }
 
-fn line_source(body: &[u8], opts: SourceOptions) -> String {
+fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> String {
     let mut out = String::new();
+    // Where the letters of names are, which the tokeniser could take for a keyword.
+    let mut letters = Vec::new();
+    // Nothing but spaces so far.
+    let mut leading = true;
     // Text since the last keyword, which is where a number's digits are.
     let mut run = String::new();
     let mut after_token = true;
@@ -155,6 +160,7 @@ fn line_source(body: &[u8], opts: SourceOptions) -> String {
         if c == 0x0d {
             break;
         }
+        leading = leading && c == b' ';
         // A 0E with fewer than five bytes behind it is no number: it goes out as the byte it is.
         if c == 0x0e && !in_string && !in_rem && q + 5 <= body.len() {
             let v = decode_number(body, q);
@@ -211,9 +217,19 @@ fn line_source(body: &[u8], opts: SourceOptions) -> String {
                 in_string = !in_string && !in_rem;
                 out.push('"');
             }
+            // The text starts after the line number's space, and the tokeniser trims what
+            // comes before the first keyword, so a space the program starts with is spelt out.
+            b' ' if leading => {
+                out.push_str("{20}");
+                after_token = true;
+                continue;
+            }
             // An opening brace starts an escape, so it cannot stand for itself.
             0x20..=0x7e if c != b'{' => {
                 let plain = !in_string && !in_rem;
+                if plain && c.is_ascii_alphabetic() {
+                    letters.push(out.len());
+                }
                 if plain && number.is_none() && !in_name && (c.is_ascii_digit() || c == b'.') {
                     let len = number_len(&body[q - 1..], after_bin);
                     let hidden = body.get(q - 1 + len) == Some(&0x0e) && q + len + 4 <= body.len();
@@ -241,6 +257,7 @@ fn line_source(body: &[u8], opts: SourceOptions) -> String {
         run.clear();
         in_name = false;
     }
+    let mut out = keep_names(out, &letters, keywords, opts.any_case);
     // A space that ends the line would be trimmed off the text: spell it out.
     // The space a keyword brings along is the listing's, not the program's, and may go.
     if !after_token && out.ends_with(' ') {
@@ -291,6 +308,64 @@ fn keywords(opts: SourceOptions) -> Vec<(String, u8)> {
     all
 }
 
+/// The keyword the tokeniser reads at `at`, and how many characters it takes.
+/// `prev_is_letter` is whether a letter comes before it.
+fn keyword_at(
+    src: &[char],
+    at: usize,
+    prev_is_letter: bool,
+    keywords: &[(String, u8)],
+    any_case: bool,
+) -> Option<(usize, u8)> {
+    let rest = &src[at..];
+    for (name, token) in keywords {
+        let len = name.chars().count();
+        if rest.len() < len {
+            continue;
+        }
+        let matches =
+            name.chars().zip(rest).all(|(k, c)| if any_case { k.eq_ignore_ascii_case(c) } else { k == *c });
+        if !matches {
+            continue;
+        }
+        // A word, not part of one: SCORE holds no OR, INTO no INT.
+        let wordy_start = name.starts_with(|c: char| c.is_ascii_alphabetic());
+        let wordy_end = name.ends_with(|c: char| c.is_ascii_alphabetic());
+        if wordy_start && prev_is_letter {
+            continue;
+        }
+        if wordy_end && rest.get(len).is_some_and(char::is_ascii_alphabetic) {
+            continue;
+        }
+        return Some((len, *token));
+    }
+    None
+}
+
+/// `text` with the first letter of every name the tokeniser would read as a
+/// keyword (`LET IN=1`, `GO SUB CLS`) spelt as its byte, `{49}N`, which no keyword
+/// starts with. `letters` are the byte offsets of the names' letters.
+fn keep_names(text: String, letters: &[usize], keywords: &[(String, u8)], any_case: bool) -> String {
+    if letters.is_empty() {
+        return text;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut next = letters.iter().peekable();
+    for (i, (offset, c)) in text.char_indices().enumerate() {
+        let letter = next.next_if(|o| **o == offset).is_some();
+        // After an escape the tokeniser has a brace behind it, not a letter: SIN
+        // spelt {53}IN would still hold IN.
+        let after_letter = out.ends_with(|p: char| p.is_ascii_alphabetic());
+        if letter && !after_letter && keyword_at(&chars, i, false, keywords, any_case).is_some() {
+            out.push_str(&format!("{{{:02X}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 struct Tokeniser<'a> {
     src: Vec<char>,
     at: usize,
@@ -320,38 +395,8 @@ enum DefFn {
 
 impl Tokeniser<'_> {
     fn keyword_here(&self) -> Option<(usize, u8)> {
-        let rest = &self.src[self.at..];
         let prev_is_letter = self.at > 0 && self.src[self.at - 1].is_ascii_alphabetic();
-        for (name, token) in self.keywords {
-            let len = name.chars().count();
-            if rest.len() < len {
-                continue;
-            }
-            let matches =
-                name.chars().zip(rest).all(
-                    |(k, c)| {
-                        if self.any_case {
-                            k.eq_ignore_ascii_case(c)
-                        } else {
-                            k == *c
-                        }
-                    },
-                );
-            if !matches {
-                continue;
-            }
-            // A word, not part of one: SCORE holds no OR, INTO no INT.
-            let wordy_start = name.starts_with(|c: char| c.is_ascii_alphabetic());
-            let wordy_end = name.ends_with(|c: char| c.is_ascii_alphabetic());
-            if wordy_start && prev_is_letter {
-                continue;
-            }
-            if wordy_end && rest.get(len).is_some_and(char::is_ascii_alphabetic) {
-                continue;
-            }
-            return Some((len, *token));
-        }
-        None
+        keyword_at(&self.src, self.at, prev_is_letter, self.keywords, self.any_case)
     }
 
     fn literal(&mut self, byte: u8) {
@@ -739,6 +784,38 @@ mod tests {
         assert_eq!(again, program, "{text}");
         // and the text settles: written twice, it reads the same
         assert_eq!(basic_source_text(&again, 0, again.len(), OPTS), text);
+    }
+
+    /// Spaces a line starts with, and names the tokeniser would read as keywords,
+    /// which a program can hold however it was made.
+    #[test]
+    fn leading_spaces_and_names_like_keywords_come_back() {
+        let line = |n: u8, body: &[&[u8]]| {
+            let body = body.concat();
+            [vec![0, n, body.len() as u8, 0], body].concat()
+        };
+        let one = small(1);
+        let program = [
+            line(10, &[b"   \xfa1", &one, b"\xcb\xe2\x0d"]), // IF 1 THEN STOP
+            line(20, &[b"\xf1IN=1", &one, b"\x0d"]),         // LET, then I and N
+            line(30, &[b"\xedCLS\x0d"]),                     // GO SUB, then C, L and S
+            line(40, &[b"\xf1SIN=1", &one, b"\x0d"]),
+            line(50, &[b"\xebi=GO\xcc1", &one, b"\x0d"]), // GO, then the TO token
+            line(60, &[b"\xf1in=1", &one, b"\x0d"]),
+        ];
+        let program = program.concat();
+        for opts in [OPTS, SourceOptions { any_case: true, ..OPTS }] {
+            let text = basic_source_text(&program, 0, program.len(), opts);
+            for want in
+                ["  10 {20}{20}{20}IF 1", "LET {49}N=1", "GO SUB {43}LS", "LET {53}{49}N", "i={47}O TO 1"]
+            {
+                assert!(text.contains(want), "{want} in {text}");
+            }
+            // A lower case name is a keyword only to the tokeniser that is told so.
+            assert_eq!(text.contains("LET {69}n=1"), opts.any_case, "{text}");
+            let again: Vec<u8> = text.lines().flat_map(|l| tokenise_line(l, opts).unwrap()).collect();
+            assert_eq!(again, program, "{text}");
+        }
     }
 
     #[test]
