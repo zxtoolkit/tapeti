@@ -18,19 +18,22 @@
 //! {PRINT}         a keyword as its token where it would otherwise be letters: in a
 //!                 string or after REM
 //! {=1000}         the number the line really uses, after the digits it shows
-//! {=}             digits with no number behind them at all
+//! {=7D 4C CC CC CD}  the same as its five bytes, where no decimal gives them
+//! {=}             digits with no number behind them at all, or a DEF FN parameter
 //! {(C)}           the copyright sign (or the character itself, as with the pound)
 //! ```
 //!
 //! A number typed outside a string gets its five byte form behind it, as the
-//! Spectrum's own editor does; so do the parameters of a DEF FN.
+//! Spectrum's own editor does and with the same rounding (`calc.rs`); so do the
+//! parameters of a DEF FN.
 //!
 //! **Lines that were not touched keep their bytes.** [`edit_basic`] tokenises only
 //! the lines whose text differs from what [`basic_source`] wrote. That keeps editing
-//! a protected loader safe: odd line lengths, numbers the ROM would round differently
+//! a protected loader safe: odd line lengths, numbers the editor would store differently
 //! and bytes no keyboard produces survive on every line left alone.
 
 use super::basic::{decode_number, format_number};
+use super::calc;
 use super::charset::{token_name, TOKENS};
 use super::syntax::check_line;
 
@@ -95,16 +98,6 @@ pub(super) fn number_len(b: &[u8], bin: bool) -> usize {
     n
 }
 
-/// The longest tail of `s` that reads as a number.
-fn trailing_number(s: &str) -> Option<f64> {
-    (0..s.len()).filter(|i| s.is_char_boundary(*i)).find_map(|i| {
-        let tail = &s[i..];
-        (tail.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
-            .then(|| tail.parse::<f64>().ok())
-            .flatten()
-    })
-}
-
 /// The program between `start` and `end` of `data`, one entry per line.
 pub fn basic_source(data: &[u8], start: usize, end: usize, opts: SourceOptions) -> Vec<SourceLine> {
     let end = end.min(data.len());
@@ -140,19 +133,26 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
     let mut letters = Vec::new();
     // Nothing but spaces so far.
     let mut leading = true;
-    // Text since the last keyword, which is where a number's digits are.
-    let mut run = String::new();
     let mut after_token = true;
     let mut in_string = false;
     let mut in_rem = false;
-    // Between DEF FN and the end of its parameters every name has a number behind it.
-    let mut in_def_fn = false;
+    // Between DEF FN's bracket and the end of its parameters every name has a number
+    // behind it, as the tokeniser sees it.
+    let mut def_fn = DefFn::No;
+    // The last thing read was a number's five bytes.
+    let mut after_cell = false;
     // After BIN the digits count in twos.
     let mut after_bin = false;
     // In a name, where digits are part of it; and what is left of a number being
     // written, with whether the program has its five bytes behind it.
     let mut in_name = false;
     let mut number: Option<(usize, bool)> = None;
+    // The digits of a number just written, whose five bytes come next, and whether
+    // they follow BIN.
+    let mut typed: Option<(&[u8], bool)> = None;
+    // The five bytes behind the last number, left for the tokeniser to work out
+    // again, and where in the text that number ends.
+    let mut implicit: Option<(usize, [u8; 5])> = None;
     let mut q = 0;
     while q < body.len() {
         let c = body[q];
@@ -163,21 +163,31 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
         leading = leading && c == b' ';
         // A 0E with fewer than five bytes behind it is no number: it goes out as the byte it is.
         if c == 0x0e && !in_string && !in_rem && q + 5 <= body.len() {
-            let v = decode_number(body, q);
-            let shown = if after_bin {
-                u16::from_str_radix(run.trim(), 2).ok().map(f64::from)
-            } else {
-                trailing_number(&run)
-            };
-            let same = shown.is_some_and(|t| (t - v).abs() <= 1e-6 * 1f64.max(v.abs()));
-            if !same && !in_def_fn {
-                out.push_str(&format!("{{={}}}", format_number(v)));
+            let bytes: [u8; 5] = body[q..q + 5].try_into().unwrap();
+            let typed_as = typed.take().and_then(|(digits, bin)| typed_number(digits, bin));
+            // What the tokeniser would write here anyway goes unsaid: the bytes its own
+            // digits make, or the nought it gives a DEF FN parameter.
+            let parameter = def_fn == DefFn::Parameters
+                && !after_cell
+                && out.ends_with(|c: char| c.is_ascii_alphabetic() || c == '$')
+                && matches!(body.get(q + 5), Some(b',' | b')'));
+            if typed_as == Some(bytes) {
+                implicit = Some((out.len(), bytes));
+            } else if !(typed_as.is_none() && parameter && bytes == [0; 5]) {
+                // Right behind digits whose bytes went unsaid, an escape would stand in
+                // for theirs, so they are said first.
+                if let Some((_, theirs)) = implicit.filter(|(at, _)| *at == out.len()) {
+                    out.push_str(&hidden_escape(theirs, None));
+                }
+                out.push_str(&hidden_escape(bytes, typed_as));
             }
             q += 5;
-            run.clear();
             after_token = false;
+            after_cell = true;
             continue;
         }
+        let bare_name = !after_cell;
+        after_cell = false;
         if let Some(name) = token_name(c, opts.basic128) {
             if in_string || in_rem {
                 out.push_str(&format!("{{{name}}}"));
@@ -189,10 +199,11 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
                 out.push(' ');
                 after_token = true;
                 in_rem = c == REM;
-                in_def_fn = c == DEF_FN;
+                if c == DEF_FN {
+                    def_fn = DefFn::Keyword;
+                }
                 after_bin = c == BIN;
                 in_name = false;
-                run.clear();
             }
             continue;
         }
@@ -234,19 +245,38 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
                     let len = number_len(&body[q - 1..], after_bin);
                     let hidden = body.get(q - 1 + len) == Some(&0x0e) && q + len + 4 <= body.len();
                     number = (len > 0).then_some((len, hidden));
+                    if hidden {
+                        typed = Some((&body[q - 1..q - 1 + len], after_bin));
+                    }
+                    // As in the tokeniser, BIN counts in twos for the number after it only.
+                    after_bin = false;
+                }
+                let in_number = number.is_some();
+                if plain {
+                    match (def_fn, c) {
+                        (DefFn::Keyword, b'(') => def_fn = DefFn::Parameters,
+                        (DefFn::Keyword, b'=') => def_fn = DefFn::No,
+                        (DefFn::Parameters, b',' | b')') => {
+                            // A parameter the program left without its five bytes says so.
+                            if bare_name && out.ends_with(|c: char| c.is_ascii_alphabetic() || c == '$') {
+                                out.push_str("{=}");
+                            }
+                            if c == b')' {
+                                def_fn = DefFn::No;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 out.push(char::from(c));
-                run.push(char::from(c));
                 if let Some((left, hidden)) = number {
                     number = (left > 1).then_some((left - 1, hidden));
                     if left == 1 && !hidden {
                         out.push_str("{=}");
                     }
                 }
-                if c == b')' {
-                    in_def_fn = false;
-                }
-                in_name = plain && (c.is_ascii_alphabetic() || (in_name && c.is_ascii_digit()));
+                // The tokeniser takes a number's letters, an exponent's e, for no name.
+                in_name = !in_number && plain && (c.is_ascii_alphabetic() || (in_name && c.is_ascii_digit()));
                 continue;
             }
             // 80 is a blank square, which as text would be a space.
@@ -254,7 +284,6 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
             0x90..=0xa4 => out.push_str(&format!("{{{}}}", char::from(b'A' + c - 0x90))),
             _ => out.push_str(&format!("{{{c:02X}}}")),
         }
-        run.clear();
         in_name = false;
     }
     let mut out = keep_names(out, &letters, keywords, opts.any_case);
@@ -267,10 +296,37 @@ fn line_source(body: &[u8], keywords: &[(String, u8)], opts: SourceOptions) -> S
     out
 }
 
+/// A number's five bytes as an escape: `{=1000}` where a decimal comes back as
+/// these very bytes, `{=7D 4C CC CC CD}` where none does, or where it would read
+/// the same as the digits in front (`typed_as`), which it then seems to repeat.
+fn hidden_escape(bytes: [u8; 5], typed_as: Option<[u8; 5]>) -> String {
+    let decimal = format_number(decode_number(&bytes, 0));
+    let repeats = typed_as.is_some_and(|t| format_number(decode_number(&t, 0)) == decimal);
+    if !repeats && decimal.parse().ok().and_then(encode_number) == Some(bytes) {
+        return format!("{{={decimal}}}");
+    }
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{{={}}}", hex.join(" "))
+}
+
 // ---- text to program -------------------------------------------------------
 
-/// A number in the Spectrum's five bytes: the short form for whole numbers up to
-/// 65535 either way, floating point otherwise. `None` when it is out of range.
+/// The five bytes the Spectrum's editor puts behind digits typed into a line: BIN's
+/// as a whole number, any other as DEC-TO-FP works them out. `None` where the ROM
+/// reports Number too big.
+fn typed_number(digits: &[u8], bin: bool) -> Option<[u8; 5]> {
+    if !bin {
+        return calc::dec_to_fp(digits);
+    }
+    let n = digits.iter().try_fold(0u16, |n, c| n.checked_mul(2)?.checked_add(u16::from(c - b'0')))?;
+    Some([0, 0, n as u8, (n >> 8) as u8, 0])
+}
+
+/// A number in the Spectrum's five bytes, rounded to the nearest.
+///
+/// The short form for whole numbers up to 65535 either way, floating point
+/// otherwise. This is for a value a `{=...}` names; digits as typed go the ROM's
+/// own way, which is not always the nearest. `None` when it is out of range.
 pub fn encode_number(v: f64) -> Option<[u8; 5]> {
     if !v.is_finite() {
         return None;
@@ -383,6 +439,10 @@ struct Tokeniser<'a> {
     after_bin: bool,
     /// `DEF FN f(`: parameters get a placeholder number each.
     def_fn: DefFn,
+    /// Where the last number's five bytes end in `out`, so they are not taken for
+    /// a parameter's name; and a `{=}` saying the parameter just read has none.
+    cell_end: usize,
+    no_cell: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,12 +463,19 @@ impl Tokeniser<'_> {
         self.out.push(byte);
         self.after_token = false;
         self.typed_space = None;
+        self.no_cell = false;
+    }
+
+    fn cell(&mut self, bytes: [u8; 5]) {
+        self.out.push(0x0e);
+        self.out.extend_from_slice(&bytes);
+        self.cell_end = self.out.len();
+        self.after_token = false;
+        self.typed_space = None;
     }
 
     fn hidden(&mut self, v: f64) -> Result<(), String> {
-        let bytes = encode_number(v).ok_or("Number too big")?;
-        self.out.push(0x0e);
-        self.out.extend_from_slice(&bytes);
+        self.cell(encode_number(v).ok_or("Number too big")?);
         Ok(())
     }
 
@@ -420,9 +487,21 @@ impl Tokeniser<'_> {
         let upper = body.trim().to_ascii_uppercase();
         let b = upper.as_bytes();
         if upper == "=" {
+            self.no_cell = true;
             return Ok(());
         }
         if let Some(number) = upper.strip_prefix('=') {
+            let bytes: Vec<&str> = number.split_whitespace().collect();
+            if bytes.len() == 5
+                && bytes.iter().all(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                let mut cell = [0; 5];
+                for (to, b) in cell.iter_mut().zip(bytes) {
+                    *to = u8::from_str_radix(b, 16).unwrap();
+                }
+                self.cell(cell);
+                return Ok(());
+            }
             let v: f64 = number.trim().parse().map_err(|_| format!("{{{body}}}: not a number"))?;
             return self.hidden(v);
         }
@@ -484,25 +563,17 @@ impl Tokeniser<'_> {
             return Ok(());
         }
         self.at += len;
-        let text: String = self.src[start..self.at].iter().collect();
-        let value = if self.after_bin {
-            if len > 16 {
-                return Err("BIN takes 16 digits at most".to_string());
-            }
-            f64::from(u16::from_str_radix(&text, 2).unwrap_or(0))
-        } else {
-            text.parse::<f64>().map_err(|_| format!("{text} is not a number"))?
-        };
-        for i in start..self.at {
-            let c = self.src[i] as u8;
+        let text: Vec<u8> = self.src[start..self.at].iter().map(|c| *c as u8).collect();
+        for &c in &text {
             self.literal(c);
         }
-        self.after_bin = false;
+        let bin = std::mem::replace(&mut self.after_bin, false);
         // {=...} right behind the digits says what the number really is.
         if self.src.get(self.at) == Some(&'{') && self.src.get(self.at + 1) == Some(&'=') {
             return Ok(());
         }
-        self.hidden(value)
+        self.cell(typed_number(&text, bin).ok_or("Number too big")?);
+        Ok(())
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -559,7 +630,8 @@ impl Tokeniser<'_> {
                     (DefFn::Keyword, '=') => self.def_fn = DefFn::No,
                     // The end of a name: a comma, or the bracket that closes the list.
                     (DefFn::Parameters, ',' | ')') => {
-                        if self.out.last().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'$') {
+                        let name = self.out.last().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'$');
+                        if name && self.out.len() != self.cell_end && !self.no_cell {
                             self.hidden(0.0)?;
                         }
                         if c == ')' {
@@ -612,6 +684,8 @@ fn tokenise_with(text: &str, keywords: &[(String, u8)], opts: SourceOptions) -> 
         in_name: false,
         after_bin: false,
         def_fn: DefFn::No,
+        cell_end: 0,
+        no_cell: false,
     };
     t.run()?;
     if t.in_string {
@@ -726,7 +800,19 @@ mod tests {
     }
 
     #[test]
-    fn floating_point_matches_the_rom_for_exact_values() {
+    fn typed_numbers_get_the_bytes_the_spectrums_editor_gives_them() {
+        // Not the nearest: .5 is a little under a half, as the ROM works it out.
+        assert_eq!(&body("10 PRINT .5")[3..9], [0x0e, 0x7f, 0x7f, 0xff, 0xff, 0xff]);
+        assert_eq!(&body("10 PRINT .1")[3..9], [0x0e, 0x7d, 0x4c, 0xcc, 0xcc, 0xcc]);
+        assert_eq!(&body("10 PRINT 1.0")[4..10], &small(1)[..]);
+        // BIN's noughts in front cost nothing; a seventeenth digit that counts is too many.
+        assert_eq!(&body("10 PRINT BIN 00000000000000001")[19..25], &small(1)[..]);
+        assert!(tokenise_line("10 PRINT BIN 10000000000000000", OPTS).is_err());
+        assert!(tokenise_line("10 PRINT 1e39", OPTS).is_err());
+    }
+
+    #[test]
+    fn a_hidden_number_is_the_nearest_floating_point() {
         assert_eq!(encode_number(0.5), Some([0x80, 0, 0, 0, 0]));
         assert_eq!(encode_number(-0.5), Some([0x80, 0x80, 0, 0, 0]));
         assert_eq!(encode_number(65536.0), Some([0x91, 0, 0, 0, 0]));
@@ -784,6 +870,43 @@ mod tests {
         assert_eq!(again, program, "{text}");
         // and the text settles: written twice, it reads the same
         assert_eq!(basic_source_text(&again, 0, again.len(), OPTS), text);
+    }
+
+    /// Whatever five bytes a program keeps behind its digits, its text says them,
+    /// so an edited line keeps them too: in decimal where that comes back exactly,
+    /// byte by byte where it does not, and not at all where the digits make them.
+    #[test]
+    fn stored_numbers_come_back_as_the_same_bytes() {
+        let line = |body: &[&[u8]]| {
+            let body = body.concat();
+            [vec![0, 10, body.len() as u8, 0], body].concat()
+        };
+        let one = small(1);
+        for (body, shown) in [
+            // what the Spectrum's editor makes: nothing to say
+            (line(&[b"\xf5.1\x0e\x7d\x4c\xcc\xcc\xcc\x0d"]), "PRINT .1"),
+            // the nearest value instead, as other tools write it
+            (line(&[b"\xf5.1\x0e\x7d\x4c\xcc\xcc\xcd\x0d"]), "PRINT .1{=7D 4C CC CC CD}"),
+            // a whole number in floating point
+            (line(&[b"\xf51\x0e\x81\x00\x00\x00\x00\x0d"]), "PRINT 1{=81 00 00 00 00}"),
+            (line(&[b"\xec10\x0e\x00\x00\xe8\x03\x00\x0d"]), "GO TO 10{=1000}"),
+            // a DEF FN parameter left holding the last value it was given
+            (line(&[b"\xcea(x\x0e\x00\x00\x0d\x00\x00)=x\x0d"]), "DEF FN a(x{=13})=x"),
+            (line(&[b"\xcea(x\x0e\x00\x00\x00\x00\x00)=x\x0d"]), "DEF FN a(x)=x"),
+            // five bytes behind a name, where digits are no number
+            (line(&[b"\xf1p1\x0e\x00\x00\x01\x00\x00=2\x0e\x00\x00\x02\x00\x00\x0d"]), "LET p1{=1}=2"),
+            // a short form with a stray fifth byte
+            (line(&[b"\xf52\x0e\x00\x00\x02\x00\x07\x0d"]), "PRINT 2{=00 00 02 00 07}"),
+            // two numbers behind one set of digits: the first can no longer go unsaid
+            (line(&[b"\xf52", &small(2), &one, b"\x0d"]), "PRINT 2{=2}{=1}"),
+            // digits the ROM would refuse, kept by the bytes behind them
+            (line(&[b"\xf51e99", &one, b"\x0d"]), "PRINT 1e99{=1}"),
+            (line(&[b"\xf5\xc4", &small(0), b"\x0d"]), "PRINT BIN {=0}"),
+        ] {
+            let text = basic_source_text(&body, 0, body.len(), OPTS);
+            assert!(text.ends_with(shown), "{text}, not {shown}");
+            assert_eq!(tokenise_line(&text, OPTS).unwrap(), body, "{text}");
+        }
     }
 
     /// Spaces a line starts with, and names the tokeniser would read as keywords,

@@ -5,6 +5,7 @@
 //! lister, BASIC as text (`source`) and the Z80 disassembler.
 
 pub mod basic;
+mod calc;
 pub mod charset;
 pub mod romnames;
 pub mod screen;
