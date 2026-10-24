@@ -4,14 +4,16 @@
 //! Decodes a tape recording into a TZX file, as the apps' "Blocks, decoded" does.
 //!
 //! `cargo run --release -p tapeti-decode --example decode -- INPUT [OUTPUT.tzx] [--left|--right|--mix]
-//! [--filter] [--raw]`. With no channel a stereo recording is read from whichever channel reads
-//! best. The findings, where each block lies in the recording (`extent N: start signal-end end`,
+//! [--filter] [--loader NAME] [--raw]`. With no channel a stereo recording is read from whichever
+//! channel reads best; with no loader, the ones the tape names, else `NAME` (`rom`, `alkatraz`) for
+//! every block. The findings, where each block lies in the recording (`extent N: start signal-end end`,
 //! in samples) and the time taken go to stderr. A compressed (Z-RLE) CSW file needs zlib,
 //! which this crate does not have, so it is refused.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use tapeti_decode::entry::{decode_file, describe, keep_as_raw_signal, tape_band, Channels};
+use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::filter::Filter;
 
@@ -24,19 +26,29 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let (mut paths, mut channels, mut filter, mut raw) = (Vec::new(), Channels::Best, false, false);
-    for arg in std::env::args().skip(1) {
+    let mut loaders = Loaders::Recognised;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--left" => channels = Channels::Only(Channel::Left),
             "--right" => channels = Channels::Only(Channel::Right),
             "--mix" => channels = Channels::Only(Channel::Mix),
             "--filter" => filter = true,
+            "--loader" => {
+                let name = args.next().ok_or("--loader needs a name")?;
+                loaders = Loaders::Only(Loader::by_name(&name).ok_or_else(|| {
+                    let names: Vec<_> = Loader::ALL.iter().map(|l| l.name()).collect();
+                    format!("no loader called {name}; one of {}", names.join(", "))
+                })?);
+            }
             "--raw" => raw = true,
             _ if arg.starts_with('-') => return Err(format!("unknown switch {arg}")),
             _ => paths.push(arg),
         }
     }
-    let input =
-        paths.first().ok_or("usage: decode INPUT [OUTPUT.tzx] [--left|--right|--mix] [--filter] [--raw]")?;
+    let input = paths.first().ok_or(
+        "usage: decode INPUT [OUTPUT.tzx] [--left|--right|--mix] [--filter] [--loader NAME] [--raw]",
+    )?;
     let output = paths.get(1).cloned().unwrap_or_else(|| {
         let stem = input.rsplit_once('.').map_or(input.as_str(), |(stem, _)| stem);
         format!("{stem}.tzx")
@@ -60,7 +72,7 @@ fn run() -> Result<(), String> {
                 first.get_or_insert(started.elapsed().as_secs_f64());
             }
         };
-        let d = decode_file(input, &bytes, channels, filter, None, &no_zlib, &mut progress, &cancel)
+        let d = decode_file(input, &bytes, channels, loaders, filter, None, &no_zlib, &mut progress, &cancel)
             .map_err(|e| e.to_string())?;
         if let Some(first) = first {
             eprintln!("first block read after {first:.2} s");

@@ -107,7 +107,8 @@ interface CoreExports {
   // The decode crate's, for recordings (decode/src/wasm.rs).
   decode_csw_zrle(ptr: number, len: number): number;
   decode_describe(ptr: number, len: number): number;
-  decode_recording(ptr: number, len: number, decode: number, channel: number, filter: number): number;
+  decode_loaders(ptr: number, len: number): number;
+  decode_recording(ptr: number, len: number, decode: number, channel: number, filter: number, loader: number): number;
 }
 
 /** Everything but the bookkeeping exports takes a buffer and returns one. */
@@ -984,4 +985,26 @@ export function recordingRequest(name: string, file: Uint8Array): Uint8Array {
 /** What the import dialog shows of a recording. Throws when it is not one that can be read. */
 export function describeRecording(request: Uint8Array): RecordingSummary {
   return decodeRecordingSummary(call('decode_describe', request));
+}
+
+/** A way of reading a recording the import dialog offers: a title, and a sentence or two about it. */
+export interface LoaderChoice {
+  title: string;
+  about: string;
+}
+
+let loaderChoices: LoaderChoice[] | null = null;
+
+/**
+ * The ways of reading the decoder offers, the default first (the loaders the tape names), then
+ * each loader alone. A position in this list is what a decode job's `loader` names. Asked of the
+ * module once.
+ */
+export function decodeLoaders(): LoaderChoice[] {
+  if (!loaderChoices) {
+    const items = decodeStrings(call('decode_loaders', new Uint8Array(0)));
+    loaderChoices = [];
+    for (let i = 0; i + 1 < items.length; i += 2) loaderChoices.push({ title: items[i], about: items[i + 1] });
+  }
+  return loaderChoices;
 }

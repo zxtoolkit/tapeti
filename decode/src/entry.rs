@@ -15,7 +15,8 @@ use crate::combine::{merge, vote, Source};
 use crate::fallback::{
     block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
-use crate::framing::{next_block, PILOT_PULSE_MOST};
+use crate::framing::{next_block, pilot_run_at, RawBlock, ROM};
+use crate::loaders::{recognise, Loader, Loaders, Signature};
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
 use crate::readers::{read, Channel, Csw, ReadError, Recording, Sound};
@@ -341,7 +342,7 @@ pub enum Finding {
     /// `bits` of the block were read from two half-waves that differ as no saver writes a bit's:
     /// where the signal lost a lobe and three half-waves merged into one, or where one kind of
     /// edge runs late; read by their sum, as the ROM reads them
-    /// ([`crate::framing::ASYMMETRIC_HALVES`]). A reading of the block through fewer ranks above it
+    /// ([`crate::framing::Scheme::asymmetric_halves`]). A reading of the block through fewer ranks above it
     /// ([`crate::combine::merge`]).
     Asymmetric { block: usize, bits: usize },
     /// The tape slowed inside the block past the speed its pilot measured, as drag in the
@@ -354,6 +355,13 @@ pub enum Finding {
     /// The signal as it is reads no block, and the decode through the band-pass filter, which
     /// does, is kept whole ([`tape_band`]).
     BandPassOnly,
+    /// The block carries `signature`, which names `loader`: the blocks behind it are read with
+    /// that loader's timings, until a ROM header or another signature
+    /// ([`crate::loaders::recognise`]).
+    Loader { block: usize, loader: Loader, signature: Signature },
+    /// The block was read with `loader`'s timings, a turbo loader's; its bytes carry no check the
+    /// decoder can make, and are as read ([`crate::proof::standard`]).
+    ReadBy { block: usize, loader: Loader },
 }
 
 impl Finding {
@@ -382,6 +390,8 @@ impl Finding {
             | Finding::Asymmetric { block, .. }
             | Finding::Drag { block }
             | Finding::BandPass { block }
+            | Finding::Loader { block, .. }
+            | Finding::ReadBy { block, .. }
             | Finding::Lost { block: Some(block), .. } => Some(block),
             Finding::Lost { block: None, .. }
             | Finding::LeadIn { .. }
@@ -417,7 +427,9 @@ impl Finding {
             | Finding::Asymmetric { .. }
             | Finding::Drag { .. }
             | Finding::BandPass { .. }
-            | Finding::BandPassOnly => false,
+            | Finding::BandPassOnly
+            | Finding::Loader { .. }
+            | Finding::ReadBy { .. } => false,
         }
     }
 
@@ -425,6 +437,13 @@ impl Finding {
     pub fn text(&self) -> String {
         match *self {
             Finding::BadChecksum { .. } => "The checksum does not match the bytes.".into(),
+            Finding::Loader { signature, .. } => {
+                format!("{}: the blocks behind this one are read with its timings.", signature.title())
+            }
+            Finding::ReadBy { loader, .. } => format!(
+                "Read with the {}'s timings. Its blocks carry no checksum, so the bytes are as read.",
+                loader.title()
+            ),
             Finding::Short { expected, read, .. } => {
                 format!("The header asks for {expected} bytes; the signal holds {read}.")
             }
@@ -527,7 +546,7 @@ impl Finding {
                 "The tape slows inside the block, as drag in the transport holds it back; its bits were read at the speed of the bits before each one, and the checksum holds.".into()
             }
             Finding::ShortLeader { .. } => {
-                "The pilot tone in front is too short for a Spectrum to load the block, cut or broken by a dropout; it was read from what is left, a header its fields prove or the block a header asked for.".into()
+                "The pilot tone in front is too short for the Spectrum's ROM to load the block: cut, broken by a dropout, or shortened by a game's own loader. It was read from what is left, and its checksum holds.".into()
             }
         }
     }
@@ -636,11 +655,13 @@ pub enum Channels {
 /// inside it, in the source's samples as [`Pulse::start`] counts them; positions stay those of the
 /// whole file. A stereo recording
 /// read for [`Channels::Best`] is decoded three times, each a third of [`Progress::done`].
+/// `loaders` is the loader every block is read with, or the ones the tape names ([`Loaders::Recognised`]).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_file(
     name: &str,
     bytes: &[u8],
     channels: Channels,
+    loaders: Loaders,
     filter: Filter,
     window: Option<std::ops::Range<f64>>,
     inflate: Inflate,
@@ -652,15 +673,27 @@ pub fn decode_file(
         _ => (None, false),
     };
     let Some(band) = sound.filter(|_| filter == Filter::None).map(tape_band) else {
-        return decode_through(name, bytes, channels, filter, window, inflate, stereo, progress, cancel);
+        return decode_through(
+            name, bytes, channels, loaders, filter, window, inflate, stereo, progress, cancel,
+        );
     };
     let mut most = 0;
     let mut first = |p: Progress| {
         most = most.max(p.blocks);
         progress(Progress { done: PLAIN_SHARE * p.done, ..p });
     };
-    let mut kept =
-        decode_through(name, bytes, channels, filter, window.clone(), inflate, stereo, &mut first, cancel)?;
+    let mut kept = decode_through(
+        name,
+        bytes,
+        channels,
+        loaders,
+        filter,
+        window.clone(),
+        inflate,
+        stereo,
+        &mut first,
+        cancel,
+    )?;
     let loses = kept.blocks.is_empty()
         || kept.findings.iter().any(|f| f.is_problem() || matches!(f, Finding::RawSignal { .. }))
         || crate::combine::expects_a_block(&kept);
@@ -670,7 +703,18 @@ pub fn decode_file(
             progress(Progress { blocks: most.max(p.blocks), done, ..p });
         };
         // A band-pass the rate cannot hold is no reading.
-        match decode_through(name, bytes, channels, band, window, inflate, stereo, &mut second, cancel) {
+        match decode_through(
+            name,
+            bytes,
+            channels,
+            loaders,
+            band,
+            window,
+            inflate,
+            stereo,
+            &mut second,
+            cancel,
+        ) {
             // A decode of no block read nothing, and has no tie to keep.
             Ok(mut filtered) if kept.blocks.is_empty() && !filtered.blocks.is_empty() => {
                 filtered.findings.insert(0, Finding::BandPassOnly);
@@ -695,6 +739,7 @@ fn decode_through(
     name: &str,
     bytes: &[u8],
     channels: Channels,
+    loaders: Loaders,
     filter: Filter,
     window: Option<std::ops::Range<f64>>,
     inflate: Inflate,
@@ -707,14 +752,24 @@ fn decode_through(
         Channels::Best if stereo => {
             return best_channel(
                 |channel, progress| {
-                    decode_channel(name, bytes, channel, filter, window.clone(), inflate, progress, cancel)
+                    decode_channel(
+                        name,
+                        bytes,
+                        channel,
+                        loaders,
+                        filter,
+                        window.clone(),
+                        inflate,
+                        progress,
+                        cancel,
+                    )
                 },
                 progress,
             );
         }
         Channels::Best => Channel::Mix,
     };
-    decode_channel(name, bytes, channel, filter, window, inflate, progress, cancel).map(|(d, _)| d)
+    decode_channel(name, bytes, channel, loaders, filter, window, inflate, progress, cancel).map(|(d, _)| d)
 }
 
 /// The decode `decode` makes of the mix, the left or the right channel that delivers most, the
@@ -791,6 +846,7 @@ fn decode_channel(
     name: &str,
     bytes: &[u8],
     channel: Channel,
+    loaders: Loaders,
     filter: Filter,
     window: Option<std::ops::Range<f64>>,
     inflate: Inflate,
@@ -808,14 +864,14 @@ fn decode_channel(
         Ok(pulses)
     };
     let (pulses, rate_hz) = match read(name, bytes, channel).map_err(ImportError::from)? {
-        Recording::Sound(sound) => return decode_sound(&sound, filter, in_window, progress, cancel),
+        Recording::Sound(sound) => return decode_sound(&sound, loaders, filter, in_window, progress, cancel),
         Recording::Csw(c) => {
             csw_rate(&c)?;
             (from_runs(&csw_runs(&c, inflate)?, c.rate_hz), c.rate_hz)
         }
         Recording::Out(lengths) => (from_tstates(&lengths), TSTATES_PER_SEC),
     };
-    let read = decode_pulses_from(&in_window(pulses)?, rate_hz, progress, cancel, (0.0, 1.0))?;
+    let read = decode_pulses_from(&in_window(pulses)?, rate_hz, loaders, progress, cancel, (0.0, 1.0))?;
     Ok((read.clone(), vec![read]))
 }
 
@@ -835,6 +891,7 @@ fn decode_channel(
 /// (`read_faded`).
 fn decode_sound(
     sound: &Sound,
+    loaders: Loaders,
     filter: Filter,
     in_window: impl Fn(Vec<Pulse>) -> Result<Vec<Pulse>, DecodeError>,
     progress: &mut dyn FnMut(Progress),
@@ -873,7 +930,14 @@ fn decode_sound(
                 (report.borrow_mut())(Progress { blocks: most.get(), ..p });
             };
             let got = in_window(pulses).and_then(|p| {
-                let read = decode_pulses_from(&p, sound.rate_hz, &mut each, cancel, (from, from + per_axis))?;
+                let read = decode_pulses_from(
+                    &p,
+                    sound.rate_hz,
+                    loaders,
+                    &mut each,
+                    cancel,
+                    (from, from + per_axis),
+                )?;
                 let faded = || {
                     let fade_pulses = edges::detect_pulses_sliced(
                         samples,
@@ -884,7 +948,7 @@ fn decode_sound(
                     );
                     in_window(fade_pulses.map_err(ImportError::Filter)?)
                 };
-                read_faded(read, &p, faded, sound.rate_hz, cancel)
+                read_faded(read, &p, faded, sound.rate_hz, loaders, cancel)
             });
             let whole = got.as_ref().is_ok_and(|d| {
                 !d.blocks.is_empty()
@@ -937,6 +1001,7 @@ fn read_faded(
     peak_pulses: &[Pulse],
     faded: impl FnOnce() -> Result<Vec<Pulse>, DecodeError>,
     grid_hz: u32,
+    loaders: Loaders,
     cancel: &AtomicBool,
 ) -> Result<Decoded, DecodeError> {
     let to_t = f64::from(TSTATES_PER_SEC) / f64::from(grid_hz);
@@ -965,7 +1030,7 @@ fn read_faded(
         for Expected { had, from: look, until, want, behind } in expected {
             asked.push((look.to_bits(), want));
             let Some(at) = fade_pulses.iter().position(|p| p.start >= look) else { continue };
-            let Some(b) = next_block(&fade_pulses, at, Some(want), cancel) else { continue };
+            let Some(b) = next_block(&fade_pulses, at, Some(want), &ROM, cancel) else { continue };
             // From the run the leader locked on: a pilot's front before a break in it is the
             // peak slicer's to read, the fade slicer only where the block was lost.
             let (from, to) = (start_at(b.lock), start_at(b.bits_end));
@@ -1018,7 +1083,7 @@ fn read_faded(
             rest = &rest[after..];
         }
         merged.extend_from_slice(rest);
-        let mut again = decode_pulses_from(&merged, grid_hz, &mut |_| {}, cancel, (0.0, 1.0))?;
+        let mut again = decode_pulses_from(&merged, grid_hz, loaders, &mut |_| {}, cancel, (0.0, 1.0))?;
         merged_now = Some(merged);
         for (data, from, to) in &all {
             let found = (0..again.blocks.len()).find(|&i| {
@@ -1064,7 +1129,9 @@ struct Expected<'a> {
 /// was, so only a header the block behind it answers is taken ([`proof::between`]), which a
 /// chance checksum is not.
 fn unanswered<'a>(d: &'a Decoded, pulses: &[Pulse]) -> Vec<Expected<'a>> {
-    let image = proof::image;
+    // A header and what answers it are standard blocks; a turbo loader's block is expected nothing of
+    // by its bytes.
+    let image = proof::standard;
     let mut expected = Vec::new();
     for (i, b) in d.blocks.iter().enumerate() {
         let Some(data) = image(b) else { continue };
@@ -1156,13 +1223,32 @@ pub fn decode_pulses(
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<Decoded, DecodeError> {
-    decode_pulses_from(pulses, grid_hz, progress, cancel, (0.0, 1.0))
+    decode_pulses_from(pulses, grid_hz, Loaders::Recognised, progress, cancel, (0.0, 1.0))
 }
 
-/// [`decode_pulses`], with [`Progress::done`] counted from the first to the second of `span`.
+/// [`decode_pulses`], reading with `loaders`: the ones the tape names, or one named here.
+pub fn decode_pulses_as(
+    loaders: Loaders,
+    pulses: &[Pulse],
+    grid_hz: u32,
+    progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<Decoded, DecodeError> {
+    decode_pulses_from(pulses, grid_hz, loaders, progress, cancel, (0.0, 1.0))
+}
+
+/// [`decode_pulses_as`], with [`Progress::done`] counted from the first to the second of `span`.
+///
+/// The loader in force reads the tape: the ROM's until a standard block carries another's
+/// signature ([`recognise`]), from which that loader reads, until a ROM header says the ROM is
+/// loading again or another signature names its loader. While a turbo loader is in force each
+/// pilot is read both ways and the reading that prevails is kept (`by_loader`), so the standard
+/// blocks a part holds between its turbo blocks (a level's stub, a 128K release's banks, the
+/// next game's BASIC) come out as standard blocks.
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
+    loaders: Loaders,
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
     span: (f32, f32),
@@ -1187,21 +1273,32 @@ fn decode_pulses_from(
     let mut bits_end = 0;
     // Whether the last block read stopped short of its end ([`Loss::Rest`]).
     let mut cut = false;
+    let mut loader = match loaders {
+        Loaders::Recognised => Loader::Rom,
+        Loaders::Only(l) => l,
+    };
     loop {
         // From where the bits stop: an overrun's 1 bits are as long as pilot, and the next block's
         // pilot must not start among them.
-        let found = next_block(pulses, bits_end.max(pos), expected, cancel);
+        let search = bits_end.max(pos);
+        let rom = next_block(pulses, search, expected, &ROM, cancel);
+        let mut found = match loader {
+            Loader::Rom => rom.map(|b| (b, Loader::Rom)),
+            l => by_loader(pulses, rom, next_block(pulses, search, None, l.scheme(), cancel), l, expected),
+        };
         if cancel.load(Ordering::Relaxed) {
             return Err(DecodeError::Cancelled);
         }
-        let segment_end = found.as_ref().map_or(pulses.len(), |b| b.tone);
+        let segment_end = found.as_ref().map_or(pulses.len(), |(b, _)| b.tone);
         let mut segment: Vec<Pulse> = pulses[pos..segment_end].to_vec();
-        if let (Some(b), Some(last)) = (&found, segment.last_mut()) {
+        if let (Some((b, read_by)), Some(last)) = (found.as_mut(), segment.last_mut()) {
             // After a pause the level is low and a pilot starts at that level, so its first half
             // has no edge of its own: it ends the segment's last pulse, when that pulse is longer
-            // than any the ROM takes as pilot.
-            if last.tstates > PILOT_PULSE_MOST {
+            // than any the loader takes as pilot, and it is one of the pilot's pulses all the
+            // same, as the saver counted them.
+            if last.tstates > read_by.scheme().pilot_pulse_most() {
                 last.tstates -= b.pilot_half;
+                b.pilot_pulses += 1;
             }
         }
         let keep = bits_end.clamp(pos, segment_end) - pos;
@@ -1209,7 +1306,7 @@ fn decode_pulses_from(
         if pos == 0 {
             out.collapsed_ends[0] = collapsed;
         }
-        let Some(b) = found else {
+        let Some((b, read_by)) = found else {
             if pos > 0 {
                 out.collapsed_ends[1] = collapsed;
             }
@@ -1218,17 +1315,6 @@ fn decode_pulses_from(
 
         let index = out.blocks.len();
         let data = b.data;
-        if b.used_bits < 8 {
-            let completes = proof::xor_ok(&data);
-            out.findings.push(Finding::PartialFinalByte { block: index, used_bits: b.used_bits, completes });
-        }
-        if b.stray_zero {
-            out.findings.push(Finding::StrayZero { block: index });
-        }
-        let bad = proof::of(&data) == Proof::None;
-        if bad {
-            out.findings.push(Finding::BadChecksum { block: index });
-        }
         if b.merged_sync {
             out.findings.push(Finding::MergedSync { block: index });
         }
@@ -1241,15 +1327,52 @@ fn decode_pulses_from(
         if b.drag {
             out.findings.push(Finding::Drag { block: index });
         }
-        if b.short {
-            let expected = expected.unwrap_or(0);
-            out.findings.push(Finding::Short { block: index, expected, read: data.len() });
+        if read_by == Loader::Rom {
+            if b.used_bits < 8 {
+                let completes = proof::xor_ok(&data);
+                out.findings.push(Finding::PartialFinalByte {
+                    block: index,
+                    used_bits: b.used_bits,
+                    completes,
+                });
+            }
+            if b.stray_zero {
+                out.findings.push(Finding::StrayZero { block: index });
+            }
+            let bad = proof::of(&data) == Proof::None;
+            if bad {
+                out.findings.push(Finding::BadChecksum { block: index });
+            }
+            if b.short {
+                let expected = expected.unwrap_or(0);
+                out.findings.push(Finding::Short { block: index, expected, read: data.len() });
+            }
+            // Without a header to say how long it is, a block ends where its bits stop, and a
+            // wrong checksum says they stopped before the saver's did; so do bits that stop
+            // inside a byte.
+            cut = b.short || b.used_bits < 8 || expected.is_none() && bad;
+            expected = proof::asks(&data);
+            // The tape names what loads it: a loader's signature in a block that checks out
+            // puts that loader in force, and a ROM header says the ROM is loading again.
+            if loaders == Loaders::Recognised {
+                let proof = out.proof_of(index, proof::of(&data));
+                match recognise(&data).filter(|_| proof >= Proof::Checksum) {
+                    Some(signature) => {
+                        loader = signature.loader();
+                        out.findings.push(Finding::Loader { block: index, loader, signature });
+                    }
+                    None if proof == Proof::Header => loader = Loader::Rom,
+                    None => {}
+                }
+            }
+        } else {
+            // A turbo loader's block ends where its bits stop, and says how many of its last
+            // byte's bits it holds; nothing says it stopped short, and nothing asks for the next.
+            out.findings.push(Finding::ReadBy { block: index, loader: read_by });
+            cut = false;
+            expected = None;
         }
-        // Without a header to say how long it is, a block ends where its bits stop, and a wrong
-        // checksum says they stopped before the saver's did; so do bits that stop inside a byte.
-        cut = b.short || b.used_bits < 8 || expected.is_none() && bad;
-        expected = proof::asks(&data);
-        out.blocks.push(Block::new(Body::Standard { pause: 0, data }));
+        out.blocks.push(Block::new(read_by.block(data, b.pilot_pulses, b.used_bits)));
         out.extents.push(Extent { start: at(b.tone), end: at(b.end), signal_end: at(b.end) });
         pos = b.end;
         bits_end = b.bits_end;
@@ -1279,6 +1402,55 @@ fn decode_pulses_from(
         done: to,
     });
     Ok(out)
+}
+
+/// Of the ROM's reading `rom` and the loader in force's reading `own` of the pulses from one
+/// place, the one that prevails, and whose it is.
+///
+/// Where they lock on different pilots, the earlier: the other read nothing there. At one
+/// pilot the ROM's stands where its bytes prove themselves past chance ([`Proof::Verified`],
+/// as the answer to a header where `expected` asks, with a last byte filled out proving
+/// nothing), which a turbo loader's bytes never do, or where its bits read on past where the
+/// loader's ran out inside the block and are not one value over and over; otherwise the
+/// loader's, since it is what is loading the tape. The ROM's reading of a loader's bits is one
+/// repeated value, read to the same end, since no pair of the loader's times the ROM's loop
+/// out; and the loader's reading of a ROM block runs out at the block's first 1 bit, which the
+/// ROM reads on past. So each misreading of the other's block fails here, and a ROM block whose
+/// bytes prove little (the protection's own program headers name themselves with control codes)
+/// still reads as the ROM's. A loader's reading that ran out where the next block's pilot
+/// starts ended with its block, and the ROM's byte read on into that pilot, before the ROM hears
+/// it as one, counts for nothing.
+fn by_loader(
+    pulses: &[Pulse],
+    rom: Option<RawBlock>,
+    own: Option<RawBlock>,
+    loader: Loader,
+    expected: Option<usize>,
+) -> Option<(RawBlock, Loader)> {
+    match (rom, own) {
+        (None, None) => None,
+        (Some(r), None) => Some((r, Loader::Rom)),
+        (None, Some(t)) => Some((t, loader)),
+        (Some(r), Some(t)) if t.lock < r.lock => Some((t, loader)),
+        (Some(r), Some(t)) if r.lock < t.lock => Some((r, Loader::Rom)),
+        (Some(r), Some(t)) => {
+            let mut proof = match expected {
+                Some(n) => proof::answering(&r.data, n),
+                None => proof::of(&r.data),
+            };
+            if r.used_bits < 8 {
+                proof = proof::filled_out(proof);
+            }
+            let repeated = r.data.windows(2).all(|w| w[0] == w[1]);
+            let at_pilot = (t.end..(t.end + BYTE_PULSES).min(pulses.len()))
+                .any(|k| pilot_run_at(pulses, k, t.pilot_half, loader.scheme()));
+            if proof >= Proof::Verified || r.end > t.end && !repeated && !at_pilot {
+                Some((r, Loader::Rom))
+            } else {
+                Some((t, loader))
+            }
+        }
+    }
 }
 
 /// Places `segment`, which ends at `end`, after the blocks read so far. A pause-shaped segment is
@@ -1384,7 +1556,10 @@ fn add_pause(out: &mut Decoded, t: f64, start: f64, end: f64, pulses: usize) -> 
         return None;
     };
     let held = match &mut out.blocks[last].body {
-        Body::Standard { pause, .. } | Body::Csw { pause, .. } | Body::Pause { pause } => Some(pause),
+        Body::Standard { pause, .. }
+        | Body::Turbo { pause, .. }
+        | Body::Csw { pause, .. }
+        | Body::Pause { pause } => Some(pause),
         _ => None,
     };
     let mut first = None;

@@ -9,12 +9,14 @@
 //! crate does not), and the file's name.
 
 use crate::entry::{decode_file, describe, keep_as_raw_signal, tape_band, Channels, Kept, Progress};
+use crate::loaders::Loaders;
 use crate::readers::{read, Channel, Recording};
 use crate::waveform::filter::Filter;
 use std::sync::atomic::AtomicBool;
 use tapeti_core::parser::ParsedTape;
 use tapeti_core::wire::{
-    decode_snapshot_request, encode_bytes, encode_error, encode_recording_summary, encode_tape,
+    decode_snapshot_request, encode_bytes, encode_error, encode_recording_summary, encode_strings,
+    encode_tape,
 };
 use tapeti_core::writer::required_version;
 
@@ -101,11 +103,25 @@ pub unsafe extern "C" fn decode_describe(ptr: *const u8, len: usize) -> *mut u8 
     finish(answer().unwrap_or_else(|message| encode_error(&message)))
 }
 
+/// The ways of reading a recording the import dialog offers, in the order `decode_recording`'s
+/// `loader` counts them: a title and a sentence about each ([`Loaders::all`]).
+///
+/// # Safety
+/// `ptr` must point at `len` bytes; the request is not read.
+#[no_mangle]
+pub unsafe extern "C" fn decode_loaders(ptr: *const u8, len: usize) -> *mut u8 {
+    let _ = slice(ptr, len);
+    let items: Vec<String> =
+        Loaders::all().into_iter().flat_map(|l| [l.title().to_string(), l.about()]).collect();
+    finish(encode_strings(&items))
+}
+
 /// The recording as a tape, answered as a parsed tape is.
 ///
 /// Decoded into blocks when `decode` is 1, kept as raw signal when 0. `channel`: 0 both mixed, 1
 /// left, 2 right, 3 whichever decodes best (both mixed when kept as raw signal). `filter`: 1 the
-/// tape band-pass. While it decodes, the module's import `decode.decode_progress` is told the
+/// tape band-pass. `loader`: a position in `decode_loaders`' list, 0 the loaders the tape names. While
+/// it decodes, the module's import `decode.decode_progress` is told the
 /// blocks read so far and the thousandths of the decode done, whenever either changes. Each
 /// finding is a warning of three tab-separated fields: `P` for a problem or `I` for information,
 /// the block's index or `-` for the whole recording, then the text.
@@ -119,10 +135,12 @@ pub unsafe extern "C" fn decode_recording(
     decode: u32,
     channel: u32,
     filter: u32,
+    loader: u32,
 ) -> *mut u8 {
     let answer = || -> Result<Vec<u8>, String> {
         let (file, inflated, name) = decode_snapshot_request(slice(ptr, len)).map_err(|e| e.0)?;
         let inflate = |_: &[u8]| Ok(inflated.clone());
+        let loaders = Loaders::all().get(loader as usize).copied().ok_or("There is no such loader.")?;
         let channels = match channel {
             1 => Channels::Only(Channel::Left),
             2 => Channels::Only(Channel::Right),
@@ -142,6 +160,7 @@ pub unsafe extern "C" fn decode_recording(
                 &name,
                 &file,
                 channels,
+                loaders,
                 filter,
                 None,
                 &inflate,

@@ -11,7 +11,7 @@ mod common;
 use common::rom::{agrees, loads, Loader};
 use common::{jitter, pulses, speed, wobble};
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::framing::{bit_timeout, leader_pair, pilot_pulse, ONE_ABOVE, PILOT_PULSE_MOST};
+use tapeti_decode::framing::{ONE_ABOVE, ROM};
 use tapeti_decode::pulses::of_blocks;
 
 /// How many of the 59 phases something holds at.
@@ -91,8 +91,8 @@ fn a_leader_pair_is_43_to_99_reads() {
             [At::Every, At::Some, At::None],
             "pair {pair}"
         );
-        assert!(!leader_pair(few as f64, first) && leader_pair(few as f64 + 1.0, first));
-        assert!(leader_pair(most as f64, first) && !leader_pair(most as f64 + 1.0, first));
+        assert!(!ROM.leader_pair(few as f64, first) && ROM.leader_pair(few as f64 + 1.0, first));
+        assert!(ROM.leader_pair(most as f64, first) && !ROM.leader_pair(most as f64 + 1.0, first));
     }
     // The boundary T-state counts `leader_pair` must agree with.
     assert_eq!([861 + 59 * 42, 861 + 59 * 99, 895 + 59 * 42, 895 + 59 * 99], [3339, 6702, 3373, 6736]);
@@ -106,7 +106,7 @@ fn the_first_sync_pulse_is_ten_reads_or_fewer() {
         let with = |len| loaded(&block(pilot, [len, 735], &DATA), &DATA, pilot + 1);
         assert_eq!([with(most), with(most + 1), with(most + 59)], [At::Every, At::Some, At::None], "{pilot}");
     }
-    assert!(!pilot_pulse(1048.0) && pilot_pulse(1049.0));
+    assert!(!ROM.pilot_pulse(1048.0) && ROM.pilot_pulse(1049.0));
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn a_pulse_in_the_sync_loop_is_pilot_up_to_54_reads() {
         loaded(&v, &DATA, 2401)
     };
     assert_eq!([with(3644), with(3645), with(3703)], [At::Every, At::Some, At::None]);
-    assert_eq!(PILOT_PULSE_MOST, 3644.0);
+    assert_eq!(ROM.pilot_pulse_most(), 3644.0);
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn a_bit_is_a_one_from_28_reads_and_runs_out_at_80_by_its_position() {
             [At::None, At::Some, At::Every],
             "byte {byte}"
         );
-        assert_eq!(bit_timeout(index), end as f64);
+        assert_eq!(ROM.bit_timeout(index), end as f64);
         assert!((2478.0..=2551.0).contains(&ONE_ABOVE));
     }
     // The four one-thresholds and three load-stop counts `framing`'s doc comments cite.

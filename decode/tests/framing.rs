@@ -10,15 +10,15 @@ mod common;
 use common::{clicks, jitter, lengths, pulses, same_tape, speed, wobble};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{block_duration, TSTATES_PER_SEC};
-use tapeti_core::types::{Block, Body};
+use tapeti_core::types::{Block, Body, RomTimings};
 use tapeti_decode::entry::{
     decode_file, decode_pulses, Channels, DecodeError, Decoded, Finding, Loss, PilotHeard,
 };
 use tapeti_decode::fallback::{sort, Part, TONE_RUN};
 use tapeti_decode::framing::{
-    bit_timeout, leader_pair, pilot_pulse, pilot_run_at, GLITCH_MOST, HALF_CREST, ONE_ABOVE,
-    PILOT_PULSE_MOST, WOW_PEAK,
+    pilot_run_at, Scheme, GLITCH_MOST, HALF_CREST, LOADER_LEADER_PAIRS, ONE_ABOVE, ROM, WOW_PEAK,
 };
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::pulses::{of_blocks, Pulse};
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::filter::Filter;
@@ -194,38 +194,38 @@ fn a_lead_in_slower_than_any_bit_ends_a_block_with_no_pause() {
 #[test]
 fn a_pilot_run_is_32_pulses_within_a_tenth_of_the_pilot() {
     let run = |t: f64, n: usize| pulses(&vec![t as u64; n]);
-    assert!(pilot_run_at(&run(2168.0, 32), 0, 2168.0));
-    assert!(!pilot_run_at(&run(2168.0, 31), 0, 2168.0), "31 are too few");
-    assert!(pilot_run_at(&run(1952.0, 32), 0, 2168.0));
-    assert!(!pilot_run_at(&run(1950.0, 32), 0, 2168.0), "under 0.9 of the pilot");
-    assert!(pilot_run_at(&run(2384.0, 32), 0, 2168.0));
-    assert!(!pilot_run_at(&run(2386.0, 32), 0, 2168.0), "over 1.1 of the pilot");
-    assert!(!pilot_run_at(&run(1710.0, 64), 0, 2168.0), "a run of 1 bits");
+    assert!(pilot_run_at(&run(2168.0, 32), 0, 2168.0, &ROM));
+    assert!(!pilot_run_at(&run(2168.0, 31), 0, 2168.0, &ROM), "31 are too few");
+    assert!(pilot_run_at(&run(1952.0, 32), 0, 2168.0, &ROM));
+    assert!(!pilot_run_at(&run(1950.0, 32), 0, 2168.0, &ROM), "under 0.9 of the pilot");
+    assert!(pilot_run_at(&run(2384.0, 32), 0, 2168.0, &ROM));
+    assert!(!pilot_run_at(&run(2386.0, 32), 0, 2168.0, &ROM), "over 1.1 of the pilot");
+    assert!(!pilot_run_at(&run(1710.0, 64), 0, 2168.0, &ROM), "a run of 1 bits");
     // Measured against the block's own pilot: on a tape playing 15% slow, so is the next pilot.
-    assert!(pilot_run_at(&run(2493.0, 32), 0, 2493.0));
-    assert!(!pilot_run_at(&run(1967.0, 32), 0, 2493.0));
+    assert!(pilot_run_at(&run(2493.0, 32), 0, 2493.0, &ROM));
+    assert!(!pilot_run_at(&run(1967.0, 32), 0, 2493.0, &ROM));
     // A pilot whose halves a skew between the two kinds of edge moves 17% either way holds its
     // pairs, and so does one whose skew changes sides, two long halves and later two short.
     let skewed: Vec<u64> = (0..33).map(|k| if k % 2 == 0 { 2540 } else { 1796 }).collect();
-    assert!(pilot_run_at(&pulses(&skewed), 0, 2168.0));
-    assert!(pilot_run_at(&pulses(&skewed), 1, 2168.0));
+    assert!(pilot_run_at(&pulses(&skewed), 0, 2168.0, &ROM));
+    assert!(pilot_run_at(&pulses(&skewed), 1, 2168.0, &ROM));
     let flips: Vec<u64> = (0..40).map(|k| if (k + k / 12) % 2 == 0 { 2540 } else { 1796 }).collect();
-    assert!(pilot_run_at(&pulses(&flips), 0, 2168.0));
+    assert!(pilot_run_at(&pulses(&flips), 0, 2168.0, &ROM));
     // Falls slow by 1.5 ms move them 42% either way, and the sync loop still takes every half
     // for pilot: over 1,048 T and to 3,644 T. Past that window a pulse is no pilot, whatever
     // it pairs into.
     let alternate = |long: u64, short: u64| {
         pulses(&(0..32).map(|k| if k % 2 == 0 { long } else { short }).collect::<Vec<u64>>())
     };
-    assert!(pilot_run_at(&alternate(3100, 1250), 0, 2168.0));
-    assert!(pilot_run_at(&alternate(3288, 1049), 0, 2168.0));
-    assert!(!pilot_run_at(&alternate(3290, 1048), 0, 2168.0), "a first sync pulse");
-    assert!(pilot_run_at(&alternate(3644, 1100), 0, 2168.0));
-    assert!(!pilot_run_at(&alternate(3645, 1100), 0, 2168.0), "the sync loop's counter runs out");
+    assert!(pilot_run_at(&alternate(3100, 1250), 0, 2168.0, &ROM));
+    assert!(pilot_run_at(&alternate(3288, 1049), 0, 2168.0, &ROM));
+    assert!(!pilot_run_at(&alternate(3290, 1048), 0, 2168.0, &ROM), "a first sync pulse");
+    assert!(pilot_run_at(&alternate(3644, 1100), 0, 2168.0, &ROM));
+    assert!(!pilot_run_at(&alternate(3645, 1100), 0, 2168.0, &ROM), "the sync loop's counter runs out");
     // Nor does a run start a pulse early, on the last 1 bit's half in front of a pilot.
     let behind_ones: Vec<u64> = [1710].into_iter().chain([2168; 32]).collect();
-    assert!(!pilot_run_at(&pulses(&behind_ones), 0, 2168.0));
-    assert!(pilot_run_at(&pulses(&behind_ones), 1, 2168.0));
+    assert!(!pilot_run_at(&pulses(&behind_ones), 0, 2168.0, &ROM));
+    assert!(pilot_run_at(&pulses(&behind_ones), 1, 2168.0, &ROM));
 }
 
 #[test]
@@ -520,24 +520,59 @@ fn a_long_silence_is_a_pause_and_pause_blocks() {
 
 #[test]
 fn the_rom_windows_from_its_loops() {
+    // The ROM's scheme is the saver's timings the core plays.
+    assert_eq!(ROM.pilot, f64::from(RomTimings::PILOT));
+    assert_eq!((ROM.sync1, ROM.sync2), (f64::from(RomTimings::SYNC1), f64::from(RomTimings::SYNC2)));
+    assert_eq!((ROM.zero, ROM.one), (f64::from(RomTimings::ZERO), f64::from(RomTimings::ONE)));
+    assert_eq!(ROM.speed(2168.0 * 1.1).0, 1.1);
+    assert_eq!(ROM.asymmetric_halves(), 1282.5);
+    assert_eq!(ROM.second_half_most, 2308.0);
     // Leader: 43 to 99 reads a pair.
-    assert!(!leader_pair(895.0 + 59.0 * 42.0, false));
-    assert!(leader_pair(895.0 + 59.0 * 42.0 + 1.0, false));
-    assert!(leader_pair(6736.0, false) && !leader_pair(6737.0, false));
-    assert!(leader_pair(3340.0, true) && !leader_pair(3339.0, true) && !leader_pair(6703.0, true));
+    assert!(!ROM.leader_pair(895.0 + 59.0 * 42.0, false));
+    assert!(ROM.leader_pair(895.0 + 59.0 * 42.0 + 1.0, false));
+    assert!(ROM.leader_pair(6736.0, false) && !ROM.leader_pair(6737.0, false));
+    assert!(
+        ROM.leader_pair(3340.0, true) && !ROM.leader_pair(3339.0, true) && !ROM.leader_pair(6703.0, true)
+    );
     // A standard pilot pair, and a one's pair which locks the leader too.
-    assert!(leader_pair(2.0 * 2168.0, false) && leader_pair(2.0 * 1710.0, false));
+    assert!(ROM.leader_pair(2.0 * 2168.0, false) && ROM.leader_pair(2.0 * 1710.0, false));
     // The sync loop: more pilot from 11 reads to 54.
-    assert!(!pilot_pulse(1048.0) && pilot_pulse(1049.0) && pilot_pulse(2168.0));
-    assert_eq!(PILOT_PULSE_MOST, 3644.0);
+    assert!(!ROM.pilot_pulse(1048.0) && ROM.pilot_pulse(1049.0) && ROM.pilot_pulse(2168.0));
+    assert_eq!(ROM.pilot_pulse_most(), 3644.0);
     // Bits: the threshold inside every position's band, the end by position.
     assert!((2481.0..=2540.0).contains(&ONE_ABOVE));
     const { assert!(2.0 * 855.0 < ONE_ABOVE && 2.0 * 1710.0 > ONE_ABOVE) };
-    assert_eq!(bit_timeout(0), 5561.0);
-    assert_eq!(bit_timeout(1), 5549.0);
-    assert_eq!(bit_timeout(8), 5550.0);
-    assert_eq!(bit_timeout(16), 5546.0);
-    assert_eq!(bit_timeout(17), 5549.0);
+    assert_eq!(ROM.bit_timeout(0), 5561.0);
+    assert_eq!(ROM.bit_timeout(1), 5549.0);
+    assert_eq!(ROM.bit_timeout(8), 5550.0);
+    assert_eq!(ROM.bit_timeout(16), 5546.0);
+    assert_eq!(ROM.bit_timeout(17), 5549.0);
+}
+
+#[test]
+fn another_rows_loops_count_in_its_own_read_period_and_other_work() {
+    // The ROM's loops with a sampling loop one T-state shorter: every window moves by a T-state
+    // a read, the counters and the other work unchanged.
+    let fast = Scheme { read: 58.0, ..ROM };
+    assert_eq!(fast.pilot_pulse_most(), 458.0 + 58.0 * 54.0);
+    assert!(fast.pilot_pulse(458.0 + 58.0 * 10.0 + 1.0) && !fast.pilot_pulse(458.0 + 58.0 * 10.0));
+    assert!(
+        fast.leader_pair(895.0 + 58.0 * 99.0, false) && !fast.leader_pair(895.0 + 58.0 * 99.0 + 1.0, false)
+    );
+    assert!(fast.leader_pair(861.0 + 58.0 * 43.0, true) && !fast.leader_pair(861.0 + 58.0 * 42.0, true));
+    assert_eq!(fast.bit_timeout(1), 888.0 + 58.0 * 79.0);
+    // Other work and counters of its own.
+    let own = Scheme { leader_c: 700.0, sync_c: 400.0, sync_timeout_reads: 50.0, ..fast };
+    assert!(own.leader_pair(700.0 + 58.0 * 43.0, false) && !own.leader_pair(700.0 + 58.0 * 42.0, false));
+    assert_eq!(own.pilot_pulse_most(), 400.0 + 58.0 * 50.0);
+    assert!(own.pilot_pulse(400.0 + 58.0 * 50.0) && !own.pilot_pulse(400.0 + 58.0 * 50.0 + 1.0));
+    // A bit loop that reads nine pairs a byte: to its counter the ninth pair is inside the byte
+    // and the tenth is a byte's first.
+    let nine = Scheme { pairs_per_byte: 9, ..ROM };
+    assert_eq!(nine.bit_timeout(0), ROM.bit_timeout(0));
+    assert_eq!(nine.bit_timeout(8), ROM.bit_timeout(1));
+    assert_eq!(nine.bit_timeout(9), ROM.bit_timeout(8));
+    assert_eq!(nine.bit_timeout(18), ROM.bit_timeout(16));
 }
 
 /// A pilot of `n` pairs at 2,168 T, then sync and one byte with its checksum.
@@ -597,6 +632,7 @@ fn a_set_cancel_flag_stops_the_edge_detector() {
         "t.wav",
         &wav,
         Channels::Only(Channel::Mix),
+        Loaders::Recognised,
         Filter::None,
         None,
         &no_zlib,
@@ -636,6 +672,7 @@ fn progress_counts_the_edge_detector_and_every_channel() {
             "t.wav",
             wav,
             Channels::Best,
+            Loaders::Recognised,
             Filter::None,
             None,
             &no_zlib,
@@ -681,6 +718,7 @@ fn a_wav_decodes_through_the_file_entry_point() {
         "t.wav",
         &wav,
         Channels::Only(Channel::Mix),
+        Loaders::Recognised,
         Filter::None,
         None,
         &no_zlib,
@@ -1041,7 +1079,7 @@ fn a_pilot_one_pulse_into_a_byte_ends_the_block_in_front() {
     let b = standard(1000, with_checksum(0xFF, &[4, 5, 6]));
     let at = of_blocks(std::slice::from_ref(&a)).unwrap().len();
     let mut p = of_blocks(&[a.clone(), b.clone()]).unwrap();
-    assert!(pilot_run_at(&p, at, 2168.0), "the next pilot starts at {at}");
+    assert!(pilot_run_at(&p, at, 2168.0, &ROM), "the next pilot starts at {at}");
     p.insert(at, Pulse { tstates: 1300.0, ..p[at] });
     let got = decode(&p);
     assert_eq!(datas(&got.blocks), datas(&[a, b]), "{:?}", got.findings);
@@ -1068,15 +1106,49 @@ fn a_block_behind_a_pilot_shorter_than_the_roms_stands_on_its_own_proof() {
         assert!(got.findings.contains(&Finding::ShortLeader { block }), "{:?}", got.findings);
     }
     // A block no header asks for proves no more than its checksum, which a misread can hold, and
-    // behind so short a pilot it stays raw signal. So does one under 16 pairs of pilot.
+    // behind so short a pilot it stays raw signal; behind 100 pairs, a game loader's leader, it stands
+    // on it, unless its checksum fails. A header under 16 pairs of pilot is not read at all.
     let lens = lengths(&of_blocks(std::slice::from_ref(&data)).unwrap());
     let got = decode(&pulses(&lens[sync_of(&lens, 0) - 40..]));
     assert!(!got.blocks.iter().any(|b| matches!(b.body, Body::Standard { .. })), "{:?}", got.blocks);
     assert!(got.findings.contains(&Finding::RawSignal { block: 0 }), "{:?}", got.findings);
+    let got = decode(&pulses(&lens[sync_of(&lens, 0) - 2 * LOADER_LEADER_PAIRS - 2..]));
+    assert_eq!(datas(&got.blocks), datas(std::slice::from_ref(&data)), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::ShortLeader { block: 0 }), "{:?}", got.findings);
+    let mut bad = data.clone();
+    if let Body::Standard { data, .. } = &mut bad.body {
+        data[5] ^= 0x01;
+    }
+    let lens = lengths(&of_blocks(std::slice::from_ref(&bad)).unwrap());
+    let got = decode(&pulses(&lens[sync_of(&lens, 0) - 2 * LOADER_LEADER_PAIRS - 2..]));
+    assert!(!got.blocks.iter().any(|b| matches!(b.body, Body::Standard { .. })), "{:?}", got.blocks);
     let [header, data] = code_pair(b"cut       ", 100, 3);
     let lens = lengths(&of_blocks(&[header, data]).unwrap());
     let got = decode(&pulses(&lens[sync_of(&lens, 0) - 30..]));
     assert_eq!(got.blocks.iter().filter(|b| matches!(b.body, Body::Standard { .. })).count(), 1);
+}
+
+#[test]
+fn a_game_loader_with_a_shorter_leader_reads_its_rom_blocks() {
+    // A copy of LD-BYTES with its wait cut and its leader count at 100 pairs: a block of its own
+    // that sets the length, no pause, and the data block behind 202 pairs of the ROM's pilot,
+    // flag 0xFF and a checksum. The ROM loads neither the way the game does; both are read.
+    let stub = standard(0, with_checksum(0xFF, &[0x01, 0xDD, 0x21, 0xFF, 0xB3, 0x11, 0x2C, 0x01]));
+    let body: Vec<u8> = (0..300u32).map(|i| (i * 37 + 5) as u8).collect();
+    let level = Block::new(Body::Turbo {
+        pilot: RomTimings::PILOT,
+        sync1: RomTimings::SYNC1,
+        sync2: RomTimings::SYNC2,
+        zero: RomTimings::ZERO,
+        one: RomTimings::ONE,
+        pilot_len: 405,
+        used_bits: 8,
+        pause: 1000,
+        data: with_checksum(0xFF, &body),
+    });
+    let got = decode(&of_blocks(&[stub.clone(), level]).unwrap());
+    assert_eq!(datas(&got.blocks), vec![datas(&[stub])[0].clone(), with_checksum(0xFF, &body)]);
+    assert_eq!(got.findings, vec![Finding::ShortLeader { block: 1 }]);
 }
 
 #[test]

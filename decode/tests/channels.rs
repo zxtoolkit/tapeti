@@ -12,6 +12,7 @@ use tapeti_core::audio::{playback_order, render_tape, FlowOptions, RenderOptions
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, vote, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::Baseline;
 use tapeti_decode::waveform::filter::Filter;
@@ -59,7 +60,7 @@ fn a_channel_wins_by_delivering_all_the_incumbent_does_and_more_verified_bytes()
     let b = program("B", &[5, 6, 7, 8]);
     let c = program("C", &(0..200u8).collect::<Vec<u8>>());
     let two: Vec<Block> = [a.clone(), b.clone()].concat();
-    assert_eq!((delivered(&two), delivered(&c)), ((2, 12), (1, 202)));
+    assert_eq!((delivered(&two), delivered(&c)), ((2, 12, 0), (1, 202, 0)));
     // Alike: the mix.
     assert_eq!(chosen(&a, &a, &a), 0);
     // More bytes, but not the mix's two programs: the mix is kept.
@@ -73,7 +74,7 @@ fn a_channel_wins_by_delivering_all_the_incumbent_does_and_more_verified_bytes()
     let named = [two.clone(), program("D", &[9, 10, 11])].concat();
     let bytes = [two.clone(), vec![lone_block(99)]].concat();
     assert!(shape(&counted) > shape(&named));
-    assert_eq!((delivered(&named), delivered(&bytes)), ((3, 17), (2, 113)));
+    assert_eq!((delivered(&named), delivered(&bytes)), ((3, 17, 0), (2, 113, 0)));
     assert_eq!(chosen(&counted, &named, &bytes), 2);
 }
 
@@ -85,7 +86,7 @@ fn a_copy_and_chance_blocks_deliver_nothing() {
     let junked = [once.clone(), vec![junk(); 10]].concat();
     assert_eq!(delivered(&junked), delivered(&once));
     // One byte over and over checks out at an even length and proves nothing.
-    assert_eq!(delivered(&[standard(vec![0xFF, 0xFF, 0xFF, 0xFF])]), (0, 0));
+    assert_eq!(delivered(&[standard(vec![0xFF, 0xFF, 0xFF, 0xFF])]), (0, 0, 0));
 }
 
 fn tape() -> Vec<Block> {
@@ -131,8 +132,18 @@ fn stereo_wav(left: &[f32], right: &[f32]) -> Vec<u8> {
 
 fn decode(wav: &[u8], channels: Channels) -> Decoded {
     let no_zlib = |_: &[u8]| -> Result<Vec<u8>, String> { Err("none".into()) };
-    decode_file("t.wav", wav, channels, Filter::None, None, &no_zlib, &mut |_| {}, &AtomicBool::new(false))
-        .unwrap()
+    decode_file(
+        "t.wav",
+        wav,
+        channels,
+        Loaders::Recognised,
+        Filter::None,
+        None,
+        &no_zlib,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -927,4 +938,134 @@ fn a_block_read_a_bit_late_gives_way_to_the_read_its_header_answers() {
     let got = combined(&laid(a.clone(), 0.0), &[(left, &laid(late_tape, 0.0))]);
     assert_eq!(got.blocks, a);
     assert!(got.findings.is_empty(), "{:?}", got.findings);
+}
+
+/// The bytes of every block of data, a turbo loader's included.
+fn bytes(blocks: &[Block]) -> Vec<Vec<u8>> {
+    blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turbo loader's block of `data`, as a reader of one writes it.
+fn read_block(data: Vec<u8>) -> Block {
+    Block::new(Body::Turbo {
+        pilot: 2168,
+        sync1: 667,
+        sync2: 735,
+        zero: 564,
+        one: 1129,
+        pilot_len: 2000,
+        used_bits: 8,
+        pause: 1000,
+        data,
+    })
+}
+
+fn turbo_bytes(seed: u8) -> Vec<u8> {
+    (0..300u32).map(|i| (i * 37 + 11) as u8 ^ seed).collect()
+}
+
+#[test]
+fn a_turbo_loaders_block_counts_as_bytes_read_and_the_channel_that_reads_it_is_kept() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let read = read_block(turbo_bytes(0));
+    let with: Vec<Block> = [a.clone(), vec![read.clone()]].concat();
+    let raw: Vec<Block> = [a.clone(), vec![raw_signal(400, 0.0, 1000).0]].concat();
+    assert_eq!(delivered(&with), (1, 6, 300));
+    assert_eq!(delivered(&raw), (1, 6, 0));
+    // The same block twice is read once.
+    assert_eq!(delivered(&[a.clone(), vec![read.clone(), read.clone()]].concat()), (1, 6, 300));
+    // A channel that reads the turbo part is kept over one that leaves it raw signal, and a
+    // channel that verifies more bytes, delivering all the other does, over one that reads more.
+    assert_eq!(select(&[&raw, &with]), 1);
+    let more: Vec<Block> =
+        [a.clone(), program("B", &(0..64u8).collect::<Vec<u8>>()), vec![lone_block(8)]].concat();
+    assert_eq!(select(&[&with, &more]), 1);
+    assert!(shape(&with) > shape(&raw));
+}
+
+#[test]
+fn a_turbo_loaders_block_enters_over_raw_signal_or_silence_and_never_over_a_checksummed_block() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let b = program("B", &[5, 6, 7, 8]);
+    let read = read_block(turbo_bytes(0));
+    let whole: Vec<Block> = [a.clone(), vec![read.clone()], b.clone()].concat();
+    let donor = laid(whole.clone(), 0.0);
+    // Over raw signal at its place.
+    let mut raw = laid([a.clone(), vec![raw_signal(400, 0.0, 1000).0], b.clone()].concat(), 0.0);
+    raw.extents[2] = donor.extents[2];
+    let got = combined(&raw, &[(Source::Channel(Channel::Left), &donor)]);
+    assert_eq!(bytes(&got.blocks), bytes(&whole), "{:?}", got.findings);
+    assert_eq!(got.findings, [Finding::FromChannel { block: 2, channel: Channel::Left }]);
+    // Over silence heard there: the pause of the block in front.
+    let mut silent = laid([a.clone(), b.clone()].concat(), 0.0);
+    silent.extents[1].end += 100_000.0;
+    silent.extents[2].start += 100_000.0;
+    silent.extents[2].end += 100_000.0;
+    silent.extents[2].signal_end += 100_000.0;
+    silent.extents[3].start += 100_000.0;
+    silent.extents[3].end += 100_000.0;
+    silent.extents[3].signal_end += 100_000.0;
+    let got = combined(&silent, &[(Source::Baseline(Baseline::Tracked), &donor)]);
+    assert_eq!(bytes(&got.blocks), bytes(&whole), "{:?}", got.findings);
+    assert!(
+        got.findings.contains(&Finding::FromBaseline { block: 2, baseline: Baseline::Tracked }),
+        "{:?}",
+        got.findings
+    );
+    // Never over a block that checks out at its place, which displaces it in turn.
+    let proven: Vec<Block> = [a.clone(), vec![lone_block(298)], b.clone()].concat();
+    let got = combined(&laid(proven.clone(), 0.0), &[(Source::Channel(Channel::Right), &donor)]);
+    assert_eq!(bytes(&got.blocks), bytes(&proven));
+    assert!(got.findings.is_empty(), "{:?}", got.findings);
+    let got = combined(&donor, &[(Source::Channel(Channel::Right), &laid(proven.clone(), 0.0))]);
+    assert_eq!(bytes(&got.blocks), bytes(&proven), "{:?}", got.findings);
+    assert_eq!(got.findings, [Finding::FromChannel { block: 2, channel: Channel::Right }]);
+    // Over a ROM reading of the same segment that proves nothing: the bits read as 0s.
+    let zeros = standard(vec![0; 300]);
+    let got = combined(
+        &laid([a.clone(), vec![zeros], b.clone()].concat(), 0.0),
+        &[(Source::Channel(Channel::Left), &donor)],
+    );
+    assert_eq!(bytes(&got.blocks), bytes(&whole), "{:?}", got.findings);
+}
+
+#[test]
+fn turbo_readings_tie_by_how_many_read_alike_and_the_rest_is_voted_byte_by_byte() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let tape: Vec<Block> = [a.clone(), vec![read_block(turbo_bytes(0))]].concat();
+    let other: Vec<Block> = [a.clone(), vec![read_block(turbo_bytes(0x40))]].concat();
+    let left = laid(tape.clone(), 2.0);
+    let right = laid(tape.clone(), -2.0);
+    // Two channels alike outvote the mix's reading.
+    let got = combined(
+        &laid(other.clone(), 0.0),
+        &[(Source::Channel(Channel::Left), &left), (Source::Channel(Channel::Right), &right)],
+    );
+    assert_eq!(bytes(&got.blocks), bytes(&tape));
+    assert_eq!(got.findings, [Finding::BothChannels { block: 2 }]);
+    // One channel alone does not: the reading kept prevails.
+    let got = combined(&laid(other.clone(), 0.0), &[(Source::Channel(Channel::Left), &left)]);
+    assert_eq!(bytes(&got.blocks), bytes(&other));
+    assert!(got.findings.is_empty(), "{:?}", got.findings);
+    // Three readings each wrong in one byte of their own: the majority of each byte is taken.
+    let wrong = |at: usize| {
+        let mut d = turbo_bytes(0);
+        d[at] ^= 0x10;
+        laid([a.clone(), vec![read_block(d)]].concat(), 0.0)
+    };
+    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
+    let mut base = mix.clone();
+    vote(&mut base, &[&mix, &l, &r]);
+    assert_eq!(bytes(&base.blocks), bytes(&tape));
+    assert_eq!(base.findings, [Finding::Voted { block: 2, readings: 3 }]);
+    // Two readings cannot vote.
+    let mut base = mix.clone();
+    vote(&mut base, &[&mix, &l]);
+    assert_eq!(bytes(&base.blocks), bytes(&mix.blocks));
 }

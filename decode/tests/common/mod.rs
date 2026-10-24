@@ -101,11 +101,25 @@ pub fn pulses(lengths: &[u64]) -> Vec<Pulse> {
 /// lost its pause. The first difference, in words.
 pub fn same_tape(got: &[Block], want: &[Block], speed: RangeInclusive<f64>) -> Result<(), String> {
     let pause = |b: &Block| match b.body {
-        Body::Standard { pause, .. } | Body::Csw { pause, .. } | Body::Pause { pause } => pause,
+        Body::Standard { pause, .. }
+        | Body::Turbo { pause, .. }
+        | Body::Csw { pause, .. }
+        | Body::Pause { pause } => pause,
         _ => 0,
     };
     let without_pause = |b: &Block| match &b.body {
         Body::Standard { data, .. } => Body::Standard { pause: 0, data: data.clone() },
+        Body::Turbo { pilot, sync1, sync2, zero, one, pilot_len, used_bits, data, .. } => Body::Turbo {
+            pilot: *pilot,
+            sync1: *sync1,
+            sync2: *sync2,
+            zero: *zero,
+            one: *one,
+            pilot_len: *pilot_len,
+            used_bits: *used_bits,
+            pause: 0,
+            data: data.clone(),
+        },
         Body::Csw { sample_rate, compression, pulse_count, data, .. } => Body::Csw {
             pause: 0,
             sample_rate: *sample_rate,

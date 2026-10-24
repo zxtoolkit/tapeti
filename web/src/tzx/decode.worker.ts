@@ -14,7 +14,7 @@ interface DecodeExports {
   memory: WebAssembly.Memory;
   core_alloc(len: number): number;
   core_free(ptr: number, len: number): void;
-  decode_recording(ptr: number, len: number, decode: number, channel: number, filter: number): number;
+  decode_recording(ptr: number, len: number, decode: number, channel: number, filter: number, loader: number): number;
 }
 
 interface Scope {
@@ -31,7 +31,7 @@ scope.onmessage = async (e) => {
     const x = instance.exports as unknown as DecodeExports;
     const at = x.core_alloc(job.request.length);
     new Uint8Array(x.memory.buffer, at, job.request.length).set(job.request);
-    const out = x.decode_recording(at, job.request.length, job.decode, job.channel, job.filter);
+    const out = x.decode_recording(at, job.request.length, job.decode, job.channel, job.filter, job.loader);
     x.core_free(at, job.request.length);
     if (out === 0) throw new Error('The decoder could not allocate a result');
     const len = new DataView(x.memory.buffer).getUint32(out, true);

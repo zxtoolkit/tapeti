@@ -24,6 +24,7 @@ import {
   describeBlock,
   encodeHeader,
   detectPrograms,
+  decodeLoaders,
 } from '../tzx/core';
 import { NumInput } from './fields';
 import { createBlock, CREATABLE_IDS, BLOCK_NAMES, Block, StandardBlock } from '../tzx/types';
@@ -385,8 +386,8 @@ function SnapshotImport({ d }: { d: Extract<Dialog, { kind: 'snapshot' }> }) {
   );
 }
 
-/** A recording was opened: decode it into blocks or keep it as raw signal, which channel, and
- *  whether to filter it. The desktop app's "Import recording" dialog. */
+/** A recording was opened: decode it into blocks or keep it as raw signal, with which loader and
+ *  channel, and whether to filter it. The desktop app's "Import recording" dialog. */
 function RecordingImport({ d }: { d: Extract<Dialog, { kind: 'recording' }> }) {
   const s = d.summary;
   const audio = !s.keptCsw;
@@ -395,9 +396,11 @@ function RecordingImport({ d }: { d: Extract<Dialog, { kind: 'recording' }> }) {
   const [channel, setChannel] = useState(3);
   const shownChannel = !decode && channel === 3 ? 0 : channel;
   const [filter, setFilter] = useState(false);
+  const loaders = decodeLoaders();
+  const [loader, setLoader] = useState(0);
   const go = () => {
     close();
-    importRecording(d.side, d.name, d.request, { decode, channel: shownChannel, filter: audio && filter }, d.insertAtCursor);
+    importRecording(d.side, d.name, d.request, { decode, channel: shownChannel, filter: audio && filter, loader }, d.insertAtCursor);
   };
   const rate = s.format === 'OUT' ? 'T-states at 3.5 MHz' : `${fmtNum(s.rateHz)} Hz`;
   const highKhz = Math.min(4000, 0.45 * s.rateHz) / 1000;
@@ -416,6 +419,12 @@ function RecordingImport({ d }: { d: Extract<Dialog, { kind: 'recording' }> }) {
           <option value={1}>Blocks, decoded</option>
           <option value={0}>Raw signal</option>
         </select>
+        {decode && <>
+          <label>Loader</label>
+          <select value={loader} onChange={(e) => setLoader(Number((e.target as HTMLSelectElement).value))}>
+            {loaders.map((l, i) => <option value={i}>{l.title}</option>)}
+          </select>
+        </>}
         {audio && s.channels === 2 && <>
           <label>Channel</label>
           <select value={shownChannel} onChange={(e) => setChannel(Number((e.target as HTMLSelectElement).value))}>
@@ -438,7 +447,7 @@ function RecordingImport({ d }: { d: Extract<Dialog, { kind: 'recording' }> }) {
       {s.skipped.length > 0 && <p class="note">Passed over: {s.skipped.join(', ')}.</p>}
       <p class="note">
         {decode
-          ? "Standard blocks are read as the Spectrum's ROM reads them, in the background. A turbo or protected loader's blocks are kept as raw signal, which loads in an emulator as it is; hiss and noise between blocks become their pauses."
+          ? `${loaders[loader]?.about ?? ''} The decode runs in the background; hiss and noise between blocks become their pauses.`
           : audio
             ? 'The recording is kept as it is, one bit per sample. It loads in an emulator whatever loader made it, but shows no headers or programs until it is decoded. Hiss can become stray pulses; the filter cleans it, and changes what is kept.'
             : 'The pulses are kept exactly as they are. The tape loads in an emulator whatever loader made it, but shows no headers or programs until it is decoded.'}

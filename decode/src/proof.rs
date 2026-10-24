@@ -128,8 +128,20 @@ pub fn filled_out(proof: Proof) -> Proof {
     proof.min(Proof::Trivial)
 }
 
-/// The bytes of a block of data, if it is one.
+/// The bytes of a block of data, if it is one: a standard block's, or a turbo loader's.
 pub fn image(b: &Block) -> Option<&[u8]> {
+    match &b.body {
+        Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data),
+        _ => None,
+    }
+}
+
+/// The bytes of a standard block, if it is one: what a ROM header is, and what answers one.
+///
+/// A turbo loader's block is neither, and its bytes carry no check the decoder can make, so
+/// they are never asked for a proof: such a block stands on its reading alone
+/// (`crate::combine`).
+pub fn standard(b: &Block) -> Option<&[u8]> {
     match &b.body {
         Body::Standard { data, .. } => Some(data),
         _ => None,
@@ -157,9 +169,9 @@ pub fn between(front: Option<&[u8]>, data: &[u8], behind: Option<&[u8]>) -> Proo
 /// What block `i` of `blocks` proves, the header in front and the block behind counted
 /// ([`between`]).
 ///
-/// Either is the nearest block of data that way; pauses and raw signal between do not count.
-/// Nothing for a block that is no data.
+/// Either is the nearest standard block that way; pauses, raw signal and a turbo loader's
+/// blocks between do not count. Nothing for a block that is no standard block ([`standard`]).
 pub fn at(blocks: &[Block], i: usize) -> Proof {
-    let Some(data) = image(&blocks[i]) else { return Proof::None };
-    between(blocks[..i].iter().rev().find_map(image), data, blocks[i + 1..].iter().find_map(image))
+    let Some(data) = standard(&blocks[i]) else { return Proof::None };
+    between(blocks[..i].iter().rev().find_map(standard), data, blocks[i + 1..].iter().find_map(standard))
 }

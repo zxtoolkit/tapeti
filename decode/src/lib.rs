@@ -8,6 +8,7 @@ pub mod combine;
 pub mod entry;
 pub mod fallback;
 pub mod framing;
+pub mod loaders;
 pub mod proof;
 pub mod pulses;
 pub mod readers;

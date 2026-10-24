@@ -46,6 +46,8 @@ export interface RecordingChoice {
   /** 0 both mixed, 1 left, 2 right, 3 whichever decodes best (both mixed for raw signal). */
   channel: number;
   filter: boolean;
+  /** A position in `decodeLoaders()`' list: 0 for the loaders the tape names. */
+  loader: number;
 }
 
 /** The recording dialog's Import: the work goes to a Worker, and the tape lands when it is done. */
@@ -114,6 +116,7 @@ export function importRecording(side: Side, name: string, request: Uint8Array, c
     decode: choice.decode ? 1 : 0,
     channel: choice.channel,
     filter: choice.filter ? 1 : 0,
+    loader: choice.loader,
   };
   worker.postMessage(job);
 }

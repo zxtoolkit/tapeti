@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tapeti_core::audio::TSTATES_PER_SEC;
 use tapeti_core::types::Body;
 use tapeti_decode::entry::{self, Channels, Decoded, Finding as Found};
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::pulses::Pulse;
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::filter::Filter;
@@ -34,24 +35,35 @@ impl Cancel {
     }
 }
 
-/// The ROM's loader, the one the decoder reads.
-const ROM: &str = "rom";
-
-/// The loaders the dialogs offer.
+/// The ways of reading the dialogs offer: the decoder's default first (the loaders the tape
+/// names), then each loader alone, for every block.
 pub fn loaders() -> Vec<Loader> {
-    vec![Loader {
-        name: ROM,
-        title: "ROM loader",
-        about: "Standard blocks, read as the Spectrum's ROM reads them; anything else is kept as raw signal.",
-    }]
+    Loaders::all()
+        .into_iter()
+        .map(|l| Loader {
+            name: match l {
+                Loaders::Recognised => None,
+                Loaders::Only(loader) => Some(loader.name()),
+            },
+            title: l.title(),
+            about: l.about(),
+        })
+        .collect()
+}
+
+/// The decoder's way of reading that `choice` asks for.
+fn loaders_of(choice: DecodeChoice) -> Result<Loaders, String> {
+    match choice.loader {
+        None => Ok(Loaders::Recognised),
+        Some(name) => tapeti_decode::loaders::Loader::by_name(name)
+            .map(Loaders::Only)
+            .ok_or_else(|| format!("There is no loader called \"{name}\".")),
+    }
 }
 
 /// Whether the decoder takes `choice`.
 pub fn check(choice: DecodeChoice) -> Result<(), String> {
-    match choice.loader {
-        None | Some(ROM) => Ok(()),
-        Some(name) => Err(format!("There is no loader called \"{name}\".")),
-    }
+    loaders_of(choice).map(|_| ())
 }
 
 /// About how much memory decoding the file at `path` peaks at: the file, which is read whole,
@@ -80,7 +92,7 @@ pub fn decode_file(
     progress: &mut dyn FnMut(Progress),
     cancel: &Cancel,
 ) -> Result<Decode, DecodeError> {
-    check(choice).map_err(DecodeError::Failed)?;
+    let loaders = loaders_of(choice).map_err(DecodeError::Failed)?;
     let name = crate::files::file_name(path);
     let bytes = std::fs::read(path).map_err(|e| DecodeError::Failed(format!("{name}: {e}")))?;
     let filter = |rate_hz| if choice.filter { entry::tape_band(rate_hz) } else { Filter::None };
@@ -94,6 +106,7 @@ pub fn decode_file(
         &name,
         &bytes,
         channels_of(choice.channel),
+        loaders,
         filter(rate_hz),
         window,
         &crate::tape::inflate,
@@ -104,7 +117,7 @@ pub fn decode_file(
         entry::DecodeError::Cancelled => DecodeError::Cancelled,
         e => failed(e),
     })?;
-    Ok(from_decoded(path, decoded, true))
+    Ok(from_decoded(path, decoded, Some(loaders)))
 }
 
 /// Decode a signal the caller already has: `pulses` are the lengths of the pulses that make it
@@ -116,7 +129,7 @@ pub fn decode_pulses(
     grid_hz: u32,
     choice: DecodeChoice,
 ) -> Result<Decode, DecodeError> {
-    check(choice).map_err(DecodeError::Failed)?;
+    let loaders = loaders_of(choice).map_err(DecodeError::Failed)?;
     let scale = f64::from(TSTATES_PER_SEC) / f64::from(grid_hz);
     let mut at = 0u64;
     let pulses: Vec<Pulse> = pulses
@@ -127,18 +140,18 @@ pub fn decode_pulses(
             pulse
         })
         .collect();
-    let decoded = entry::decode_pulses(&pulses, grid_hz, &mut |_| {}, &AtomicBool::new(false))
+    let decoded = entry::decode_pulses_as(loaders, &pulses, grid_hz, &mut |_| {}, &AtomicBool::new(false))
         .map_err(|e| DecodeError::Failed(e.to_string()))?;
-    Ok(from_decoded(Path::new(label), decoded, false))
+    Ok(from_decoded(Path::new(label), decoded, None))
 }
 
 fn failed(e: impl std::fmt::Display) -> DecodeError {
     DecodeError::Failed(e.to_string())
 }
 
-/// Everything a decode said, as plain data. `audio`: whether it was a recording file rather than
-/// a signal handed over as pulses, which has no measured rows.
-fn from_decoded(path: &Path, d: Decoded, audio: bool) -> Decode {
+/// Everything a decode said, as plain data. `asked`: how a recording file was asked to be read,
+/// for its measured rows; `None` for a signal handed over as pulses, which has none.
+fn from_decoded(path: &Path, d: Decoded, asked: Option<Loaders>) -> Decode {
     let n = d.blocks.len();
     let findings = d
         .findings
@@ -177,13 +190,12 @@ fn from_decoded(path: &Path, d: Decoded, audio: bool) -> Decode {
         })
         .collect();
     let checksums_valid = standard.iter().filter(|data| data.iter().fold(0, |x, &b| x ^ b) == 0).count();
-    let measured = if audio {
-        vec![
+    let measured = match asked {
+        Some(asked) => vec![
             ("Signal".to_string(), vec![format!("{} samples a second", d.rate_hz)]),
-            ("Loader".to_string(), vec![loaders()[0].title.to_string()]),
-        ]
-    } else {
-        Vec::new()
+            ("Loader".to_string(), read_by(&d, asked, standard.len())),
+        ],
+        None => Vec::new(),
     };
     Decode {
         path: path.to_path_buf(),
@@ -197,6 +209,28 @@ fn from_decoded(path: &Path, d: Decoded, audio: bool) -> Decode {
         floor_only: standard.is_empty(),
         blocks: d.blocks,
     }
+}
+
+/// The "Loader" row: how the decode was asked to read, then each loader that read a block and
+/// how many. Standard blocks are the ROM's reading; a turbo loader's blocks say so in a finding.
+fn read_by(d: &Decoded, asked: Loaders, standard: usize) -> Vec<String> {
+    use tapeti_decode::loaders::Loader;
+    let mut counts = vec![0usize; Loader::ALL.len()];
+    counts[0] = standard;
+    for f in &d.findings {
+        if let Found::ReadBy { loader, .. } = f {
+            if let Some(i) = Loader::ALL.iter().position(|l| l == loader) {
+                counts[i] += 1;
+            }
+        }
+    }
+    let mut lines = vec![asked.title().to_string()];
+    for (loader, n) in Loader::ALL.into_iter().zip(counts) {
+        if n > 0 {
+            lines.push(format!("{}: {n} block{}", loader.title(), if n == 1 { "" } else { "s" }));
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -279,6 +313,33 @@ mod tests {
         assert!(d.floor_only);
         let choice = DecodeChoice { loader: Some("speedlock"), ..DecodeChoice::default() };
         assert!(check(choice).is_err());
-        assert!(loaders().iter().all(|l| check(DecodeChoice { loader: Some(l.name), ..choice }).is_ok()));
+        assert!(loaders().iter().all(|l| check(DecodeChoice { loader: l.name, ..choice }).is_ok()));
+        assert_eq!(loaders()[0].name, None, "the default comes first");
+    }
+
+    /// A turbo loader's blocks are counted in the Loader row by the finding that says which
+    /// loader read them; the ROM's by being standard blocks.
+    #[test]
+    fn the_loader_row_counts_the_blocks_each_loader_read() {
+        use tapeti_decode::loaders::{Loader, Signature};
+        let d = Decoded {
+            blocks: vec![
+                Block::new(Body::Standard { pause: 1000, data: with_checksum(&[1]) }),
+                Block::new(Loader::Alkatraz.block(vec![1, 2, 3], 3000, 8)),
+                Block::new(Loader::Alkatraz.block(vec![4], 3000, 8)),
+            ],
+            extents: Vec::new(),
+            findings: vec![
+                Found::Loader { block: 0, loader: Loader::Alkatraz, signature: Signature::Alkatraz },
+                Found::ReadBy { block: 1, loader: Loader::Alkatraz },
+                Found::ReadBy { block: 2, loader: Loader::Alkatraz },
+            ],
+            rate_hz: 44100,
+            collapsed_ends: [0; 2],
+        };
+        let rows = read_by(&d, Loaders::Recognised, 1);
+        assert_eq!(rows, ["Recognised from the tape", "ROM loader: 1 block", "Alkatraz loader: 2 blocks"]);
+        let d = Decoded { findings: Vec::new(), ..d };
+        assert_eq!(read_by(&d, Loaders::Only(Loader::Rom), 1), ["ROM loader only", "ROM loader: 1 block"]);
     }
 }

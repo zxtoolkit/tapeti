@@ -450,10 +450,11 @@ pub struct Store {
 }
 
 /// How a recording is to be decoded: what the dialogs offer. The default is the
-/// decoder's own loader, whichever channel decodes best, no filter.
+/// loaders the tape names, whichever channel decodes best, no filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodeChoice {
-    /// A loader by the decoder's name for it; `None` is its default.
+    /// A loader by the decoder's name for it, read with for every block; `None` is its
+    /// default, the ROM's until a block names a custom loader.
     pub loader: Option<&'static str>,
     pub channel: ChannelChoice,
     /// Band-pass the signal first: for a recording with hum or hiss on it.

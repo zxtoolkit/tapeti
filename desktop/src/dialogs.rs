@@ -92,6 +92,8 @@ pub struct RecordingState {
     pub bytes: Vec<u8>,
     pub summary: Summary,
     pub insert_at_cursor: bool,
+    /// The loader to read with: `None` for the ones the tape names ([`DecodeChoice::loader`]).
+    pub loader: Option<&'static str>,
     pub channel: ChannelChoice,
     pub filter: bool,
     /// The file, which a decode reads on a thread of its own; without one the recording can only
@@ -178,6 +180,7 @@ impl Dialog {
             bytes,
             summary,
             insert_at_cursor,
+            loader: None,
             channel: ChannelChoice::Best,
             filter: false,
             decode: path.is_some(),
@@ -888,6 +891,12 @@ fn recording_body(ui: &mut Ui, app: &mut App, s: &mut RecordingState, tok: &Toke
         w::combo(ui, "recording-decode", &mut s.decode, &options, 160.0, s.path.is_some());
         ui.end_row();
 
+        if s.decode {
+            ui.label("Loader");
+            w::combo(ui, "recording-loader", &mut s.loader, &crate::recording::loader_options(), 220.0, true);
+            ui.end_row();
+        }
+
         if audio && sum.channels == 2 {
             ui.label("Channel");
             let mut options = vec![
@@ -943,16 +952,19 @@ fn recording_body(ui: &mut Ui, app: &mut App, s: &mut RecordingState, tok: &Toke
         w::note(ui, tok, format!("Passed over: {}.", sum.skipped.join(", ")));
     }
     let note = if s.decode {
-        "Standard blocks are read as the Spectrum's ROM reads them, in the background. A turbo or \
-         protected loader's blocks are kept as raw signal, which loads in an emulator as it is; \
-         hiss and noise between blocks become their pauses."
+        format!(
+            "{} The decode runs in the background; hiss and noise between blocks become their pauses.",
+            crate::recording::loader_about(s.loader)
+        )
     } else if audio {
         "The recording is kept as it is, one bit per sample. It loads in an emulator whatever \
          loader made it, but shows no headers or programs until it is decoded. Hiss can become \
          stray pulses; the filter cleans it, and changes what is kept."
+            .to_string()
     } else {
         "The pulses are kept exactly as they are. The tape loads in an emulator whatever loader \
          made it, but shows no headers or programs until it is decoded."
+            .to_string()
     };
     w::note(ui, tok, note);
 
@@ -967,7 +979,7 @@ fn recording_body(ui: &mut Ui, app: &mut App, s: &mut RecordingState, tok: &Toke
     });
     if go && s.decode {
         if let Some(path) = &s.path {
-            let choice = DecodeChoice { loader: None, channel: s.channel, filter: audio && s.filter };
+            let choice = DecodeChoice { loader: s.loader, channel: s.channel, filter: audio && s.filter };
             files::decode_recording(&mut app.store, s.side, path, choice, s.insert_at_cursor);
             return Outcome::Close;
         }

@@ -13,6 +13,8 @@ export interface DecodeJob {
   channel: number;
   /** 1 for the tape band-pass. */
   filter: number;
+  /** A position in `decodeLoaders()`' list: 0 for the loaders the tape names. */
+  loader: number;
 }
 
 /** How far a decode has come: the blocks read so far, and the share of the work done, 0 to 1. */

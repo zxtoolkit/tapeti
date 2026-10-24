@@ -13,6 +13,7 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::combine::{merge, Source};
 use tapeti_decode::entry::{decode_file, decode_pulses, Channels, Decoded, Extent, Finding};
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::{detect_pulses_sliced, Baseline, Slicer};
 use tapeti_decode::waveform::filter::Filter;
@@ -80,8 +81,18 @@ fn decode(x: &[f32]) -> Decoded {
     let no_zlib = |_: &[u8]| -> Result<Vec<u8>, String> { Err("none".into()) };
     let wav = encode_wav(x, RATE, 16);
     let mix = Channels::Only(Channel::Mix);
-    decode_file("t.wav", &wav, mix, Filter::None, None, &no_zlib, &mut |_| {}, &AtomicBool::new(false))
-        .unwrap()
+    decode_file(
+        "t.wav",
+        &wav,
+        mix,
+        Loaders::Recognised,
+        Filter::None,
+        None,
+        &no_zlib,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap()
 }
 
 fn datas(d: &Decoded) -> Vec<Vec<u8>> {

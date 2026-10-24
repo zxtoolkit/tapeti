@@ -114,13 +114,14 @@ pub struct Progress {
     pub done: f32,
 }
 
-/// A loader the decoder offers, as it describes it to a person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A way of reading the decoder offers, as it describes it to a person: a loader by name, or
+/// `None` for its default, the loaders the tape names.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loader {
-    /// The name to ask for it by.
-    pub name: &'static str,
+    /// The name to ask for it by ([`DecodeChoice::loader`]).
+    pub name: Option<&'static str>,
     pub title: &'static str,
-    pub about: &'static str,
+    pub about: String,
 }
 
 /// What the store keeps of a decode: `d.blocks`' uids are what the notes and extents
@@ -229,7 +230,7 @@ pub fn redecode_body(
     };
     ui.add_space(6.0);
 
-    loader_row(ui, tok);
+    loader_row(ui, tok, &mut s.choice.loader);
     let channels = [
         (ChannelChoice::Best, "Whichever reads best".to_string()),
         (ChannelChoice::Mix, "Mix of left and right".to_string()),
@@ -277,27 +278,35 @@ pub fn redecode_body(
     done
 }
 
-/// The loader a decode reads with, and what it reads. One until a second is written, so there is
-/// nothing to choose.
-fn loader_row(ui: &mut egui::Ui, tok: &crate::theme::Tokens) {
-    let loader = backend::loaders().remove(0);
+/// The loader a decode reads with, as a combo with the chosen one's sentence under it.
+fn loader_row(ui: &mut egui::Ui, tok: &crate::theme::Tokens, choice: &mut Reading) {
     ui.horizontal(|ui| {
         ui.add_sized([70.0, 18.0], egui::Label::new("Loader").halign(egui::Align::LEFT));
-        ui.label(loader.title);
+        crate::widgets::combo(ui, "decode-loader", choice, &loader_options(), 220.0, true);
     });
-    crate::widgets::note(ui, tok, loader.about);
+    crate::widgets::note(ui, tok, loader_about(*choice));
+}
+
+/// The ways of reading as a combo lists them: the decoder's default first.
+pub fn loader_options() -> Vec<(Reading, String)> {
+    backend::loaders().into_iter().map(|l| (l.name, l.title.to_string())).collect()
+}
+
+/// What a way of reading reads, in a sentence or two; nothing for a name the decoder lacks.
+pub fn loader_about(reading: Reading) -> String {
+    backend::loaders().into_iter().find(|l| l.name == reading).map(|l| l.about).unwrap_or_default()
 }
 
 // ---- the loader a decode read with -----------------------------------------------------
 
 /// A way of reading: the decoder's default, or a loader by name.
-type Reading = Option<&'static str>;
+pub type Reading = Option<&'static str>;
 
 /// What to call a reading where a person reads it.
 fn reading_title(reading: Reading) -> &'static str {
-    match reading {
-        None => backend::loaders()[0].title,
-        Some(name) => backend::loaders().into_iter().find(|l| l.name == name).map_or(name, |l| l.title),
+    match backend::loaders().into_iter().find(|l| l.name == reading) {
+        Some(l) => l.title,
+        None => reading.unwrap_or("an unknown loader"),
     }
 }
 
@@ -483,7 +492,7 @@ pub fn decode_run_body(
         if n == 1 { "it" } else { "them" },
     ));
     ui.add_space(6.0);
-    loader_row(ui, tok);
+    loader_row(ui, tok, &mut s.loader);
     w::note(ui, tok, "Nothing is changed unless data blocks are found. The change can be undone.");
 
     let mut done = false;

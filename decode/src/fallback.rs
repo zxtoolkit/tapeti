@@ -12,9 +12,7 @@
 //! pause it lasts.
 
 use crate::capture::csw_of_runs;
-use crate::framing::{
-    bit_timeout, leader_pair, Speed, BYTE_PULSES, GLITCH_MOST, LEADER_PAIRS, SHORT_LEADER_PAIRS,
-};
+use crate::framing::{BYTE_PULSES, GLITCH_MOST, LEADER_PAIRS, ROM, SHORT_LEADER_PAIRS};
 use crate::pulses::Pulse;
 use std::ops::Range;
 use tapeti_core::audio::TSTATES_PER_SEC;
@@ -102,7 +100,7 @@ pub(crate) fn rom_pilot(gap: &[Pulse]) -> Option<Range<usize>> {
         let mut from = phase;
         let mut k = phase;
         while k + 1 < gap.len() {
-            if !leader_pair(pair(k), false) {
+            if !ROM.leader_pair(pair(k), false) {
                 k += 2;
                 from = k;
                 continue;
@@ -140,7 +138,7 @@ pub(crate) fn pilot_in_pieces(gap: &[Pulse]) -> bool {
         let mut k = phase;
         while k + 1 < gap.len() {
             let from = k;
-            while k + 1 < gap.len() && leader_pair(pair(k), false) {
+            while k + 1 < gap.len() && ROM.leader_pair(pair(k), false) {
                 k += 2;
             }
             if k - from >= 2 * SHORT_LEADER_PAIRS {
@@ -191,7 +189,8 @@ const PILOT_PACE: f64 = 0.15;
 /// follows the hole, leaves a pilot and at most fragments of it behind in the gap. A block that
 /// fades under the edge detector's minimum level leaves the same, and so does a pilot with no block
 /// behind it on the tape; the pulses cannot tell them apart ([`crate::entry::Finding::Collapsed`]
-/// names the pilot). A bit is a pair the bit loop takes before it runs out ([`bit_timeout`]) at
+/// names the pilot). A bit is a pair the ROM's bit loop takes before it runs out
+/// ([`crate::framing::Scheme::bit_timeout`]) at
 /// the pilot's speed, and longer than [`GLITCH_MOST`] twice, half the shortest 0 bit's pair the
 /// ROM loads: treble loss that merges a block's halves moves its edges but keeps its pairs about
 /// a bit long, where the tone of a motor or a deck's noise behind a pilot that a recording ends
@@ -201,8 +200,8 @@ const PILOT_PACE: f64 = 0.15;
 /// nothing: the gap plays as it did, and the decode says what is in it.
 pub(crate) fn burst_behind(gap: &[Pulse], pilot: Range<usize>) -> bool {
     let half = gap[pilot.clone()].iter().map(|p| p.tstates).sum::<f64>() / pilot.len() as f64;
-    let speed = Speed::of_pilot(half);
-    let bit = |pair: f64| pair > speed.of(2.0 * GLITCH_MOST) && pair <= speed.of(bit_timeout(1));
+    let speed = ROM.speed(half);
+    let bit = |pair: f64| pair > speed.of(2.0 * GLITCH_MOST) && pair <= speed.of(ROM.bit_timeout(1));
     (0..2).any(|phase| {
         let mut run = 0;
         for k in (pilot.end + phase..gap.len().saturating_sub(1)).step_by(2) {

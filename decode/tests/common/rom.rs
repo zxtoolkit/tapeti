@@ -3,7 +3,7 @@
 
 //! The 48K ROM's loader (`LD-BYTES`, 0556 to 0604) run over a pulse list, read by read, at each
 //! of the 59 phases its sampling loop can have against the signal: whether a Spectrum loads a
-//! block at every phase, at some or at none.
+//! block at every phase, at some or at none. A copy of it with other constants runs by its [`Loop`].
 //!
 //! The loader reads the EAR bit every 59 T-states while waiting for an edge, seen at the first
 //! read after it; the delay to the next read depends on where the loader is (such as the 358 T
@@ -34,14 +34,61 @@ const SYNC_FROM_LEADER: f64 = 523.0;
 const SYNC: f64 = 517.0;
 /// The second sync pulse.
 const SYNC2: f64 = 505.0;
-/// The first edge of the flag's first bit, from the second sync pulse.
-const BIT_FLAG: f64 = 550.0;
-/// The first edge of the first data byte's first bit, behind the flag's check.
-const BIT_FIRST_BYTE: f64 = 657.0;
-/// The first edge of the first bit of every later byte, the checksum included.
-const BIT_BYTE: f64 = 653.0;
-/// The first edge of a bit inside a byte.
-const BIT: f64 = 538.0;
+/// A loader's bit loop: the ROM's `LD-8-BITS`, or another loader's copy of the ROM's loop with
+/// its own constants ([`Loop::ROM`], [`Loop::ALKATRAZ`]). The leader and sync loops are the
+/// ROM's for every loader here, as their bounds show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loop {
+    /// The first edge of the block's first bit, from the second sync pulse.
+    pub bit_flag: f64,
+    /// The first edge of the second byte's first bit, behind the first byte's check.
+    pub bit_first_byte: f64,
+    /// The first edge of the first bit of every later byte, the checksum included.
+    pub bit_byte: f64,
+    /// The first edge of a bit inside a byte.
+    pub bit: f64,
+    /// The bit loop's counter at a pair's start.
+    pub bit_b: u8,
+    /// The counter at a byte's first bit but the first byte's.
+    pub byte_b: u8,
+    /// A pair whose counter ends above this is a 1.
+    pub one: u8,
+    /// Whether the first byte must be the flag asked for, and the bytes XOR to zero: the ROM's
+    /// checks, which a loader with a check of its own does not make.
+    pub rom_checks: bool,
+}
+
+impl Loop {
+    /// The ROM's: `LD-MARKER` and `LD-8-BITS`, 79 reads to a pair at most, a 1 from 28 reads.
+    pub const ROM: Loop = Loop {
+        bit_flag: 550.0,
+        bit_first_byte: 657.0,
+        bit_byte: 653.0,
+        bit: 538.0,
+        bit_b: 0xB0,
+        byte_b: 0xB2,
+        one: 0xCB,
+        rom_checks: true,
+    };
+
+    /// Alkatraz's: the ROM's loop with the counter from `0xD7`, 40 reads to a pair at most, a 1
+    /// from 14 reads (`CP 0xE4`). Its other work, from the loader's bounds at every phase (a 0
+    /// pair to 1,655 T, a 1 pair from 1,721 T, the loop run out past 3,221 T): 538 T inside a
+    /// byte as the ROM's, 545 T at a byte's first bit and 511 T at the block's first, the ROM's
+    /// own leader-pair figures. The second byte's first bit is not told apart by the bounds and
+    /// is taken as every later byte's.
+    pub const ALKATRAZ: Loop = Loop {
+        bit_flag: 511.0,
+        bit_first_byte: 545.0,
+        bit_byte: 545.0,
+        bit: 538.0,
+        bit_b: 0xD7,
+        byte_b: 0xD7,
+        one: 0xE4,
+        rom_checks: false,
+    };
+}
+
 /// The edge searched for after a restart: `CALL LD-EDGE-1`, its delay and the first read. Where
 /// a restart comes from moves this by a few dozen T-states, which only moves the phase.
 const START: f64 = 402.0;
@@ -59,12 +106,6 @@ const LEADER_FEW: u8 = 0xC6;
 const SYNC_B: u8 = 0xC9;
 /// A pulse whose counter ends at this or higher, 11 reads or more, is pilot.
 const SYNC_PILOT: u8 = 0xD4;
-/// The bit loop's counter: 79 reads to a pair at most.
-const BIT_B: u8 = 0xB0;
-/// The counter of a byte's first bit but the flag's, two reads on.
-const BYTE_B: u8 = 0xB2;
-/// A pair whose counter ends above this, 28 reads or more from `BIT_B`, is a 1.
-const ONE: u8 = 0xCB;
 
 /// What one call of `LD-BYTES` did.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +121,7 @@ pub struct Load {
 
 /// The loader at some point of a signal.
 pub struct Loader {
+    lp: Loop,
     /// Where each pulse ends: the edges, in T-states. Pulse `k` ends at edge `k`; the last ends the
     /// signal and is none.
     edges: Vec<f64>,
@@ -90,8 +132,13 @@ pub struct Loader {
 }
 
 impl Loader {
-    /// The loader on `pulses`, whose first read for an edge comes `phase` T-states into them.
+    /// The ROM's loader on `pulses`, whose first read for an edge comes `phase` T-states into them.
     pub fn new(pulses: &[Pulse], phase: f64) -> Self {
+        Self::with(Loop::ROM, pulses, phase)
+    }
+
+    /// The loader with the bit loop `lp` on `pulses`, its first read `phase` T-states into them.
+    pub fn with(lp: Loop, pulses: &[Pulse], phase: f64) -> Self {
         let mut t = 0.0;
         let mut edges: Vec<f64> = pulses
             .iter()
@@ -101,7 +148,7 @@ impl Loader {
             })
             .collect();
         edges.pop();
-        Loader { edges, now: phase - START, seen: 0 }
+        Loader { lp, edges, now: phase - START, seen: 0 }
     }
 
     /// How many edges lie at or before `t`, from `seen` on.
@@ -162,8 +209,10 @@ impl Loader {
 
     /// One call of `LD-BYTES` for a block of flag `flag` and `len` bytes behind it, checksum aside,
     /// from where the loader is. It looks for a leader until the signal ends, and leaves the loader
-    /// where it returned.
+    /// where it returned. A loader without the ROM's checks reads `len + 2` bytes whatever they
+    /// are, and `loaded` says it read them all.
     pub fn load(&mut self, flag: u8, len: usize) -> Load {
+        let lp = self.lp;
         'start: loop {
             let failed = |sync, bytes| Load { sync, bytes, loaded: false };
             if !self.any_edge() {
@@ -199,23 +248,23 @@ impl Loader {
                 let mut byte = 0u8;
                 for bit in 0..8 {
                     let (first, start) = match (k, bit) {
-                        (0, 0) => (BIT_FLAG, BIT_B),
-                        (1, 0) => (BIT_FIRST_BYTE, BYTE_B),
-                        (_, 0) => (BIT_BYTE, BYTE_B),
-                        _ => (BIT, BIT_B),
+                        (0, 0) => (lp.bit_flag, lp.bit_b),
+                        (1, 0) => (lp.bit_first_byte, lp.byte_b),
+                        (_, 0) => (lp.bit_byte, lp.byte_b),
+                        _ => (lp.bit, lp.bit_b),
                     };
                     let Some(b) = self.pair(first, start) else {
                         return failed(sync, bytes);
                     };
-                    byte = byte << 1 | u8::from(b > ONE);
+                    byte = byte << 1 | u8::from(b > lp.one);
                 }
                 bytes.push(byte);
                 parity ^= byte;
-                if k == 0 && byte != flag {
+                if lp.rom_checks && k == 0 && byte != flag {
                     return failed(sync, bytes);
                 }
             }
-            return Load { sync, bytes, loaded: parity == 0 };
+            return Load { sync, bytes, loaded: !lp.rom_checks || parity == 0 };
         }
     }
 }

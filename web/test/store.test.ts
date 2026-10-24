@@ -6,7 +6,7 @@ import {
   tapes, locked, clipboard, insertBlocks, unitIndices, moveUnit, undo, redo, markSaved, toggleCollapse, groupSelection,
   copyUnit, paste, deleteUnit, setCursor, selectUids, commit, collapseAll, dialog,
 } from '../src/state/store';
-import { groupRanges, serializeTzx, fileHashes, renderWav, coreModule, recordingRequest } from '../src/tzx/core';
+import { groupRanges, serializeTzx, fileHashes, renderWav, coreModule, recordingRequest, decodeLoaders } from '../src/tzx/core';
 import { decodeTape } from '../src/tzx/wire';
 import { MAX_RECORDING_BYTES } from '../src/state/recordings';
 import type { Dialog } from '../src/state/store';
@@ -196,9 +196,9 @@ describe('store: undo and dirty tracking', () => {
     const before = scope.self;
     const fake = { onmessage: null as ((e: { data: DecodeJob }) => Promise<void>) | null, postMessage: (m: DecodeAnswer) => answers.push(m) };
     scope.self = fake;
+    const job = { module: coreModule(), request: recordingRequest('t.wav', wav), channel: 0, filter: 0, loader: 0 };
     try {
       await import('../src/tzx/decode.worker');
-      const job = { module: coreModule(), request: recordingRequest('t.wav', wav), channel: 0, filter: 0 };
       await fake.onmessage!({ data: { ...job, decode: 1 } });
       await fake.onmessage!({ data: { ...job, decode: 0 } });
     } finally {
@@ -222,6 +222,28 @@ describe('store: undo and dirty tracking', () => {
     expect((decoded.blocks[0] as StandardBlock).data).toEqual(block.data);
     expect(decoded.warnings).toEqual(['I\t-\tlead-in: 0.2 s of silence before the first block, left out']);
     expect(tape(tapes[1]).blocks.map((b) => b.id)).toEqual([0x15]);
+
+    // The ways of reading the dialog offers: the loaders the tape names first, then the ROM's
+    // alone and each custom loader; a position in the list is the job's `loader`, and the ROM's
+    // alone reads the same block.
+    const loaders = decodeLoaders();
+    expect(loaders.length).toBeGreaterThanOrEqual(3);
+    expect(loaders[0].title).toBe('Recognised from the tape');
+    expect(loaders[1].title).toBe('ROM loader only');
+    expect(loaders.map((l) => l.title)).toContain('Alkatraz loader');
+    expect(loaders.every((l) => l.about.length > 0)).toBe(true);
+    answers.length = 0;
+    scope.self = fake;
+    try {
+      await fake.onmessage!({ data: { ...job, decode: 1, loader: 1 } });
+      await fake.onmessage!({ data: { ...job, decode: 1, loader: loaders.length } });
+    } finally {
+      scope.self = before;
+    }
+    const again = answers.filter((a) => !('progress' in a));
+    expect((tape(again[0]).blocks[0] as StandardBlock).data).toEqual(block.data);
+    // A position past the list is refused on the wire, as any bad request is.
+    expect(() => tape(again[1])).toThrow('There is no such loader.');
   });
 
   it('a tape with nothing left on it becomes a new tape, and undo brings it back', () => {

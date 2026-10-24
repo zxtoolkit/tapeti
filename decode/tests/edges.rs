@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses, tape_band, Channels, Decoded, Finding};
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::{
     detect, detect_on, detect_pulses, detect_pulses_each, pulses, Baseline,
@@ -53,6 +54,7 @@ fn decode_wav(wav: &[u8], filter: Filter) -> Decoded {
         "t.wav",
         wav,
         Channels::Only(Channel::Mix),
+        Loaders::Recognised,
         filter,
         None,
         &no_zlib,

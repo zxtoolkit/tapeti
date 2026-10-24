@@ -300,7 +300,9 @@ await rec.evaluate(() => {
   document.querySelector('.pane:last-child .blocklist').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
 });
 await rec.waitForSelector('.modal.recording', { timeout: 5000 });
-expect((await rec.$eval('.modal.recording', (e) => e.textContent)).includes('Blocks, decoded'), 'a dropped recording asks how to take it in');
+const recText = await rec.$eval('.modal.recording', (e) => e.textContent);
+expect(recText.includes('Blocks, decoded'), 'a dropped recording asks how to take it in');
+expect(recText.includes('Recognised from the tape'), 'and which loader to read it with');
 await rec.screenshot({ path: `${OUT}/20-recording-dialog.png` });
 await rec.click('.modal.recording button.primary');
 await rec.waitForFunction(() => document.querySelectorAll('.pane:last-child .blocklist .row').length > 0 || document.querySelector('.modal'), { timeout: 10000 });

@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses, tape_band, Channels, Decoded, Finding, PilotHeard};
+use tapeti_decode::loaders::Loaders;
 use tapeti_decode::pulses::{of_blocks, Pulse};
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::{detect_pulses, detect_pulses_sliced, Baseline, Slicer};
@@ -99,8 +100,18 @@ fn ms(ms: f64) -> usize {
 
 fn decode(wav: &[u8], channels: Channels) -> Decoded {
     let no_zlib = |_: &[u8]| -> Result<Vec<u8>, String> { Err("none".into()) };
-    decode_file("t.wav", wav, channels, Filter::None, None, &no_zlib, &mut |_| {}, &AtomicBool::new(false))
-        .unwrap()
+    decode_file(
+        "t.wav",
+        wav,
+        channels,
+        Loaders::Recognised,
+        Filter::None,
+        None,
+        &no_zlib,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap()
 }
 
 /// What a decode reports about the blocks it read.
@@ -288,6 +299,7 @@ fn judge_filtered(x: &[f32], want: &[Block], speed: (f64, f64)) -> Judged {
         "t.wav",
         &wav,
         Channels::Only(Channel::Mix),
+        Loaders::Recognised,
         tape_band(RATE),
         None,
         &no_zlib,

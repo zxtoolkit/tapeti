@@ -15,12 +15,11 @@
 //! reading prevails wherever no reading proves more than it or displaces it at the right phase
 //! (`Boundary::half_a_bit_out`), and wherever nothing answers.
 
-use super::{read_bytes, Speed, Start, GLITCH_MOST, HALF_CREST, ONE_ABOVE};
+use super::{read_bytes, Scheme, Speed, Start, GLITCH_MOST, HALF_CREST};
 use crate::fallback::TONE_RUN;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
 use std::cell::OnceCell;
-use tapeti_core::types::RomTimings;
 
 /// How near the merged pulse must come to a form's prediction for its length to decide.
 ///
@@ -84,6 +83,7 @@ pub(super) fn bits_start(
     rom: Option<usize>,
     pilot_half: f64,
     expected: Option<usize>,
+    scheme: &Scheme,
 ) -> Option<Start> {
     // The leader's last halves, by their parity: a pilot whose two kinds of edge lie apart
     // alternates between two lengths.
@@ -95,9 +95,10 @@ pub(super) fn bits_start(
     let kinds = [0, 1].map(|k| if n[k] > 0 { sum[k] / n[k] as f64 } else { pilot_half });
     let boundary = Boundary {
         pulses,
+        scheme,
         pilot_half,
         kinds,
-        speed: Speed::of_pilot(pilot_half),
+        speed: scheme.speed(pilot_half),
         expected,
         rom,
         rom_rank: OnceCell::new(),
@@ -107,7 +108,7 @@ pub(super) fn bits_start(
         if b < anchor && boundary.pilot(b) {
             continue;
         }
-        if super::pilot_runs_on(pulses, b + 1, pilot_half, true) {
+        if super::pilot_runs_on(pulses, b + 1, pilot_half, true, scheme) {
             continue;
         }
         if let Some(start) = boundary.at(b) {
@@ -123,6 +124,7 @@ pub(super) fn bits_start(
 /// What every reading behind one leader shares.
 struct Boundary<'a> {
     pulses: &'a [Pulse],
+    scheme: &'a Scheme,
     pilot_half: f64,
     /// The leader's last halves at even pulses and at odd ones, on average.
     kinds: [f64; 2],
@@ -138,7 +140,7 @@ impl Boundary<'_> {
     fn at(&self, b: usize) -> Option<Start> {
         let len = |k: usize| self.pulses.get(k).map(|p| p.tstates);
         let breaker = len(b)?;
-        let syncs = self.speed.of(f64::from(RomTimings::SYNC1) + f64::from(RomTimings::SYNC2));
+        let syncs = self.speed.of(self.scheme.sync1 + self.scheme.sync2);
         let off = |pred: f64| (breaker - pred).abs() / pred;
         let back_off = off(self.pilot_half + syncs);
         let orphan = len(b + 1).filter(|&o| self.data_half(o));
@@ -238,7 +240,8 @@ impl Boundary<'_> {
         let (t, first) = (self.pulses[b].tstates, self.pulses.get(anchor)?.tstates);
         let off_pilot = (t - self.pilot_half).abs() > HALF_CREST * self.pilot_half
             && (t - self.kinds[b % 2]).abs() > KIND_WIDTH * self.pilot_half;
-        let stretched = (t + first <= self.speed.of(ONE_ABOVE)).then_some((Start::At(anchor + 1), off_pilot));
+        let stretched =
+            (t + first <= self.speed.of(self.scheme.one_above)).then_some((Start::At(anchor + 1), off_pilot));
         let merged = (Start::At(anchor), off_pilot && t > self.pilot_half);
         stretched.into_iter().chain([merged]).find_map(|(start, boundary)| match self.rank(start) {
             Proof::Header => Some(start),
@@ -324,7 +327,7 @@ impl Boundary<'_> {
     /// Whether a half-wave of `t` T-states can be half a bit: the bit loop reads it doubled as
     /// one, and it is no glitch.
     fn data_half(&self, t: f64) -> bool {
-        t >= GLITCH_MOST && 2.0 * t <= self.speed.of(super::bit_timeout(0))
+        t >= GLITCH_MOST && 2.0 * t <= self.speed.of(self.scheme.bit_timeout(0))
     }
 
     /// The bits of a forward merge: a first bit of which only `orphan` is left, the rest from
@@ -333,10 +336,10 @@ impl Boundary<'_> {
     /// crossing the recording moved past the threshold read it otherwise.
     fn orphan(&self, orphan: f64, at: usize) -> Start {
         let start = Start::Lone(orphan, at);
-        if 2.0 * orphan <= self.speed.of(super::ONE_ABOVE) {
+        if 2.0 * orphan <= self.speed.of(self.scheme.one_above) {
             return start;
         }
-        let zero = Start::Lone(self.speed.of(f64::from(RomTimings::ZERO)), at);
+        let zero = Start::Lone(self.speed.of(self.scheme.zero), at);
         match self.reading(zero) {
             (Proof::Header, _) => zero,
             _ => start,
@@ -347,7 +350,7 @@ impl Boundary<'_> {
     /// and what they prove ([`proof::of`]): nothing where they do not end at a byte, or run
     /// short of what the header asked.
     fn reading(&self, start: Start) -> (Proof, Vec<u8>) {
-        let read = read_bytes(self.pulses, start, self.expected, self.pilot_half);
+        let read = read_bytes(self.pulses, start, self.expected, self.pilot_half, self.scheme);
         if read.short || !read.whole {
             return (Proof::None, read.bytes);
         }
@@ -387,10 +390,7 @@ impl Boundary<'_> {
         }
         let pair = orphan + next;
         let off = |nominal: f64| (pair - nominal).abs() / nominal;
-        let (zero, one) = (
-            self.speed.of(2.0 * f64::from(RomTimings::ZERO)),
-            self.speed.of(2.0 * f64::from(RomTimings::ONE)),
-        );
+        let (zero, one) = (self.speed.of(2.0 * self.scheme.zero), self.speed.of(2.0 * self.scheme.one));
         if off(zero).min(off(one)) >= off(syncs) {
             return None;
         }
@@ -400,9 +400,9 @@ impl Boundary<'_> {
             return None;
         }
         if merge_off > DECIDE {
-            let bit = if 2.0 * orphan > self.speed.of(super::ONE_ABOVE) { one } else { zero };
+            let bit = if 2.0 * orphan > self.speed.of(self.scheme.one_above) { one } else { zero };
             let (sum, merge, run) =
-                (before + orphan, syncs + bit, self.pilot_half + self.speed.of(f64::from(RomTimings::SYNC1)));
+                (before + orphan, syncs + bit, self.pilot_half + self.speed.of(self.scheme.sync1));
             if before <= self.pilot_half || (sum - merge).abs() / merge >= (sum - run).abs() / run {
                 return None;
             }
@@ -422,18 +422,15 @@ impl Boundary<'_> {
     /// are equal; only where they differ does it lie between a 0's pair and a 1's, as far from
     /// both as a pair can. So the phase shows over many pairs, and in none alone.
     fn fit(&self, from: usize) -> f64 {
-        let (zero, one) = (
-            self.speed.of(2.0 * f64::from(RomTimings::ZERO)),
-            self.speed.of(2.0 * f64::from(RomTimings::ONE)),
-        );
+        let (zero, one) = (self.speed.of(2.0 * self.scheme.zero), self.speed.of(2.0 * self.scheme.one));
         let (mut total, mut n) = (0.0, 0usize);
         for k in 0..FIT_BITS {
             let i = from + 2 * k;
             let (Some(a), Some(b)) = (self.pulses.get(i), self.pulses.get(i + 1)) else { break };
             let pair = a.tstates + b.tstates;
-            if pair > self.speed.of(super::bit_timeout(1))
-                || super::pilot_run_at(self.pulses, i, self.pilot_half)
-                || super::pilot_run_at(self.pulses, i + 1, self.pilot_half)
+            if pair > self.speed.of(self.scheme.bit_timeout(1))
+                || super::pilot_run_at(self.pulses, i, self.pilot_half, self.scheme)
+                || super::pilot_run_at(self.pulses, i + 1, self.pilot_half, self.scheme)
             {
                 break;
             }
