@@ -4,14 +4,13 @@
 //! The loaders a tape loads with: the ROM's, and each custom loader whose blocks the decoder
 //! reads, as a timing scheme ([`Scheme`]) and what in its BASIC loader names it.
 //!
-//! A tape says what is loading it. The ROM loads the first blocks, and a custom loader's BASIC
-//! program carries its name or its own code; from there the loader in memory decides how the next block is
-//! read. So the decoder reads standard blocks until one carries a loader's signature
-//! ([`recognise`]), and then reads each pilot both ways, by that loader's scheme and by the ROM's,
-//! keeping the reading that ranks higher ([`crate::entry::decode_pulses`]). A loader's blocks
-//! carry no check the decoder can make, so its reading stands on itself, below any block whose
-//! checksum holds ([`crate::proof::standard`]), and the ROM's reading of a loader's bits is one
-//! repeated value, which proves nothing either way.
+//! The ROM loads a tape's first blocks, and a custom loader's BASIC program carries its name or
+//! its own code. So the decoder reads standard blocks until one carries a loader's signature
+//! ([`recognise`]), then reads each pilot both ways, by that loader's scheme and by the ROM's,
+//! keeping the reading that ranks higher ([`crate::entry::decode_pulses`]). Most loaders' blocks
+//! carry no check the decoder can make and rank below any standard block whose checksum holds
+//! ([`crate::proof::standard`]); a loader whose blocks end in the ROM's checksum, as Paul Owens'
+//! do, ranks by it as standard blocks do ([`Scheme::checksum`], `crate::combine`).
 
 use crate::framing::{Scheme, ROM};
 use tapeti_core::types::Body;
@@ -23,18 +22,48 @@ pub enum Loader {
     Rom,
     /// The Alkatraz Protection System's turbo loader.
     Alkatraz,
+    /// The Paul Owens Protection System's turbo loader.
+    PaulOwens,
+    /// Power-Load's turbo loader, in either of its releases' speeds.
+    PowerLoad,
+    /// The Search Loader, which Activision's releases, Gremlin's and Hewson's load with: one stream
+    /// behind one pilot, the loader printing as it loads.
+    SearchLoader,
+    /// The Injectaload Loading System's turbo loader.
+    Injectaload,
+    /// The Excelerator Loader: Injectaload's routine with other border colours.
+    Excelerator,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 2] = [Loader::Rom, Loader::Alkatraz];
+    pub const ALL: [Loader; 7] = [
+        Loader::Rom,
+        Loader::Alkatraz,
+        Loader::PaulOwens,
+        Loader::PowerLoad,
+        Loader::SearchLoader,
+        Loader::Injectaload,
+        Loader::Excelerator,
+    ];
 
-    /// The row its blocks are read by.
-    pub fn scheme(self) -> &'static Scheme {
+    /// The schemes its blocks are read by: one for most loaders, one for each speed where the
+    /// releases of one loader read at more than one and nothing ahead of the blocks says which.
+    pub fn schemes(self) -> &'static [Scheme] {
         match self {
-            Loader::Rom => &ROM,
-            Loader::Alkatraz => &ALKATRAZ,
+            Loader::Rom => std::slice::from_ref(&ROM),
+            Loader::Alkatraz => std::slice::from_ref(&ALKATRAZ),
+            Loader::PaulOwens => std::slice::from_ref(&PAUL_OWENS),
+            Loader::PowerLoad => &POWER_LOAD,
+            Loader::SearchLoader => std::slice::from_ref(&SEARCH_LOADER),
+            Loader::Injectaload => std::slice::from_ref(&INJECTALOAD),
+            Loader::Excelerator => std::slice::from_ref(&EXCELERATOR),
         }
+    }
+
+    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's.
+    pub fn scheme(self) -> &'static Scheme {
+        &self.schemes()[0]
     }
 
     /// The name to ask for it by.
@@ -42,6 +71,11 @@ impl Loader {
         match self {
             Loader::Rom => "rom",
             Loader::Alkatraz => "alkatraz",
+            Loader::PaulOwens => "paul-owens",
+            Loader::PowerLoad => "power-load",
+            Loader::SearchLoader => "search-loader",
+            Loader::Injectaload => "injectaload",
+            Loader::Excelerator => "excelerator",
         }
     }
 
@@ -55,6 +89,11 @@ impl Loader {
         match self {
             Loader::Rom => "ROM loader",
             Loader::Alkatraz => "Alkatraz loader",
+            Loader::PaulOwens => "Paul Owens Protection System",
+            Loader::PowerLoad => "Power-Load",
+            Loader::SearchLoader => "Search Loader",
+            Loader::Injectaload => "Injectaload loader",
+            Loader::Excelerator => "The Excelerator Loader",
         }
     }
 
@@ -67,27 +106,68 @@ impl Loader {
                  read with its loader's windows. Recognised by its BASIC loader: the text it prints, or the code \
                  Alkatraz 2's opens with. Its blocks carry no checksum."
             }
+            Loader::PaulOwens => {
+                "The Paul Owens Protection System's turbo blocks, at 2,380 and 1,100 Hz behind the ROM's pilot \
+                 and sync, read with its loader's windows. Recognised by the text its BASIC loader carries. \
+                 Its blocks end in the ROM's checksum."
+            }
+            Loader::PowerLoad => {
+                "Power-Load's turbo blocks behind its pilot and sync, their bits at the ROM's speed or, on \
+                 most releases, twice it, read with its loader's windows at whichever speed reads; each a \
+                 stream of parts with no pause between. Recognised by the text its BASIC loader carries. Its \
+                 blocks carry no checksum."
+            }
+            Loader::SearchLoader => {
+                "The Search Loader's stream, one behind each pilot with the ROM's bits, each byte nine to \
+                 thirteen of them, read with its loader's windows; as Activision's, Gremlin's and Hewson's \
+                 releases load. Recognised by the code its BASIC loader carries. Its stream carries no \
+                 checksum the decoder can make."
+            }
+            Loader::Injectaload => {
+                "The Injectaload Loading System's turbo blocks, at 3,006 and 1,503 Hz behind the ROM's pilot and \
+                 sync, nine bits to a byte, read with its loader's windows. Recognised by the text its BASIC \
+                 loader prints."
+            }
+            Loader::Excelerator => {
+                "The Excelerator Loader's turbo blocks, Injectaload's at 3,006 and 1,503 Hz, read with its own \
+                 loader's windows, a little wider. Recognised by the text its BASIC loader prints."
+            }
         }
     }
 
-    /// The block a reading of `data` by this loader is written as: the ROM's a standard block,
-    /// a turbo loader's a Turbo Speed block at the loader's nominal timings, with the pilot's
-    /// pulses as counted and the bits of its last byte as read. 564.5 T cannot be written; 564 is
-    /// what the files other decoders made carry.
+    /// Whether its blocks end in the ROM's checksum ([`Scheme::checksum`]), as the ROM's and Paul
+    /// Owens' do. Injectaload's and Excelerator's checksum is over eight bits of each nine, so
+    /// theirs is not one.
+    pub fn checksum(self) -> bool {
+        self.scheme().checksum
+    }
+
+    /// The block a reading of `data` by this loader's first scheme is written as ([`Loader::block_at`]).
     pub fn block(self, data: Vec<u8>, pilot_pulses: usize, used_bits: u8) -> Body {
-        match self {
-            Loader::Rom => Body::Standard { pause: 0, data },
-            Loader::Alkatraz => Body::Turbo {
-                pilot: 2168,
-                sync1: 667,
-                sync2: 735,
-                zero: 564,
-                one: 1129,
-                pilot_len: pilot_pulses.min(usize::from(u16::MAX)) as u16,
-                used_bits,
-                pause: 0,
-                data,
-            },
+        self.block_at(self.scheme(), data, pilot_pulses, used_bits)
+    }
+
+    /// The block a reading of `data` by this loader's `scheme` is written as: the ROM's a standard
+    /// block, a turbo loader's a Turbo Speed block at the scheme's saver's timings, each to the whole
+    /// T-state under it, with the pilot's pulses as counted and the bits of its last byte as read,
+    /// every bit as it plays, eight to a byte. The whole T-states are what the files other
+    /// decoders made carry: Alkatraz's 564.5 T is written 564, Paul Owens' 1,590.9 T 1,590,
+    /// Power-Load's 714.3, 426.8 and 853.7 T 714, 426 and 853.
+    pub fn block_at(self, scheme: &Scheme, data: Vec<u8>, pilot_pulses: usize, used_bits: u8) -> Body {
+        if self == Loader::Rom {
+            return Body::Standard { pause: 0, data };
+        }
+        let t = |x: f64| x as u16;
+        Body::Turbo {
+            pilot: t(scheme.pilot),
+            sync1: t(scheme.sync1),
+            sync2: t(scheme.sync2),
+            zero: t(scheme.zero),
+            one: t(scheme.one),
+            pilot_len: pilot_pulses.min(usize::from(u16::MAX)) as u16,
+            used_bits,
+            pause: 0,
+            data,
         }
     }
 }
@@ -116,7 +196,169 @@ pub const ALKATRAZ: Scheme = Scheme {
     bit_c_flag: 861.0,
     second_half_most: 1524.0,
     headers: false,
+    checksum: false,
+    whole_bytes: false,
     ..ROM
+};
+
+/// Paul Owens' scheme: the ROM's, with bits at 2,380 and 1,100 Hz and its threshold three reads lower.
+///
+/// The routine is the ROM's `LD-BYTES` with the bit loop's threshold at `CP C8h` where the ROM's has
+/// `CBh` (`Loop::PAUL_OWENS` in `tests/common/rom.rs`), so every window is the ROM's but a bit's,
+/// 177 T lower: a 0 pair reads to 2,301 T at a byte's first bit, a 1 from 2,375 T, and the threshold,
+/// 2,333 T, lies inside every position's band, 2,316 to 2,360 T. Its blocks are a standard
+/// block's bytes, the flag and the ROM's checksum included (`..ROM`), but no ROM headers.
+pub const PAUL_OWENS: Scheme =
+    Scheme { zero: 735.3, one: 1590.9, one_above: 2333.0, second_half_most: 2148.0, headers: false, ..ROM };
+
+/// Power-Load's schemes: its releases' two speeds, the ROM's and twice it, read by one routine with
+/// two sets of constants.
+///
+/// The routine (`Loop::POWER_LOAD` and `Loop::POWER_LOAD_FAST` in `tests/common/rom.rs`) is the
+/// ROM's `LD-BYTES` at 58 T a read with no flag check, no verify and no checksum. Its stream reads
+/// on behind one pilot into the next part the loader's table asks for, whose first bit has a few
+/// dozen T-states of the table's work in front that neither scheme counts. Nothing ahead of the
+/// blocks says which speed a release reads at, so both schemes read each pilot
+/// (`crate::entry::own_reading`), and a block the ROM and the slow scheme read alike is the ROM's:
+/// only the checksum the stream lacks tells them apart. No ROM headers.
+pub const POWER_LOAD: [Scheme; 2] = [
+    Scheme {
+        sync1: 714.29,
+        sync2: 714.29,
+        read: 58.0,
+        sync2_c: 504.0,
+        // At the ROM's speed the leader and sync windows are the ROM's within a T-state; the threshold
+        // lies inside every position's band, 2,466 to 2,504 T.
+        one_above: 2483.0,
+        bit_c_byte: 880.0,
+        bit_c_first_byte: 890.0,
+        headers: false,
+        checksum: false,
+        ..ROM
+    },
+    Scheme {
+        sync1: 714.29,
+        sync2: 714.29,
+        zero: 426.83,
+        one: 853.66,
+        read: 58.0,
+        leader_c: 543.0,
+        leader_first_c: 509.0,
+        sync_c: 282.0,
+        sync_from_leader_c: 288.0,
+        sync2_c: 328.0,
+        // At twice the ROM's speed, as most releases load, the threshold lies inside every position's
+        // band, 1,244 to 1,282 T.
+        one_above: 1261.0,
+        bit_most: 30.0,
+        bit_c: 536.0,
+        bit_c_byte: 528.0,
+        bit_c_first_byte: 538.0,
+        bit_c_flag: 548.0,
+        second_half_most: 1152.0,
+        headers: false,
+        checksum: false,
+        ..ROM
+    },
+];
+
+/// The Search Loader's scheme: the ROM's bits behind the ROM's pilot and both sync pulses at 735 T,
+/// read by a loader of its own whose windows lie within a read of the ROM's.
+///
+/// Counted from the loader at `F884`, read off a release's memory. The lock counts as the ROM's does
+/// but with no second's wait in front, then throws one pair away. A byte is nine to thirteen pairs
+/// (`tests/searchloader.rs` writes them), with a character of the loader's text printed between some
+/// in room the saver leaves, so where a byte begins depends on its bits and the scheme reads every
+/// pair alike, a stream of bits as it plays. No checksum and no ROM headers.
+pub const SEARCH_LOADER: Scheme = Scheme {
+    sync1: 735.0,
+    sync2: 735.0,
+    // The edge routine (`F8FC`) delays by `LD A,19h` turns of `DEC A; JP NZ`, 361 T against the ROM's
+    // 358, with a 59 T sampling loop that never tests BREAK and a way out that leaves the border alone,
+    // 80 T against the ROM's 105.
+    leader_c: 851.0,
+    // From the read that saw an edge to the next first read the lock takes 523 T behind a leader pair,
+    // 489 T behind the pair it does not check, 501 T into the sync loop, 495 T behind more pilot and
+    // 476 T for the second sync pulse.
+    leader_first_c: 817.0,
+    sync_c: 436.0,
+    sync_from_leader_c: 442.0,
+    sync2_c: 476.0,
+    // Each pair counts from `B0h` against `CP CBh`, as the ROM's; the threshold lies inside every
+    // position's band, 2,461 to 2,503 T.
+    one_above: 2480.0,
+    // Other work is 864 T inside a byte, 851 T at its first bit and up to 868 T at the stream's first two.
+    bit_c: 864.0,
+    bit_c_byte: 864.0,
+    bit_c_first_byte: 864.0,
+    bit_c_flag: 864.0,
+    headers: false,
+    checksum: false,
+    whole_bytes: false,
+    ..ROM
+};
+
+/// Injectaload's scheme: the ROM's pilot and sync, bits at 3,006 and 1,503 Hz, read by a copy of the
+/// ROM's `LD-BYTES` at `FF10` whose edge routine (`FF96`) is shorter.
+///
+/// The routine's delays and counters are `Loop::INJECTALOAD`'s in `tests/common/rom.rs`, counted
+/// as Alessandro Grussu's page of loading schemes lists the code. The flag is not compared, and the
+/// bytes, flag included, XOR to zero; in memory each is stored with the count still to load folded in
+/// by an XOR, while the block written holds the bytes as they play. No ROM headers.
+pub const INJECTALOAD: Scheme = Scheme {
+    pilot: 2168.0,
+    sync1: 667.0,
+    sync2: 735.0,
+    zero: 582.0,
+    one: 1164.0,
+    // The sampling loop takes 58 T a read.
+    read: 58.0,
+    leader_c: 746.0,
+    leader_first_c: 712.0,
+    leader_too_few: 42.0,
+    leader_most: 99.0,
+    sync_c: 380.0,
+    sync_from_leader_c: 386.0,
+    sync_most_reads: 10.0,
+    sync_timeout_reads: 54.0,
+    sync2_c: 426.0,
+    sync2_share: 53.0,
+    // A bit pair counts from `CDh`, from `CEh` at a byte's first but the flag's, a 1 above `CP DDh`; the
+    // threshold lies inside every position's band, 1,712 to 1,732 T.
+    one_above: 1722.0,
+    bit_most: 50.0,
+    bit_c: 746.0,
+    bit_c_byte: 784.0,
+    bit_c_first_byte: 752.0,
+    bit_c_flag: 758.0,
+    // Behind its eighth bit each byte has a ninth pair, which the loop reads as a bit inside a byte and
+    // throws away, its time running out included: on tape a 0.
+    pairs_per_byte: 9,
+    second_half_most: 1571.0,
+    headers: false,
+    checksum: false,
+    whole_bytes: false,
+};
+
+/// Excelerator's scheme: Injectaload's routine with its border written twice, 9 T more an edge.
+///
+/// At the same address, the edge routine writes the border twice on the way out where
+/// Injectaload's takes it from `R`, 9 T more behind every edge and nothing else. So every figure
+/// of other work is Injectaload's and 9 T an edge more: a 0 pair reads to 1,692 T, a 1 pair from
+/// 1,788 T, and the threshold lies inside every position's band, 1,730 to 1,750 T: 1,740. Its saver
+/// is Injectaload's.
+pub const EXCELERATOR: Scheme = Scheme {
+    leader_c: 764.0,
+    leader_first_c: 730.0,
+    sync_c: 389.0,
+    sync_from_leader_c: 395.0,
+    sync2_c: 435.0,
+    one_above: 1740.0,
+    bit_c: 764.0,
+    bit_c_byte: 802.0,
+    bit_c_first_byte: 770.0,
+    bit_c_flag: 776.0,
+    ..INJECTALOAD
 };
 
 /// What in a block named the loader in force: one loader may be named more than one way, by the
@@ -128,6 +370,16 @@ pub enum Signature {
     /// Alkatraz 2's BASIC loader, which prints none: the code its first line opens with. Its
     /// blocks are Alkatraz's, read by the same scheme.
     Alkatraz2,
+    /// The text the Paul Owens Protection System's BASIC program carries.
+    PaulOwens,
+    /// The texts Power-Load's BASIC program carries.
+    PowerLoad,
+    /// The code the Search Loader's BASIC program carries.
+    SearchLoader,
+    /// The text both of Injectaload's BASIC programs print.
+    Injectaload,
+    /// The texts Excelerator's two BASIC programs print, one each.
+    Excelerator,
 }
 
 impl Signature {
@@ -135,22 +387,43 @@ impl Signature {
     pub fn loader(self) -> Loader {
         match self {
             Signature::Alkatraz | Signature::Alkatraz2 => Loader::Alkatraz,
+            Signature::PaulOwens => Loader::PaulOwens,
+            Signature::PowerLoad => Loader::PowerLoad,
+            Signature::SearchLoader => Loader::SearchLoader,
+            Signature::Injectaload => Loader::Injectaload,
+            Signature::Excelerator => Loader::Excelerator,
         }
     }
 
     /// What to call it where a person reads it.
     pub fn title(self) -> &'static str {
         match self {
-            Signature::Alkatraz => Loader::Alkatraz.title(),
             Signature::Alkatraz2 => "Alkatraz 2 loader",
+            other => other.loader().title(),
         }
     }
 }
 
-/// The text the Alkatraz BASIC loader's program block carries, and how far into the block (its
-/// flag counted) it may start: at byte 0x13 from 1986 on, at 0x1B in the protection's first
-/// year, always inside the first BASIC line.
-const ALKATRAZ_SIGNATURE: (&[u8], usize) = (b"ALKATRAZ PROTECTION SYSTEM", 0x40);
+/// The texts a loader's BASIC program block carries, how far into the block (its flag counted)
+/// each may start, and what it names.
+///
+/// Where each sits: Alkatraz's at 0x13 from 1986 on and at 0x1B in its first year, inside the
+/// first BASIC line; Paul Owens' at 0x527 of a 3,872-byte program, the space between its words the
+/// block graphic `0x80`; Power-Load's two at 0xF and 0x3F; Injectaload's at 0x10, and
+/// Excelerator's at 0x82 in its first program and 0x7A in the second, each in a REM. The Search
+/// Loader's text is at no one place, so its entries are the code that prints it, copying the ROM's
+/// character set from `3D00` in one of two forms, 91 to 179 bytes into the program.
+const TEXTS: [(&[u8], usize, Signature); 9] = [
+    (b"ALKATRAZ PROTECTION SYSTEM", 0x40, Signature::Alkatraz),
+    (b"PAUL OWENS\x80PROTECTION SYSTEM", 0x540, Signature::PaulOwens),
+    (b"(HEY! LOOK BILL, ANOTHER PIRATE)", 0x40, Signature::PowerLoad),
+    (b"POWER-LOAD48", 0x40, Signature::PowerLoad),
+    (&[0xED, 0xB8, 0x21, 0x00, 0x3D, 0xED, 0x5B], 0xC0, Signature::SearchLoader),
+    (&[0xD3, 0xFE, 0x06, 0x03, 0x21, 0x00, 0x3D], 0xC0, Signature::SearchLoader),
+    (b"Injectaload Loading System", 0x40, Signature::Injectaload),
+    (b"The Excelerator Loader", 0x90, Signature::Excelerator),
+    (b"The Excelerator System", 0x90, Signature::Excelerator),
+];
 
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
@@ -170,16 +443,19 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 
 /// The signature a standard block of `data` (flag and checksum included) carries, if any.
 ///
-/// Alkatraz's is the text its BASIC loader prints, in the program block's first line; the same
-/// text inside a game's code, far into a long block, names nothing. Alkatraz 2's loader prints
-/// none, and is named by the code its first line opens with (`ALKATRAZ_2_OPENING`), which
-/// nothing else carries. Timing cannot name a loader: SpeedLock 1 and 2 load Alkatraz's bit
-/// timings through another loop.
+/// Most are a text the loader's BASIC program prints, or for the Search Loader a few bytes of its
+/// code, near the program block's start (`TEXTS`); the same text inside a game's code, far into a
+/// long block, names nothing. A block two texts match is named by the first in the table.
+/// Alkatraz 2's loader prints none, and is named by the code its first line opens with
+/// (`ALKATRAZ_2_OPENING`), which nothing else carries. Timing cannot name a loader: SpeedLock 1
+/// and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
-    let (text, within) = ALKATRAZ_SIGNATURE;
-    let head = &data[..data.len().min(within + text.len())];
-    if head.windows(text.len()).any(|w| w == text) {
-        return Some(Signature::Alkatraz);
+    let printed = TEXTS.iter().find(|(text, within, _)| {
+        let head = &data[..data.len().min(within + text.len())];
+        head.windows(text.len()).any(|w| w == *text)
+    });
+    if let Some(&(_, _, signature)) = printed {
+        return Some(signature);
     }
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
@@ -221,8 +497,8 @@ impl Loaders {
         match self {
             Loaders::Recognised => {
                 "Standard blocks, read as the Spectrum's ROM reads them; from a block that names a custom \
-                 loader, that loader's blocks by its own timings, until a ROM header. Alkatraz today. What \
-                 neither reads is kept as raw signal."
+                 loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
+                 Power-Load, the Search Loader, Injectaload and Excelerator. What neither reads is kept as raw signal."
                     .into()
             }
             Loaders::Only(Loader::Rom) => {

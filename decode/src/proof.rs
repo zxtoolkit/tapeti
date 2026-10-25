@@ -139,8 +139,8 @@ pub fn image(b: &Block) -> Option<&[u8]> {
 /// The bytes of a standard block, if it is one: what a ROM header is, and what answers one.
 ///
 /// A turbo loader's block is neither, and its bytes carry no check the decoder can make, so
-/// they are never asked for a proof: such a block stands on its reading alone
-/// (`crate::combine`).
+/// they are never asked for a proof here: such a block stands on its reading alone, unless
+/// its loader ends its blocks in the ROM's checksum, which `crate::combine` asks of them.
 pub fn standard(b: &Block) -> Option<&[u8]> {
     match &b.body {
         Body::Standard { data, .. } => Some(data),

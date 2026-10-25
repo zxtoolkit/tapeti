@@ -4,15 +4,17 @@
 //! Distortions for the decoder's tests: what a worn tape and a tired cassette deck do to a clean
 //! signal. Each takes pulses and gives new ones placed on a T-state grid. Randomness comes from
 //! a seeded generator and the wobble is a triangle wave, so a distorted tape is the same on
-//! every run and platform. And [`same_tape`], what a decode of one is held to.
+//! every run and platform. [`same_tape`] is what a decode of one is held to; [`stereo_wav`],
+//! [`trash`] and [`span`] lay out the stereo recording a test decodes.
 
 // Each test file uses its own share of these.
 #![allow(dead_code)]
 
+pub mod bounds;
 pub mod degrade;
 pub mod rom;
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::pulses::{from_tstates, Pulse};
 
@@ -152,4 +154,49 @@ pub fn same_tape(got: &[Block], want: &[Block], speed: RangeInclusive<f64>) -> R
         }
     }
     Ok(())
+}
+
+/// A 16-bit stereo WAV at 44.1 kHz of `left` and `right`.
+pub fn stereo_wav(left: &[f32], right: &[f32]) -> Vec<u8> {
+    let n = left.len().max(right.len());
+    let at = |s: &[f32], i: usize| (s.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+    let data: Vec<u8> = (0..n).flat_map(|i| [at(left, i), at(right, i)]).flat_map(i16::to_le_bytes).collect();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(44100u32.to_le_bytes());
+    wav.extend((44100u32 * 4).to_le_bytes());
+    wav.extend(4u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    wav
+}
+
+/// Deterministic full-scale noise over `samples[range]`.
+pub fn trash(samples: &mut [f32], range: Range<usize>, seed: u64) {
+    let mut s = seed;
+    for v in &mut samples[range] {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        *v = (z as i32 as f32 / i32::MAX as f32) * 0.9;
+    }
+}
+
+/// The samples of block `k` of `blocks` in `render`'s rendering of them, its pause left out: the
+/// renderer is deterministic, so the renders of the blocks before it and up to it give the
+/// bounds.
+pub fn span(blocks: &[Block], k: usize, render: impl Fn(&[Block]) -> Vec<f32>) -> Range<usize> {
+    let mut upto = blocks[..=k].to_vec();
+    if let Body::Standard { pause, .. } | Body::Turbo { pause, .. } = &mut upto[k].body {
+        *pause = 0;
+    }
+    render(&blocks[..k]).len()..render(&upto).len()
 }

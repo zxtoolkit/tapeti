@@ -15,7 +15,7 @@ use crate::combine::{merge, vote, Source};
 use crate::fallback::{
     block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
-use crate::framing::{next_block, pilot_run_at, RawBlock, ROM};
+use crate::framing::{next_block, pilot_run_at, RawBlock, Scheme, ROM};
 use crate::loaders::{recognise, Loader, Loaders, Signature};
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
@@ -359,8 +359,10 @@ pub enum Finding {
     /// that loader's timings, until a ROM header or another signature
     /// ([`crate::loaders::recognise`]).
     Loader { block: usize, loader: Loader, signature: Signature },
-    /// The block was read with `loader`'s timings, a turbo loader's; its bytes carry no check the
-    /// decoder can make, and are as read ([`crate::proof::standard`]).
+    /// The block was read with `loader`'s timings, a turbo loader's; its bytes are as read
+    /// ([`crate::proof::standard`]), checked only where the loader ends its blocks in the ROM's
+    /// checksum, which a [`Finding::BadChecksum`] beside it then says fails and by which the
+    /// block otherwise ranks among a recording's readings ([`crate::combine`]).
     ReadBy { block: usize, loader: Loader },
 }
 
@@ -440,8 +442,11 @@ impl Finding {
             Finding::Loader { signature, .. } => {
                 format!("{}: the blocks behind this one are read with its timings.", signature.title())
             }
+            Finding::ReadBy { loader, .. } if loader.checksum() => {
+                format!("{}: read with its loader's timings.", loader.title())
+            }
             Finding::ReadBy { loader, .. } => format!(
-                "Read with the {}'s timings. Its blocks carry no checksum, so the bytes are as read.",
+                "{}: read with its loader's timings. Its blocks carry no checksum, so the bytes are as read.",
                 loader.title()
             ),
             Finding::Short { expected, read, .. } => {
@@ -1283,20 +1288,20 @@ fn decode_pulses_from(
         let search = bits_end.max(pos);
         let rom = next_block(pulses, search, expected, &ROM, cancel);
         let mut found = match loader {
-            Loader::Rom => rom.map(|b| (b, Loader::Rom)),
-            l => by_loader(pulses, rom, next_block(pulses, search, None, l.scheme(), cancel), l, expected),
+            Loader::Rom => rom.map(|b| (b, Loader::Rom, &ROM)),
+            l => by_loader(pulses, rom, own_reading(pulses, search, l, cancel), l, expected),
         };
         if cancel.load(Ordering::Relaxed) {
             return Err(DecodeError::Cancelled);
         }
-        let segment_end = found.as_ref().map_or(pulses.len(), |(b, _)| b.tone);
+        let segment_end = found.as_ref().map_or(pulses.len(), |(b, _, _)| b.tone);
         let mut segment: Vec<Pulse> = pulses[pos..segment_end].to_vec();
-        if let (Some((b, read_by)), Some(last)) = (found.as_mut(), segment.last_mut()) {
+        if let (Some((b, _, scheme)), Some(last)) = (found.as_mut(), segment.last_mut()) {
             // After a pause the level is low and a pilot starts at that level, so its first half
             // has no edge of its own: it ends the segment's last pulse, when that pulse is longer
             // than any the loader takes as pilot, and it is one of the pilot's pulses all the
             // same, as the saver counted them.
-            if last.tstates > read_by.scheme().pilot_pulse_most() {
+            if last.tstates > scheme.pilot_pulse_most() {
                 last.tstates -= b.pilot_half;
                 b.pilot_pulses += 1;
             }
@@ -1306,7 +1311,7 @@ fn decode_pulses_from(
         if pos == 0 {
             out.collapsed_ends[0] = collapsed;
         }
-        let Some((b, read_by)) = found else {
+        let Some((b, read_by, scheme)) = found else {
             if pos > 0 {
                 out.collapsed_ends[1] = collapsed;
             }
@@ -1368,11 +1373,16 @@ fn decode_pulses_from(
         } else {
             // A turbo loader's block ends where its bits stop, and says how many of its last
             // byte's bits it holds; nothing says it stopped short, and nothing asks for the next.
+            // Where its loader checks the ROM's checksum, the whole bytes say whether it holds.
             out.findings.push(Finding::ReadBy { block: index, loader: read_by });
+            let whole = &data[..data.len() - usize::from(b.used_bits < 8)];
+            if scheme.checksum && proof::of(whole) == Proof::None {
+                out.findings.push(Finding::BadChecksum { block: index });
+            }
             cut = false;
             expected = None;
         }
-        out.blocks.push(Block::new(read_by.block(data, b.pilot_pulses, b.used_bits)));
+        out.blocks.push(Block::new(read_by.block_at(scheme, data, b.pilot_pulses, b.used_bits)));
         out.extents.push(Extent { start: at(b.tone), end: at(b.end), signal_end: at(b.end) });
         pos = b.end;
         bits_end = b.bits_end;
@@ -1404,36 +1414,82 @@ fn decode_pulses_from(
     Ok(out)
 }
 
-/// Of the ROM's reading `rom` and the loader in force's reading `own` of the pulses from one
-/// place, the one that prevails, and whose it is.
+/// The loader in force's reading of the pulses from `from`, and the scheme that read it: its one
+/// scheme's, or of its schemes' readings ([`Loader::schemes`]) the one that prevails.
 ///
-/// Where they lock on different pilots, the earlier: the other read nothing there. At one
-/// pilot the ROM's stands where its bytes prove themselves past chance ([`Proof::Verified`],
-/// as the answer to a header where `expected` asks, with a last byte filled out proving
-/// nothing), which a turbo loader's bytes never do, or where its bits read on past where the
-/// loader's ran out inside the block and are not one value over and over; otherwise the
-/// loader's, since it is what is loading the tape. The ROM's reading of a loader's bits is one
-/// repeated value, read to the same end, since no pair of the loader's times the ROM's loop
-/// out; and the loader's reading of a ROM block runs out at the block's first 1 bit, which the
-/// ROM reads on past. So each misreading of the other's block fails here, and a ROM block whose
-/// bytes prove little (the protection's own program headers name themselves with control codes)
-/// still reads as the ROM's. A loader's reading that ran out where the next block's pilot
-/// starts ended with its block, and the ROM's byte read on into that pilot, before the ROM hears
-/// it as one, counts for nothing.
+/// At different pilots the earlier prevails, as in [`by_loader`]. At one pilot a scheme misreads
+/// another's bits, as 0s where its windows hold both of the other's pairs under its threshold
+/// (Power-Load's slow scheme in the fast one's bits) or running out at the other's first 1 bit where
+/// its loop is shorter (the fast scheme in the slow one's), and either way reads bits that are not
+/// the length its saver writes. So the reading prevails whose bits, at the speed its pilot
+/// measures, lie nearest the length its own scheme's saver writes them; a tie, which only a stream
+/// almost all of 1 bits comes near, goes to the first scheme.
+fn own_reading(
+    pulses: &[Pulse],
+    from: usize,
+    loader: Loader,
+    cancel: &AtomicBool,
+) -> Option<(RawBlock, &'static Scheme)> {
+    let off = |b: &RawBlock, scheme: &Scheme| {
+        let (sum, count) = bit_pairs(pulses, b);
+        let saved = 2.0 * b.pilot_half / scheme.pilot * (count[1] * scheme.one + count[0] * scheme.zero);
+        ((sum[0] + sum[1]) / saved).ln().abs()
+    };
+    let rank = |(b, scheme): &(RawBlock, &Scheme)| (std::cmp::Reverse(b.lock), -off(b, scheme));
+    loader
+        .schemes()
+        .iter()
+        .filter_map(|scheme| next_block(pulses, from, None, scheme, cancel).map(|b| (b, scheme)))
+        .reduce(|a, b| if rank(&b) > rank(&a) { b } else { a })
+}
+
+/// The pairs of the bits of `b`'s whole bytes, summed and counted for 0 bits and for 1 bits.
+///
+/// A byte's eight pairs are the last sixteen pulses before the next byte's, so a reading's
+/// whole bytes hold their bits in the pulses before their end.
+fn bit_pairs(pulses: &[Pulse], b: &RawBlock) -> ([f64; 2], [f64; 2]) {
+    let whole = &b.data[..b.data.len() - usize::from(b.used_bits < 8)];
+    let end = if b.used_bits < 8 { b.end.saturating_sub(2 * usize::from(b.used_bits)) } else { b.end };
+    let from = end.saturating_sub(whole.len() * 16);
+    let bits = whole.iter().flat_map(|&v| (0..8).map(move |k| v >> (7 - k) & 1 == 1));
+    let (mut sum, mut count) = ([0.0; 2], [0.0; 2]);
+    for (pair, one) in pulses[from..end].chunks(2).zip(bits) {
+        sum[usize::from(one)] += pair.iter().map(|p| p.tstates).sum::<f64>();
+        count[usize::from(one)] += 1.0;
+    }
+    (sum, count)
+}
+
+/// Of the ROM's reading `rom` and the loader in force's reading `own` of the pulses from one
+/// place, by the loader's scheme its reading comes with, the one that prevails, whose it is and the
+/// scheme it is written at.
+///
+/// At different pilots the earlier prevails: the other read nothing there. At one pilot, where both
+/// read the same bytes because the loader's bits are the ROM's own shape, as Paul Owens' are, the
+/// timing decides first ([`saved_by`]). Then the ROM's prevails where its bytes prove themselves
+/// past chance ([`Proof::Verified`]), which a turbo loader's never do; where they are a header the
+/// ROM honours ([`proof::asks`]), as Alkatraz's and Excelerator's program headers named with control
+/// codes are; where the loader read its very bytes, more than one value under a checksum that
+/// holds, as Injectaload's windows, which hold the ROM's pairs, do; or where its bits read on past
+/// where the loader's ran out, as Alkatraz's run out at a ROM block's first 1 bit, and are not
+/// one value repeated, which is how the ROM reads a loader's bits, none of whose pairs times its
+/// loop out. A loader's reading that ran out at the next block's pilot ended with its block, and
+/// the ROM's byte read into that pilot counts for nothing. Otherwise the loader's prevails, since it
+/// is what is loading the tape.
 fn by_loader(
     pulses: &[Pulse],
     rom: Option<RawBlock>,
-    own: Option<RawBlock>,
+    own: Option<(RawBlock, &'static Scheme)>,
     loader: Loader,
     expected: Option<usize>,
-) -> Option<(RawBlock, Loader)> {
+) -> Option<(RawBlock, Loader, &'static Scheme)> {
     match (rom, own) {
         (None, None) => None,
-        (Some(r), None) => Some((r, Loader::Rom)),
-        (None, Some(t)) => Some((t, loader)),
-        (Some(r), Some(t)) if t.lock < r.lock => Some((t, loader)),
-        (Some(r), Some(t)) if r.lock < t.lock => Some((r, Loader::Rom)),
-        (Some(r), Some(t)) => {
+        (Some(r), None) => Some((r, Loader::Rom, &ROM)),
+        (None, Some((t, scheme))) => Some((t, loader, scheme)),
+        (Some(r), Some((t, scheme))) if t.lock < r.lock => Some((t, loader, scheme)),
+        (Some(r), Some((t, _))) if r.lock < t.lock => Some((r, Loader::Rom, &ROM)),
+        (Some(r), Some((t, scheme))) => {
             let mut proof = match expected {
                 Some(n) => proof::answering(&r.data, n),
                 None => proof::of(&r.data),
@@ -1443,14 +1499,45 @@ fn by_loader(
             }
             let repeated = r.data.windows(2).all(|w| w[0] == w[1]);
             let at_pilot = (t.end..(t.end + BYTE_PULSES).min(pulses.len()))
-                .any(|k| pilot_run_at(pulses, k, t.pilot_half, loader.scheme()));
-            if proof >= Proof::Verified || r.end > t.end && !repeated && !at_pilot {
-                Some((r, Loader::Rom))
+                .any(|k| pilot_run_at(pulses, k, t.pilot_half, scheme));
+            let alike = proof > Proof::None && !repeated && t.data.starts_with(&r.data);
+            if alike && saved_by(pulses, &r, scheme) {
+                return Some((t, loader, scheme));
+            }
+            let honoured = r.used_bits == 8 && proof::asks(&r.data).is_some();
+            if proof >= Proof::Verified || honoured || alike || r.end > t.end && !repeated && !at_pilot {
+                Some((r, Loader::Rom, &ROM))
             } else {
-                Some((t, loader))
+                Some((t, loader, scheme))
             }
         }
     }
+}
+
+/// Whether `rom`'s bits are nearer what `own`'s saver writes for them than what the ROM's does.
+///
+/// The ROM reads a block whose 0 is under its threshold and whose 1 over it whatever the saver's
+/// speed, and so does a loader whose threshold lies between them too, so the bytes do not tell such a
+/// loader's block from a ROM block; the timing does, two ways. The bits' length at the speed
+/// `rom`'s pilot measures, which wow across a long block moves (8% over a block of 1 bits, where
+/// Paul Owens' pair is 7% under the ROM's); and, where the two savers' 1 bits are not the same
+/// share of their 0 bits, the bits' shape, a 1 bit's pair against a 0 bit's over the block, which
+/// no speed moves but treble loss does (Paul Owens' 1 is 2.16 of its 0, the ROM's 2.0). Either
+/// saying the loader's is enough.
+fn saved_by(pulses: &[Pulse], rom: &RawBlock, own: &Scheme) -> bool {
+    if rom.used_bits < 8 || rom.end < rom.data.len() * 16 {
+        return false;
+    }
+    let (sum, count) = bit_pairs(pulses, rom);
+    let nearer = |measured: f64, a: f64, b: f64| (measured - a).abs() < (measured - b).abs();
+    let length = |s: &Scheme| 2.0 * rom.pilot_half / s.pilot * (count[1] * s.one + count[0] * s.zero);
+    let shape = |s: &Scheme| s.one / s.zero;
+    let by_length = nearer(sum[0] + sum[1], length(own), length(&ROM));
+    let by_shape = shape(own) != shape(&ROM)
+        && count[0] > 0.0
+        && count[1] > 0.0
+        && nearer((sum[1] / count[1]) / (sum[0] / count[0]), shape(own), shape(&ROM));
+    by_length || by_shape
 }
 
 /// Places `segment`, which ends at `end`, after the blocks read so far. A pause-shaped segment is

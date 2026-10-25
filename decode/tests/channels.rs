@@ -6,13 +6,13 @@
 
 mod common;
 
-use common::same_tape;
+use common::{same_tape, span, stereo_wav, trash};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, vote, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
-use tapeti_decode::loaders::Loaders;
+use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::Baseline;
 use tapeti_decode::waveform::filter::Filter;
@@ -109,27 +109,6 @@ fn render(blocks: &[Block]) -> Vec<f32> {
     render_tape(blocks, RenderOptions { sample_rate: 44100, mic: false, amplitude: 0.5 }, &order)
 }
 
-/// A 16-bit stereo WAV at 44.1 kHz of `left` and `right`.
-fn stereo_wav(left: &[f32], right: &[f32]) -> Vec<u8> {
-    let n = left.len().max(right.len());
-    let at = |s: &[f32], i: usize| (s.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
-    let data: Vec<u8> = (0..n).flat_map(|i| [at(left, i), at(right, i)]).flat_map(i16::to_le_bytes).collect();
-    let mut wav = b"RIFF".to_vec();
-    wav.extend((36 + data.len() as u32).to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16u32.to_le_bytes());
-    wav.extend(1u16.to_le_bytes());
-    wav.extend(2u16.to_le_bytes());
-    wav.extend(44100u32.to_le_bytes());
-    wav.extend((44100u32 * 4).to_le_bytes());
-    wav.extend(4u16.to_le_bytes());
-    wav.extend(16u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend((data.len() as u32).to_le_bytes());
-    wav.extend(data);
-    wav
-}
-
 fn decode(wav: &[u8], channels: Channels) -> Decoded {
     let no_zlib = |_: &[u8]| -> Result<Vec<u8>, String> { Err("none".into()) };
     decode_file(
@@ -181,29 +160,6 @@ fn a_mono_recording_is_decoded_once() {
     assert!(!best.findings.iter().any(|f| matches!(f, Finding::Channel { .. })));
 }
 
-/// Deterministic full-scale noise over `samples[range]`.
-fn trash(samples: &mut [f32], range: std::ops::Range<usize>, seed: u64) {
-    let mut s = seed;
-    for v in &mut samples[range] {
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        *v = (z as i32 as f32 / i32::MAX as f32) * 0.9;
-    }
-}
-
-/// The samples of block `k` of `blocks` in its render, its pause left out: the renderer is
-/// deterministic, so the renders of the blocks before it and up to it give the bounds.
-fn span(blocks: &[Block], k: usize) -> std::ops::Range<usize> {
-    let mut upto = blocks[..=k].to_vec();
-    if let Body::Standard { pause, .. } = &mut upto[k].body {
-        *pause = 0;
-    }
-    render(&blocks[..k]).len()..render(&upto).len()
-}
-
 #[test]
 fn a_block_each_channel_loses_comes_from_the_other() {
     // The left channel loses the second program's data, the right the third's, and the right
@@ -218,8 +174,8 @@ fn a_block_each_channel_loses_comes_from_the_other() {
     let s = render(&blocks);
     let mut left = s.clone();
     let mut right: Vec<f32> = std::iter::repeat_n(0.0, 11).chain(s.iter().copied()).collect();
-    trash(&mut left, span(&blocks, 3), 1);
-    trash(&mut right, span(&blocks, 5), 2);
+    trash(&mut left, span(&blocks, 3, render), 1);
+    trash(&mut right, span(&blocks, 5, render), 2);
     let wav = stereo_wav(&left, &right);
     for only in [Channel::Mix, Channel::Left, Channel::Right] {
         assert_ne!(datas(&decode(&wav, Channels::Only(only)).blocks), datas(&blocks), "{only:?} alone");
@@ -561,9 +517,9 @@ fn a_segment_one_channel_heard_as_silence_takes_the_others_raw_signal() {
     let s = render(&blocks);
     let mut left = s.clone();
     let mut right = s.clone();
-    let quiet = span(&blocks, 2);
+    let quiet = span(&blocks, 2, render);
     left[quiet.start - 22050..quiet.end].iter_mut().for_each(|v| *v = 0.0);
-    trash(&mut right, span(&blocks, 4), 3);
+    trash(&mut right, span(&blocks, 4, render), 3);
     let wav = stereo_wav(&left, &right);
 
     let got = decode(&wav, Channels::Best);
@@ -596,11 +552,11 @@ fn one_track_lagging(lag: usize) -> Vec<usize> {
     ]
     .concat();
     let s = render(&blocks);
-    let quiet = span(&blocks, 2);
+    let quiet = span(&blocks, 2, render);
     let mut left = s.clone();
     let mut right: Vec<f32> = std::iter::repeat_n(0.0, lag).chain(s.iter().copied()).take(s.len()).collect();
     left[quiet.start - 22050..quiet.end].iter_mut().for_each(|v| *v = 0.0);
-    let trashed = span(&blocks, 4);
+    let trashed = span(&blocks, 4, render);
     trash(&mut right, trashed.start + lag..trashed.end + lag, 3);
     let got = decode(&stereo_wav(&left, &right), Channels::Best);
     got.blocks
@@ -1068,4 +1024,94 @@ fn turbo_readings_tie_by_how_many_read_alike_and_the_rest_is_voted_byte_by_byte(
     let mut base = mix.clone();
     vote(&mut base, &[&mix, &l]);
     assert_eq!(bytes(&base.blocks), bytes(&mix.blocks));
+}
+
+/// A block as the Paul Owens Protection System's saver writes one: the flag `0x98`, 300 bytes
+/// from `seed`, the ROM's checksum.
+fn owens_bytes(seed: u8) -> Vec<u8> {
+    let mut d = vec![0x98];
+    d.extend((0..300u32).map(|i| (i * 37 + 11) as u8 ^ seed));
+    checksummed(d)
+}
+
+/// A reading of `blocks`, each turbo block among them read by Paul Owens' loader, whose blocks
+/// end in the ROM's checksum.
+fn read_by_owens(blocks: Vec<Block>, at: f64) -> Decoded {
+    let mut d = laid(blocks, at);
+    for i in 0..d.blocks.len() {
+        if matches!(d.blocks[i].body, Body::Turbo { .. }) {
+            d.findings.push(Finding::ReadBy { block: i, loader: Loader::PaulOwens });
+        }
+    }
+    d
+}
+
+#[test]
+fn a_turbo_block_that_carries_the_roms_checksum_stands_by_it() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let data = owens_bytes(0);
+    let owens = |d: Vec<u8>| Block::new(Loader::PaulOwens.block(d, 2000, 8));
+    let tape: Vec<Block> = [a.clone(), vec![owens(data.clone())]].concat();
+    let own = read_by_owens(tape.clone(), 0.0);
+    let right = Source::Channel(Channel::Right);
+    // Weighed as the standard block its bytes are: a reading that reads it is kept over one
+    // that leaves raw signal, and ties with the ROM's reading of the same bytes, the first kept.
+    let raw = laid([a.clone(), vec![raw_signal(400, 0.0, 1000).0]].concat(), 0.0);
+    let rom = laid([a.clone(), vec![standard(data.clone())]].concat(), 0.0);
+    assert_eq!(select_reading(&[Some(&raw), Some(&own)]), 1);
+    assert_eq!(select_reading(&[Some(&rom), Some(&own)]), 0);
+    assert_eq!(select_reading(&[Some(&own), Some(&rom)]), 0);
+    // In the merge it ranks at its proof: the ROM's reading of its very bytes, which never saw
+    // the loader named, gives way to it, and it gives way to no such reading.
+    let got = combined(&rom, &[(right, &own)]);
+    assert!(matches!(got.blocks[2].body, Body::Turbo { pause: 1000, .. }), "{:?}", got.blocks[2].body);
+    assert_eq!(bytes(&got.blocks), bytes(&tape));
+    assert_eq!(
+        got.findings,
+        [
+            Finding::ReadBy { block: 2, loader: Loader::PaulOwens },
+            Finding::FromChannel { block: 2, channel: Channel::Right }
+        ]
+    );
+    let got = combined(&own, &[(right, &rom)]);
+    assert!(matches!(got.blocks[2].body, Body::Turbo { .. }));
+    assert_eq!(got.findings, [Finding::ReadBy { block: 2, loader: Loader::PaulOwens }]);
+    // Nor to a standard block of other bytes that checks out at its place: at one rank, the
+    // reading kept stands.
+    let other = laid([a.clone(), vec![lone_block(301)]].concat(), 0.0);
+    let got = combined(&own, &[(right, &other)]);
+    assert_eq!(bytes(&got.blocks), bytes(&tape), "{:?}", got.findings);
+    // Where its checksum fails it stands as read, under any block that checks out: the loader's
+    // own reading whose checksum holds, or the ROM's of other bytes.
+    let mut bad = data.clone();
+    bad[5] ^= 0x10;
+    let failed = read_by_owens([a.clone(), vec![owens(bad)]].concat(), 0.0);
+    let got = combined(&failed, &[(right, &own)]);
+    assert_eq!(bytes(&got.blocks), bytes(&tape), "{:?}", got.findings);
+    assert!(
+        got.findings.contains(&Finding::FromChannel { block: 2, channel: Channel::Right }),
+        "{:?}",
+        got.findings
+    );
+    let got = combined(&failed, &[(right, &other)]);
+    assert_eq!(bytes(&got.blocks), bytes(&other.blocks), "{:?}", got.findings);
+    // Voted on only where its checksum fails, to bytes whose checksum holds.
+    let wrong = |at: usize| {
+        let mut d = data.clone();
+        d[at] ^= 0x10;
+        read_by_owens([a.clone(), vec![owens(d)]].concat(), 0.0)
+    };
+    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
+    let mut base = mix.clone();
+    vote(&mut base, &[&mix, &l, &r]);
+    assert_eq!(bytes(&base.blocks), bytes(&tape));
+    assert_eq!(
+        base.findings,
+        [Finding::ReadBy { block: 2, loader: Loader::PaulOwens }, Finding::Voted { block: 2, readings: 3 }]
+    );
+    let others = read_by_owens([a.clone(), vec![owens(owens_bytes(0x40))]].concat(), 0.0);
+    let mut base = own.clone();
+    vote(&mut base, &[&others, &others, &others]);
+    assert_eq!(bytes(&base.blocks), bytes(&tape));
+    assert_eq!(base.findings, own.findings);
 }

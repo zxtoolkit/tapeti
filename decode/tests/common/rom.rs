@@ -8,37 +8,56 @@
 //! The loader reads the EAR bit every 59 T-states while waiting for an edge, seen at the first
 //! read after it; the delay to the next read depends on where the loader is (such as the 358 T
 //! of `LD-EDGE-1` and its surrounding instructions). Every decision is a read count held in `B`,
-//! so the phase of the first read, 0 to 58 T, is the only freedom a pulse list leaves. `framing`'s
-//! loop constant `c` is the two delays of a pair less a read each, checked in `tests/rom.rs`.
+//! so the phase of the first read, 0 to 58 T, is the only freedom a pulse list leaves, but for
+//! the `B` the caller leaves, which moves the one-second wait ([`Loader::entered`]). `framing`'s
+//! loop constants are the delays less a read each, checked in `tests/rom.rs` and `tests/injecta.rs`.
 
 use std::sync::atomic::AtomicBool;
 use tapeti_core::types::Body;
 use tapeti_decode::entry::decode_pulses;
 use tapeti_decode::pulses::Pulse;
 
-/// The T-states of one pass of the sampling loop (`LD-SAMPLE`), one read of the EAR bit.
-pub const READ: f64 = 59.0;
-
-// From the read that saw an edge to the first read for the next one, by what the loader does in
-// between.
-/// The second edge of a pair, `LD-EDGE-2` calling `LD-EDGE-1` again.
-const SECOND: f64 = 468.0;
-/// The first edge of the first leader pair checked, behind the unchecked one (`LD-LEADER` entered
-/// past its loop's own instructions).
-const LEADER_FIRST: f64 = 511.0;
-/// The first edge of every later leader pair.
-const LEADER: f64 = 545.0;
-/// The first pulse the sync loop reads, straight out of the leader.
-const SYNC_FROM_LEADER: f64 = 523.0;
-/// Every later pulse the sync loop reads.
-const SYNC: f64 = 517.0;
-/// The second sync pulse.
-const SYNC2: f64 = 505.0;
-/// A loader's bit loop: the ROM's `LD-8-BITS`, or another loader's copy of the ROM's loop with
-/// its own constants ([`Loop::ROM`], [`Loop::ALKATRAZ`]). The leader and sync loops are the
-/// ROM's for every loader here, as their bounds show.
+/// The loader's loops: the ROM's `LD-BYTES`, or another loader's copy of it with its own
+/// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
+/// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`]).
+///
+/// Every delay runs from the read that saw an edge to the first read for the next, and every
+/// decision compares `B`'s count of reads, from a start value, with a constant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loop {
+    /// The T-states of one pass of the sampling loop, one read of the EAR bit: the ROM's
+    /// `LD-SAMPLE` takes 59.
+    pub read: f64,
+    /// The second edge of a pair, `LD-EDGE-2` calling `LD-EDGE-1` again.
+    pub second: f64,
+    /// The edge searched for after a restart: `CALL LD-EDGE-1`, its delay and the first read.
+    /// Where a restart comes from moves this by a few dozen T-states, which only moves the phase.
+    pub start: f64,
+    /// From the edge a restart sees to the first read of the unchecked pair, where the search
+    /// left `B` at 0: the edge routine's exit, `LD HL,0415h`, 1,045 passes of `DJNZ` (256 turns,
+    /// 3,349 T a pass with `DEC HL … JR NZ`) and the calls into the next search. The first pass
+    /// counts down from the `B` the search left, 13 T a turn fewer for each turn it is short of
+    /// 256 ([`Loader::load`]).
+    pub wait: f64,
+    /// The first edge of the first leader pair checked, behind the unchecked one (`LD-LEADER`
+    /// entered past its loop's own instructions).
+    pub leader_first: f64,
+    /// The first edge of every later leader pair.
+    pub leader: f64,
+    /// The first pulse the sync loop reads, straight out of the leader.
+    pub sync_from_leader: f64,
+    /// Every later pulse the sync loop reads.
+    pub sync: f64,
+    /// The second sync pulse.
+    pub sync2: f64,
+    /// The leader loop's counter at a pair's start.
+    pub leader_b: u8,
+    /// A leader pair whose counter ends at this or lower is too short.
+    pub leader_few: u8,
+    /// The sync loop's counter, for the first sync pulse and the second together.
+    pub sync_b: u8,
+    /// A pulse whose counter ends at this or higher is pilot.
+    pub sync_pilot: u8,
     /// The first edge of the block's first bit, from the second sync pulse.
     pub bit_flag: f64,
     /// The first edge of the second byte's first bit, behind the first byte's check.
@@ -53,14 +72,38 @@ pub struct Loop {
     pub byte_b: u8,
     /// A pair whose counter ends above this is a 1.
     pub one: u8,
-    /// Whether the first byte must be the flag asked for, and the bytes XOR to zero: the ROM's
-    /// checks, which a loader with a check of its own does not make.
-    pub rom_checks: bool,
+    /// Whether a search that runs out in the unchecked pair or the sync loop starts the loader
+    /// again, as the ROM's `JR NC` behind each call does. Without it the loader carries on with
+    /// the counter at 0: the leader's next pair is then too short, and in the sync loop the pulse
+    /// is taken for the first sync pulse.
+    pub restarts: bool,
+    /// The pairs read for each byte: eight bits, and any behind them the loader throws away
+    /// unlooked at, whatever they read and even where they run out.
+    pub pairs: usize,
+    /// Whether the first byte must be the flag asked for: the ROM's check.
+    pub flag: bool,
+    /// Whether the bytes, flag included, must XOR to zero: the ROM's checksum.
+    pub parity: bool,
 }
 
 impl Loop {
-    /// The ROM's: `LD-MARKER` and `LD-8-BITS`, 79 reads to a pair at most, a 1 from 28 reads.
+    /// The ROM's: 59 T a read; a leader pair of 43 to 99 reads (the counter from `0x9C`, too
+    /// few at `0xC6`); a first sync pulse of 10 reads or fewer (from `0xC9`, pilot at `0xD4`);
+    /// `LD-MARKER` and `LD-8-BITS`, 79 reads to a pair at most, a 1 from 28 reads.
     pub const ROM: Loop = Loop {
+        read: 59.0,
+        second: 468.0,
+        start: 402.0,
+        wait: 3_500_214.0,
+        leader_first: 511.0,
+        leader: 545.0,
+        sync_from_leader: 523.0,
+        sync: 517.0,
+        sync2: 505.0,
+        leader_b: 0x9C,
+        leader_few: 0xC6,
+        sync_b: 0xC9,
+        sync_pilot: 0xD4,
         bit_flag: 550.0,
         bit_first_byte: 657.0,
         bit_byte: 653.0,
@@ -68,15 +111,18 @@ impl Loop {
         bit_b: 0xB0,
         byte_b: 0xB2,
         one: 0xCB,
-        rom_checks: true,
+        restarts: true,
+        pairs: 8,
+        flag: true,
+        parity: true,
     };
 
-    /// Alkatraz's: the ROM's loop with the counter from `0xD7`, 40 reads to a pair at most, a 1
-    /// from 14 reads (`CP 0xE4`). Its other work, from the loader's bounds at every phase (a 0
-    /// pair to 1,655 T, a 1 pair from 1,721 T, the loop run out past 3,221 T): 538 T inside a
-    /// byte as the ROM's, 545 T at a byte's first bit and 511 T at the block's first, the ROM's
-    /// own leader-pair figures. The second byte's first bit is not told apart by the bounds and
-    /// is taken as every later byte's.
+    /// Alkatraz's: the ROM's leader and sync, and the ROM's bit loop with the counter from `0xD7`, 40 reads
+    /// to a pair at most, a 1 from 14 reads (`CP 0xE4`). The loader's bounds at every phase are a 0 pair to
+    /// 1,655 T, a 1 pair from 1,721 T and the loop run out past 3,221 T. From them come its other work: 538 T
+    /// inside a byte as the ROM's, 545 T at a byte's first bit and 511 T at the block's first, the ROM's own
+    /// leader-pair figures. The second byte's first bit is not told apart by the bounds and is taken as every
+    /// later byte's. No flag and no checksum.
     pub const ALKATRAZ: Loop = Loop {
         bit_flag: 511.0,
         bit_first_byte: 545.0,
@@ -85,27 +131,124 @@ impl Loop {
         bit_b: 0xD7,
         byte_b: 0xD7,
         one: 0xE4,
-        rom_checks: false,
+        flag: false,
+        parity: false,
+        ..Loop::ROM
+    };
+
+    /// The Paul Owens Protection System's: the routine that loads every block behind the first
+    /// turbo one, `LD-BYTES` copied to `A64F` with the flag `98h` and three changes, read off a
+    /// release's memory once its first stage has loaded it. Its bit loop decides at `LD A,C8h; CP B`
+    /// where the ROM's has `CBh`, so a 1 from 25 reads; its sampling loop has `RET Z` where the
+    /// ROM tests BREAK with `RET NC`, the same 5 T and never taken; and its store has `JR NZ,$+2`
+    /// where the ROM's has `JR NC,LD-VERIFY`, the same 7 T. Every delay is the ROM's. The first
+    /// stage at `8200`, which loads the first turbo block alone, XORs each byte into memory
+    /// instead, 24 T more at a byte's first bit, and is not this loop.
+    pub const PAUL_OWENS: Loop = Loop { one: 0xC8, ..Loop::ROM };
+
+    /// Power-Load's at the ROM's speed, read off a release's memory once its decryptor has run:
+    /// `LD-BYTES` copied with the ROM's delay (`LD A,16h`) and counters, whose sampling loop has a
+    /// `NOP` where the ROM tests BREAK, 58 T a read and 1 T less on the way out; whose flag path
+    /// has a `NOP` where the ROM compares the flag (`RET NZ`), and whose store has no `JR NC` to
+    /// a verify. It returns with no verdict, and the stream reads on into the next part.
+    pub const POWER_LOAD: Loop = Loop {
+        read: 58.0,
+        second: 467.0,
+        start: 402.0,
+        wait: 3_500_213.0,
+        leader_first: 510.0,
+        leader: 544.0,
+        sync_from_leader: 522.0,
+        sync: 516.0,
+        sync2: 504.0,
+        bit_flag: 549.0,
+        bit_first_byte: 655.0,
+        bit_byte: 645.0,
+        bit: 537.0,
+        flag: false,
+        parity: false,
+        ..Loop::ROM
+    };
+
+    /// Power-Load's fast release: the same routine with the edge delay `LD A,0Bh`, 176 T less
+    /// behind every edge, and the bit pair counted from `E1h`, from `E3h` at a byte's first but
+    /// the flag's, a 1 above `CP EDh`: 12 reads a 0, 30 to the wrap.
+    pub const POWER_LOAD_FAST: Loop = Loop {
+        second: 291.0,
+        start: 226.0,
+        wait: 3_500_037.0,
+        leader_first: 334.0,
+        leader: 368.0,
+        sync_from_leader: 346.0,
+        sync: 340.0,
+        sync2: 328.0,
+        bit_flag: 373.0,
+        bit_first_byte: 479.0,
+        bit_byte: 469.0,
+        bit: 361.0,
+        bit_b: 0xE1,
+        byte_b: 0xE3,
+        one: 0xED,
+        ..Loop::POWER_LOAD
+    };
+
+    /// Injectaload's: `LD-BYTES` copied to `FF10` with other constants, counted from the routine as
+    /// Alessandro Grussu's page of loading schemes lists it. The counters are the ROM's in the leader and
+    /// sync loops.
+    pub const INJECTALOAD: Loop = Loop {
+        // A `NOP` where the ROM tests BREAK.
+        read: 58.0,
+        // The edge routine (`FF96`) delays by `LD A,11h` where the ROM's has `16h`, 80 T less, and sets the
+        // border from `R` (`LD A,R`), 9 T more on the way out: 97 T from the read that saw the edge to the
+        // return, against 89.
+        second: 396.0,
+        // A search is 294 T from the routine's entry to the first read, against the ROM's 374.
+        start: 322.0,
+        wait: 3_500_135.0,
+        // No `JR NC` follows the calls in the leader and sync loops: 7 T less each, and a search that runs
+        // out carries on.
+        leader_first: 432.0,
+        leader: 466.0,
+        sync_from_leader: 444.0,
+        sync: 438.0,
+        sync2: 426.0,
+        bit_flag: 478.0,
+        bit_first_byte: 530.0,
+        bit_byte: 562.0,
+        bit: 466.0,
+        // The bit pair counts from `CDh`, from `CEh` at a byte's first but the flag's, and is a 1 above `CP
+        // DDh`: 16 reads a 0, 50 to the wrap.
+        bit_b: 0xCD,
+        byte_b: 0xCE,
+        one: 0xDD,
+        restarts: false,
+        // A byte is nine pairs: behind the eighth bit, `CALL FF92` reads one more pair from the counter's
+        // `CDh` with no `RET NC` behind it, and the byte's work comes after it.
+        pairs: 9,
+        // The flag is not compared; the bytes, flag included, XOR to zero (`CP 01h` on `H`).
+        flag: false,
+        parity: true,
+        ..Loop::ROM
+    };
+
+    /// Excelerator's: Injectaload's routine with its border written twice on the way out of the
+    /// edge routine (`AND 07h; OR 08h; OUT (FEh),A; LD A,08h; OUT (FEh),A`), where Injectaload's
+    /// has `LD A,R` before the first: 9 T more behind every edge, and nothing else.
+    pub const EXCELERATOR: Loop = Loop {
+        second: 405.0,
+        wait: 3_500_144.0,
+        leader_first: 441.0,
+        leader: 475.0,
+        sync_from_leader: 453.0,
+        sync: 447.0,
+        sync2: 435.0,
+        bit_flag: 487.0,
+        bit_first_byte: 539.0,
+        bit_byte: 571.0,
+        bit: 475.0,
+        ..Loop::INJECTALOAD
     };
 }
-
-/// The edge searched for after a restart: `CALL LD-EDGE-1`, its delay and the first read. Where
-/// a restart comes from moves this by a few dozen T-states, which only moves the phase.
-const START: f64 = 402.0;
-/// From the edge `LD-START` sees to the first read of the unchecked pair: the edge routine's
-/// exit, `JR NC`, `LD HL,0415h`, 1,045 passes of `DJNZ` over a `B` taken as 0 (256 turns, 3,349 T
-/// a pass with `DEC HL … JR NZ`) and the calls into the next search. A `B` left higher shortens
-/// the first pass by up to 3,328 T, under a pilot pulse and a half.
-const WAIT: f64 = 3_500_214.0;
-
-/// The leader loop's counter: 99 reads to a pair at most.
-const LEADER_B: u8 = 0x9C;
-/// A leader pair whose counter ends at this or lower, 42 reads or fewer, is too short.
-const LEADER_FEW: u8 = 0xC6;
-/// The sync loop's counter: 54 reads at most, for the first sync pulse and the second together.
-const SYNC_B: u8 = 0xC9;
-/// A pulse whose counter ends at this or higher, 11 reads or more, is pilot.
-const SYNC_PILOT: u8 = 0xD4;
 
 /// What one call of `LD-BYTES` did.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +272,13 @@ pub struct Loader {
     now: f64,
     /// How many edges lie at or before `now`: their parity is the level the loader holds.
     seen: usize,
+    /// `B` as the last search left it, where the loader starts again: the restart's first search
+    /// counts on from it, and the wait behind that search's edge counts down from where it ends.
+    /// `None` where the caller's `B` is taken as one that leaves the first search's at 0, the
+    /// longest wait, so that the phase alone moves the first lock.
+    b: Option<u8>,
+    /// The `B` each call starts with, as [`Loader::entered`] gave it.
+    entry: Option<u8>,
 }
 
 impl Loader {
@@ -148,7 +298,14 @@ impl Loader {
             })
             .collect();
         edges.pop();
-        Loader { lp, edges, now: phase - START, seen: 0 }
+        Loader { lp, edges, now: phase - lp.start, seen: 0, b: None, entry: None }
+    }
+
+    /// [`Loader::with`], called with `B` at `b`: the first search counts on from it, and the wait
+    /// behind its edge counts down from where it ends, as the loader's code does. The window a
+    /// lock takes at the fast end moves with it.
+    pub fn entered(lp: Loop, pulses: &[Pulse], phase: f64, b: u8) -> Self {
+        Loader { entry: Some(b), ..Self::with(lp, pulses, phase) }
     }
 
     /// How many edges lie at or before `t`, from `seen` on.
@@ -156,7 +313,7 @@ impl Loader {
         self.seen + self.edges[self.seen..].partition_point(|&e| e <= t)
     }
 
-    /// One edge, its first read `first` T-states after `now` and one every [`READ`] after it, each
+    /// One edge, its first read `first` T-states after `now` and one every [`Loop::read`] after it, each
     /// counted in `b`: whether one was seen before `b` ran out. A level that changed and changed
     /// back between two reads is no edge.
     fn edge(&mut self, first: f64, b: &mut u8) -> bool {
@@ -176,95 +333,107 @@ impl Loader {
                 return true;
             }
             // Nothing changes before the next edge: on to the first read at or after it.
-            let reads = self.edges.get(seen).map_or(f64::INFINITY, |&e| ((e - t) / READ).ceil());
+            let reads = self.edges.get(seen).map_or(f64::INFINITY, |&e| ((e - t) / self.lp.read).ceil());
             let left = f64::from(255 - *b);
             if reads > left {
                 *b = 0;
-                self.now = t + READ * (left + 1.0);
+                self.now = t + self.lp.read * (left + 1.0);
                 return false;
             }
             *b += (reads - 1.0) as u8;
-            t += READ * reads;
+            t += self.lp.read * reads;
         }
     }
 
-    /// The first edge after a restart, however long it takes; `false` at the end of the signal.
-    fn any_edge(&mut self) -> bool {
-        let mut first = START;
+    /// The first edge after a restart, however long it takes, counted on from the `B` the last
+    /// search left: `B` as it leaves the search, `None` at the end of the signal.
+    fn any_edge(&mut self) -> Option<u8> {
+        let mut first = self.lp.start;
+        let mut b = self.b.unwrap_or(0);
         while self.edges.last().is_some_and(|&e| e > self.now) {
-            if self.edge(first, &mut 0) {
-                return true;
+            if self.edge(first, &mut b) {
+                return Some(if self.b.is_some() { b } else { 0 });
             }
-            first = READ;
+            first = self.lp.read;
         }
-        false
+        None
     }
 
     /// A pair of edges, the first `first` T-states after `now`, counted in `b` from `start`: the
     /// counter at the end, or `None` where it ran out.
     fn pair(&mut self, first: f64, start: u8) -> Option<u8> {
         let mut b = start;
-        (self.edge(first, &mut b) && self.edge(SECOND, &mut b)).then_some(b)
+        (self.edge(first, &mut b) && self.edge(self.lp.second, &mut b)).then_some(b)
     }
 
     /// One call of `LD-BYTES` for a block of flag `flag` and `len` bytes behind it, checksum aside,
     /// from where the loader is. It looks for a leader until the signal ends, and leaves the loader
-    /// where it returned. A loader without the ROM's checks reads `len + 2` bytes whatever they
-    /// are, and `loaded` says it read them all.
+    /// where it returned. A loader that does not compare the flag reads `len + 2` bytes whatever
+    /// the first, and one with no checksum says only that it read them all.
     pub fn load(&mut self, flag: u8, len: usize) -> Load {
         let lp = self.lp;
+        self.b = self.entry;
         'start: loop {
             let failed = |sync, bytes| Load { sync, bytes, loaded: false };
-            if !self.any_edge() {
+            let Some(b) = self.any_edge() else {
                 return failed(None, Vec::new());
-            }
-            // The unchecked pair, behind the second's wait, with `B` as the wait left it.
-            if self.pair(WAIT, 0).is_none() {
+            };
+            // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
+            let turns = if b == 0 { 256.0 } else { f64::from(b) };
+            self.b = Some(0);
+            if self.pair(lp.wait - 13.0 * (256.0 - turns), 0).is_none() && lp.restarts {
                 continue;
             }
             for n in 0..256 {
-                let first = if n == 0 { LEADER_FIRST } else { LEADER };
-                if self.pair(first, LEADER_B).is_none_or(|b| b <= LEADER_FEW) {
+                let first = if n == 0 { lp.leader_first } else { lp.leader };
+                let pair = self.pair(first, lp.leader_b);
+                if pair.is_none_or(|b| b <= lp.leader_few) {
+                    self.b = Some(pair.unwrap_or(0));
                     continue 'start;
                 }
             }
-            let mut first = SYNC_FROM_LEADER;
+            let mut first = lp.sync_from_leader;
             let sync = loop {
-                let mut b = SYNC_B;
-                if !self.edge(first, &mut b) {
+                let mut b = lp.sync_b;
+                if !self.edge(first, &mut b) && lp.restarts {
+                    self.b = Some(0);
                     continue 'start;
                 }
-                if b < SYNC_PILOT {
+                if b < lp.sync_pilot {
                     let sync = self.seen - 1;
-                    if !self.edge(SYNC2, &mut b) {
+                    if !self.edge(lp.sync2, &mut b) {
                         return failed(Some(sync), Vec::new());
                     }
                     break Some(sync);
                 }
-                first = SYNC;
+                first = lp.sync;
             };
             let (mut bytes, mut parity) = (Vec::with_capacity(len + 2), 0u8);
             for k in 0..len + 2 {
                 let mut byte = 0u8;
-                for bit in 0..8 {
+                for bit in 0..lp.pairs {
                     let (first, start) = match (k, bit) {
                         (0, 0) => (lp.bit_flag, lp.bit_b),
                         (1, 0) => (lp.bit_first_byte, lp.byte_b),
                         (_, 0) => (lp.bit_byte, lp.byte_b),
                         _ => (lp.bit, lp.bit_b),
                     };
-                    let Some(b) = self.pair(first, start) else {
+                    let read = self.pair(first, start);
+                    if bit >= 8 {
+                        continue;
+                    }
+                    let Some(b) = read else {
                         return failed(sync, bytes);
                     };
                     byte = byte << 1 | u8::from(b > lp.one);
                 }
                 bytes.push(byte);
                 parity ^= byte;
-                if lp.rom_checks && k == 0 && byte != flag {
+                if lp.flag && k == 0 && byte != flag {
                     return failed(sync, bytes);
                 }
             }
-            return Load { sync, bytes, loaded: !lp.rom_checks || parity == 0 };
+            return Load { sync, bytes, loaded: !lp.parity || parity == 0 };
         }
     }
 }

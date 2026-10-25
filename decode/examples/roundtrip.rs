@@ -12,12 +12,17 @@
 //! the rendering and the decode for a look.
 //!
 //! Then the tape's blocks that carry bytes (standard, turbo, pure data, direct) are lined up with
-//! the decode's by their bytes, and every line of the report is one of:
+//! the decode's by their bytes, a last byte by the bits of it that play (a file may carry
+//! anything in the rest). Pure data blocks that play straight on behind a block of bytes, with no
+//! pause and no tone between, are one stream with it, as a loader reads them and the decoder
+//! writes them: a file may cut one stream into parts wherever its loader's own bookkeeping does.
+//! Every line of the report is one of:
 //!
 //! - `tape I: KIND …` and `read J: KIND …`, the two inventories;
 //! - `finding J: …`, each of the decode's findings (`finding -: …` for the recording as a whole);
 //! - `match I J [notes]`, a tape block read back with its bytes, with what else differs in the
-//!   notes (the kind it was written as, its pause, a turbo block's pilot count);
+//!   notes (the kind it was written as, the parts the tape cut it into, its pause, a turbo
+//!   block's pilot count);
 //! - `differ I J BYTE`, read back as a block of other bytes, the first differing byte (or the
 //!   lengths, where one is the other's start); `differ I J bits`, the same bytes to a different
 //!   last-byte count;
@@ -99,10 +104,9 @@ fn run() -> Result<bool, String> {
     for w in &tape.warnings {
         println!("tape warning: {w}");
     }
-    let carrying: Vec<usize> =
-        (0..tape.blocks.len()).filter(|&i| bytes_of(&tape.blocks[i]).is_some()).collect();
+    let carrying = streams(&tape.blocks);
     println!(
-        "tape: {} blocks, {} carrying bytes, TZX {}.{}",
+        "tape: {} blocks, {} streams carrying bytes, TZX {}.{}",
         tape.blocks.len(),
         carrying.len(),
         tape.major,
@@ -165,16 +169,72 @@ fn run() -> Result<bool, String> {
     Ok(differences == 0)
 }
 
-/// The bytes a block carries and the bits of its last byte, for the blocks that carry any.
-fn bytes_of(b: &Block) -> Option<(&[u8], u8)> {
-    match &b.body {
-        Body::Standard { data, .. } => Some((data, 8)),
-        Body::Turbo { data, used_bits, .. } | Body::PureData { data, used_bits, .. } => {
-            Some((data, *used_bits))
+/// A stream of bytes on the tape: the block at `first` and the pure data blocks up to `last`
+/// that play straight on behind it, their bits joined.
+struct Stream {
+    first: usize,
+    last: usize,
+    bytes: Vec<u8>,
+    used: u8,
+}
+
+/// The tape's streams of bytes ([`Stream`]): each block that carries bytes, with every pure data
+/// block behind it that follows with no pause, nothing that plays coming between.
+fn streams(tape: &[Block]) -> Vec<Stream> {
+    let mut out: Vec<Stream> = Vec::new();
+    let mut open = false;
+    for (i, b) in tape.iter().enumerate() {
+        let Some((bytes, used)) = bytes_of(b) else {
+            // A tone or a pulse sequence plays; groups, texts and the like do not.
+            open &= !matches!(
+                b.body,
+                Body::PureTone { .. } | Body::PulseSeq { .. } | Body::Pause { .. } | Body::Csw { .. }
+            );
+            continue;
+        };
+        match out.last_mut() {
+            Some(s) if open && matches!(b.body, Body::PureData { .. }) => {
+                let bits = s.bytes.iter().enumerate().flat_map(|(k, &v)| {
+                    let n = if k + 1 == s.bytes.len() { s.used } else { 8 };
+                    (0..n).map(move |j| v >> (7 - j) & 1 == 1)
+                });
+                let more = bytes.iter().enumerate().flat_map(|(k, &v)| {
+                    let n = if k + 1 == bytes.len() { used } else { 8 };
+                    (0..n).map(move |j| v >> (7 - j) & 1 == 1)
+                });
+                let all: Vec<bool> = bits.chain(more).collect();
+                s.bytes = all
+                    .chunks(8)
+                    .map(|c| c.iter().enumerate().fold(0, |a, (j, &x)| a | u8::from(x) << (7 - j)))
+                    .collect();
+                s.used = match all.len() % 8 {
+                    0 => 8,
+                    n => n as u8,
+                };
+                s.last = i;
+            }
+            _ => out.push(Stream { first: i, last: i, bytes, used }),
         }
-        Body::Direct { data, used_bits, .. } => Some((data, *used_bits)),
-        _ => None,
+        open = pause_of(b) == Some(0);
     }
+    out
+}
+
+/// The bytes a block carries and the bits of its last byte, for the blocks that carry any: the
+/// last byte as it plays, its bits past those 0.
+fn bytes_of(b: &Block) -> Option<(Vec<u8>, u8)> {
+    let (data, used) = match &b.body {
+        Body::Standard { data, .. } => (data, 8),
+        Body::Turbo { data, used_bits, .. }
+        | Body::PureData { data, used_bits, .. }
+        | Body::Direct { data, used_bits, .. } => (data, *used_bits),
+        _ => return None,
+    };
+    let mut played = data.clone();
+    if let Some(last) = played.last_mut() {
+        *last &= 0xFFu8 << (8 - used.clamp(1, 8));
+    }
+    Some((played, used))
 }
 
 fn pause_of(b: &Block) -> Option<u16> {
@@ -229,14 +289,13 @@ fn describe(b: &Block) -> String {
     }
 }
 
-/// Lines the tape's byte-carrying blocks `carrying` up with the decode's and prints the result;
-/// the number of differences.
-fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
+/// Lines the tape's streams of bytes `carrying` up with the decode's blocks and prints the
+/// result; the number of differences.
+fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
     let read: Vec<usize> = (0..got.blocks.len()).filter(|&j| bytes_of(&got.blocks[j]).is_some()).collect();
-    let same = |i: usize, j: usize| {
-        let (a, ab) = bytes_of(&tape[i]).unwrap();
+    let same = |s: &Stream, j: usize| {
         let (b, bb) = bytes_of(&got.blocks[j]).unwrap();
-        a == b && (ab == bb || a.is_empty())
+        s.bytes == b && (s.used == bb || s.bytes.is_empty())
     };
     // The longest common run of blocks read back with their bytes, then the stretches between
     // one pair and the next paired off in order as readings of other bytes.
@@ -244,7 +303,7 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for a in (0..n).rev() {
         for b in (0..m).rev() {
-            lcs[a][b] = if same(carrying[a], read[b]) {
+            lcs[a][b] = if same(&carrying[a], read[b]) {
                 lcs[a + 1][b + 1] + 1
             } else {
                 lcs[a + 1][b].max(lcs[a][b + 1])
@@ -254,7 +313,7 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
     let mut pairs = Vec::new();
     let (mut a, mut b) = (0, 0);
     while a < n && b < m {
-        if same(carrying[a], read[b]) {
+        if same(&carrying[a], read[b]) {
             pairs.push((a, b));
             a += 1;
             b += 1;
@@ -276,10 +335,10 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
             differences += 1;
             match (gap_a.get(k), gap_b.get(k)) {
                 (Some(&x), Some(&y)) => {
-                    let (i, j) = (carrying[x], read[y]);
-                    let (p, pb) = bytes_of(&tape[i]).unwrap();
+                    let (i, j) = (carrying[x].first, read[y]);
+                    let (p, pb) = (&carrying[x].bytes, carrying[x].used);
                     let (q, qb) = bytes_of(&got.blocks[j]).unwrap();
-                    let where_ = match p.iter().zip(q).position(|(c, d)| c != d) {
+                    let where_ = match p.iter().zip(&q).position(|(c, d)| c != d) {
                         Some(k) => format!("byte {k} of {} ({:#04x} read {:#04x})", p.len(), p[k], q[k]),
                         None if p.len() != q.len() => format!("len {} read {}", p.len(), q.len()),
                         None => format!("bits {pb} read {qb}"),
@@ -287,7 +346,7 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
                     println!("differ {i} {j} {where_}");
                 }
                 (Some(&x), None) => {
-                    let i = carrying[x];
+                    let i = carrying[x].first;
                     // What the decode holds where the block should be: the blocks between the
                     // paired neighbours that carry no bytes (raw signal, a pause).
                     let after = if b == 0 { 0 } else { read[b - 1] + 1 };
@@ -303,8 +362,13 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
             }
         }
         if pa < n {
-            let (i, j) = (carrying[pa], read[pb]);
+            let (i, j) = (carrying[pa].first, read[pb]);
+            let last = carrying[pa].last;
             let mut notes = Vec::new();
+            if last > i {
+                let parts = (i..=last).filter(|&k| bytes_of(&tape[k]).is_some()).count();
+                notes.push(format!("{parts} parts"));
+            }
             match (&tape[i].body, &got.blocks[j].body) {
                 (Body::Turbo { pilot_len: x, .. }, Body::Turbo { pilot_len: y, .. }) => {
                     if x != y {
@@ -320,8 +384,8 @@ fn report(tape: &[Block], carrying: &[usize], got: &Decoded) -> usize {
                 _ => {}
             }
             // The tape's pause is the block's own and every pause block up to the next sound.
-            let mut want = u32::from(pause_of(&tape[i]).unwrap_or(0));
-            for b in &tape[i + 1..] {
+            let mut want = u32::from(pause_of(&tape[last]).unwrap_or(0));
+            for b in &tape[last + 1..] {
                 match &b.body {
                     Body::Pause { pause } => want += u32::from(*pause),
                     Body::Standard { .. }

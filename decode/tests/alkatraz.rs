@@ -126,7 +126,8 @@ fn an_alkatraz_block_loads_at_every_phase() {
         assert_eq!(got.sync, Some(2401), "phase {phase}");
     }
     // At the ROM's threshold the same pulses read every bit as a 0, a 1 pair of 2,258 T under it.
-    let rom = Loader::with(Loop { rom_checks: false, ..Loop::ROM }, &p, 0.0).load(0xE1, data.len() - 2);
+    let rom =
+        Loader::with(Loop { flag: false, parity: false, ..Loop::ROM }, &p, 0.0).load(0xE1, data.len() - 2);
     assert_eq!(rom.bytes, vec![0; data.len()], "the ROM reads Alkatraz's bits as 0s");
 }
 

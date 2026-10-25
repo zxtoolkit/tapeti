@@ -8,7 +8,8 @@
 
 mod common;
 
-use common::rom::{agrees, loads, Loader};
+use common::bounds::{holds, short_halves, Frame, Quantity, ROM as SAVER};
+use common::rom::{agrees, loads, Loader, Loop};
 use common::{jitter, pulses, speed, wobble};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::framing::{ONE_ABOVE, ROM};
@@ -233,4 +234,33 @@ fn where_the_rom_loads_at_every_phase_the_decoder_reads_the_same_bytes() {
     for amount in [100.0, 200.0, 300.0, 400.0, 500.0] {
         assert_eq!(agrees(&jitter(&p, amount, 3), grid, &asks), Ok(()), "jitter {amount}");
     }
+}
+
+/// The bounds a loop's windows set, where the fixed costs of the ROM's own loop show it: the sync
+/// pulses, the bit pairs and the slow end of the speed. The pilot's own length
+/// and the fast end are left out: a pilot of one length throughout lands the one-second wait and
+/// every restart alike against its pairs, so where a phase first fails there is a matter of
+/// where that landing falls, not of a window.
+fn rom_bounds() -> Vec<(Quantity, f64, f64)> {
+    let mut b = vec![
+        (Quantity::Speed, 1449.0, 1450.0),
+        (Quantity::Sync1, 59.0, 58.0),
+        (Quantity::Sync1, 1048.0, 1049.0),
+        (Quantity::Sync2, 59.0, 58.0),
+        (Quantity::Sync2, 3423.0, 3424.0),
+        (Quantity::ZeroPair, 970.0, 969.0),
+        (Quantity::ZeroPair, 2478.0, 2479.0),
+        (Quantity::OnePair, 2552.0, 2551.0),
+        (Quantity::OnePair, 5546.0, 5547.0),
+    ];
+    b.extend(short_halves(59.0));
+    b
+}
+
+#[test]
+fn the_roms_loop_holds_its_bounds() {
+    // The first sync pulse to ten reads behind a pilot pulse, 1,048 T, the second to what the
+    // counter leaves; a 0 pair to 2,478 T at a byte's first bit, a 1 from 2,552 T at the flag's,
+    // the loop run out past 5,546 T; any half a read falls in.
+    holds(Loop::ROM, &Frame::rom(), &SAVER, &rom_bounds());
 }

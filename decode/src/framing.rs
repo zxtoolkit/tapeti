@@ -158,6 +158,16 @@ pub struct Scheme {
     /// its 19 bytes, a 0x00 behind them is a tape copier's, and the pilot a header carries is
     /// the ROM's longer one (`tone_start`). A turbo loader's blocks are none of that.
     pub headers: bool,
+    /// Whether the saver ends every block in the ROM's checksum, so that the bytes, flag
+    /// included, XOR to zero: whole bytes that do prove where the block ends, and bits behind
+    /// them are the boundary (`block_from`). A saver that writes none writes none over the bytes as
+    /// read here, and its blocks end inside a byte as often as not, so bytes that XOR to 0 do so by
+    /// chance.
+    pub checksum: bool,
+    /// Whether the loader reads its blocks in whole bytes of eight pairs and its saver writes
+    /// nothing behind the last, so that bits past the last whole byte are the boundary even where no
+    /// checksum says where the block ends (`block_from`).
+    pub whole_bytes: bool,
 }
 
 /// The ROM's scheme.
@@ -193,6 +203,8 @@ pub const ROM: Scheme = Scheme {
     pairs_per_byte: 8,
     second_half_most: 2308.0,
     headers: true,
+    checksum: true,
+    whole_bytes: true,
 };
 
 impl Scheme {
@@ -520,12 +532,13 @@ fn block_from(
     let Read { mut bytes, mut end, short, gate, stray_zero, remainder, asymmetric, drag, pace, .. } =
         read_bytes(pulses, bits, expected, pilot_half, scheme);
     let mut used_bits = 8;
-    // Bits past the last whole byte. Behind bytes that make a whole ROM block, whose checksum
+    // Bits past the last whole byte. Behind bytes that make a whole block, whose checksum
     // proves where it ends, they are the boundary: such as a recording's decay behind the saver's
-    // last edge, whose pulses pair into a bit. Behind any other, nothing says where the block
-    // ended, and they are the best read there is of a damaged block: kept as a last byte filled
-    // with 0s.
-    if let Some((last, n, after)) = remainder.filter(|_| !bytes.is_empty() && !complete(&bytes)) {
+    // last edge, whose pulses pair into a bit, or the next block's pilot where no pause comes between.
+    let boundary = if scheme.checksum { complete(&bytes) } else { scheme.whole_bytes };
+    // Behind any other bytes nothing says where the block ended: the bits are the best read there is
+    // of a damaged block, kept as a last byte filled with 0s.
+    if let Some((last, n, after)) = remainder.filter(|_| !bytes.is_empty() && !boundary) {
         bytes.push(last);
         end = after;
         used_bits = n;

@@ -13,7 +13,9 @@
 //! first, and the selection moves off it only to a decode that delivers every image the incumbent
 //! does plus more verified bytes (a header adds a name, which is no loaded material), then
 //! more bytes read by a turbo loader, whose blocks carry no check and are never verified
-//! ([`crate::proof::standard`]).
+//! ([`crate::proof::standard`]), unless the loader ends its blocks in the ROM's checksum: such
+//! a block is weighed and ranked, where its checksum holds, as the standard block its bytes are
+//! (`checked`).
 
 use crate::entry::{Decoded, Extent, Finding, Loss, PilotHeard};
 use crate::proof::{self, asks, header_shaped, image, standard, Proof};
@@ -63,12 +65,36 @@ fn verified(b: &Block) -> Option<&[u8]> {
 }
 
 /// A turbo loader's block: bytes read whole by its loop, which carry no check the decoder can
-/// make ([`proof::standard`]).
+/// make ([`proof::standard`]) but where its loader ends its blocks in the ROM's checksum
+/// ([`checked`]).
 fn read(b: &Block) -> Option<&[u8]> {
     match &b.body {
         Body::Turbo { data, .. } => Some(data),
         _ => None,
     }
+}
+
+/// What the bytes of block `i` of `d`, a turbo loader's, prove where its loader ends its blocks
+/// in the ROM's checksum ([`crate::loaders::Loader::checksum`], told by [`Finding::ReadBy`]):
+/// [`proof::of`] over its whole bytes, no more than [`Proof::Trivial`] where its bits stopped
+/// inside a byte ([`proof::filled_out`]), as a standard block's last byte filled out proves
+/// nothing. `None` for a standard block, and for a turbo block of a loader whose blocks carry
+/// no check, whose bytes are never asked for a proof.
+fn checked(d: &Decoded, i: usize) -> Option<Proof> {
+    let Body::Turbo { data, used_bits, .. } = &d.blocks[i].body else { return None };
+    let checks = d
+        .findings
+        .iter()
+        .any(|f| matches!(f, Finding::ReadBy { block, loader } if *block == i && loader.checksum()));
+    checks.then(|| {
+        let partial = *used_bits < 8;
+        let proof = proof::of(&data[..data.len() - usize::from(partial)]);
+        if partial {
+            proof::filled_out(proof)
+        } else {
+            proof
+        }
+    })
 }
 
 /// The header that heads the pair at `i`, and the block answering it.
@@ -191,13 +217,21 @@ pub fn select_reading(readings: &[Option<&Decoded>]) -> usize {
 ///
 /// A block whose last byte the decode filled out proves nothing ([`proof::filled_out`]): it is
 /// weighed with the bits it did not read set, under which the checksum the 0s complete fails.
+/// A turbo loader's block whose loader ends its blocks in the ROM's checksum is, where that
+/// holds, weighed as the standard block its bytes are ([`checked`]), so a reading that reads it
+/// is kept by its verified bytes.
 fn witnessed<'a, 'b>(
     d: &'a Decoded,
     others: impl Iterator<Item = &'b Decoded> + Clone,
 ) -> std::borrow::Cow<'a, [Block]> {
     let mut out = std::borrow::Cow::Borrowed(&d.blocks[..]);
     for i in 0..d.blocks.len() {
-        let Some(data) = standard(&d.blocks[i]) else { continue };
+        if let (Some(Body::Turbo { pause, data, .. }), true) =
+            (Some(&d.blocks[i].body), checked(d, i).is_some_and(|p| p >= Proof::Checksum))
+        {
+            out.to_mut()[i] = Block::new(Body::Standard { pause: *pause, data: data.clone() });
+        }
+        let Some(data) = standard(&out[i]).map(<[u8]>::to_vec) else { continue };
         let read = d.findings.iter().find_map(|f| match f {
             Finding::PartialFinalByte { block, used_bits, .. } if *block == i => Some(*used_bits),
             _ => None,
@@ -208,7 +242,7 @@ fn witnessed<'a, 'b>(
             }
             continue;
         }
-        if proof::of(data) < Proof::Checksum {
+        if proof::of(&data) < Proof::Checksum {
             continue;
         }
         let span = d.extents[i];
@@ -217,7 +251,7 @@ fn witnessed<'a, 'b>(
                 image(&r.blocks[k]).filter(|failed| {
                     r.proof_of(k, proof::of(failed)) < Proof::Checksum
                         && overlap(&r.extents[k], &span)
-                        && !told_apart(failed, data)
+                        && !told_apart(failed, &data)
                 })
             })
         });
@@ -253,8 +287,9 @@ pub enum Source {
 ///
 /// Silence, then signal that proves nothing (raw signal, a checksum that fails, a block
 /// [`Proof::Trivial`]), then a block a turbo loader read whole, whose bytes carry no check the
-/// decoder can make ([`proof::standard`]), then a block by its [`Proof`] from
-/// [`Proof::Checksum`] up. At one rank, ties go, in order: to the ROM's own sync pair over a
+/// decoder can make ([`proof::standard`]) or whose check fails, then a block by its [`Proof`]
+/// from [`Proof::Checksum`] up, a turbo loader's block whose checksum holds among them
+/// ([`checked`]). At one rank, ties go, in order: to the ROM's own sync pair over a
 /// form of it where the two readings differ in most of their bytes ([`Finding::MergedSync`]);
 /// to fewer bits read through halves no saver writes ([`Finding::Asymmetric`]), each where a
 /// lobe was lost and the bits behind it may be one out; to the peak slicer over the fade slicer
@@ -283,11 +318,13 @@ const POSITION_TOL: f64 = 1000.0;
 /// ([`Proof::Verified`] or more) that the checksum tells apart from a read of the run that
 /// proves nothing (`told_apart`); a turbo loader's block over a run that proves nothing, where
 /// its bytes tell it from any read of the run; at the same rank, the same block read otherwise,
-/// where the run is one block of data as long; or raw signal where `base` heard silence and read
-/// nothing proved, from another channel only, since a stereo recording can hold a segment, such
-/// as a custom loader's data, on one track alone, while the two lines of one channel read the
-/// same samples and are no second hearing. Nothing a donor failed to read enters; donors are asked in
-/// order, block by block, against `base` as merged so far, and each block placed is reported
+/// where the run is one block of data as long, and a turbo loader's block whose checksum holds
+/// over the ROM's reading of its very bytes, which never saw the loader named; or raw signal
+/// where `base` heard silence and read nothing proved, from another channel only, since a stereo
+/// recording can hold a segment, such as a custom loader's data, on one track alone, while the
+/// two lines of one channel read the same samples and are no second hearing. Nothing a donor
+/// failed to read enters; donors are asked in order, block by block, against `base` as merged
+/// so far, and each block placed is reported
 /// ([`Finding::FromChannel`], [`Finding::FromBaseline`], or [`Finding::BothChannels`] where readings
 /// alike decided).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
@@ -342,7 +379,7 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
     }
     let there = match data {
         None => Rank::Unproven,
-        Some(_) if read(&donor.blocks[j]).is_some() => read_rank(donor, j, readings),
+        Some(_) if read(&donor.blocks[j]).is_some() => turbo_rank(donor, j, readings),
         Some(d) => {
             let front = base.blocks[..run.start].iter().rev().find_map(standard);
             let behind = base.blocks[run.end..].iter().find_map(standard);
@@ -385,6 +422,14 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
         }
         _ => (false, false),
     };
+    // The very bytes read by the loader in force and by the ROM are the loader's: the ROM also reads
+    // bits of its own shape, as Paul Owens' are, in a reading that never saw the signature, and
+    // nothing in its reading says whose saver wrote them.
+    let by_loader = tie
+        && single.is_some_and(|b| data == Some(b))
+        && read(&donor.blocks[j]).is_some()
+        && standard(&base.blocks[run.start]).is_some();
+    let by_votes = by_votes && !by_loader;
     // Where `base` read on into an overrun starting inside the donor's signal, the donor's tail
     // replaces it whole, overrun included, when it ranks higher or ties with a copier's stray
     // zero the saver writes into the header's own block.
@@ -396,11 +441,16 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
         && (there > here || donor.findings.contains(&Finding::StrayZero { block: j }));
     // A read of the run that proves nothing, if any: what the block entering must be told from.
     let failed_here = || run.clone().next().and_then(|i| image(&base.blocks[i]).map(|b| (i, b)));
-    let enters = (there > here || takes_overrun)
+    // Over a lower rank: raw signal only over silence between blocks; a block past chance, or a
+    // turbo loader's, where its bytes tell it from a read of the run that proves nothing
+    // (`told_apart`). At one rank: only the same block read otherwise, as many bytes long.
+    let enters = (there > here || takes_overrun || by_loader)
         && match there {
             Rank::Unproven => here == Rank::Silence && before.is_some() && run.end < base.blocks.len(),
             Rank::Proven { .. } | Rank::Read { .. } if tie => {
-                takes_overrun || single.is_some_and(|b| data.is_some_and(|d| d.len() == b.len() && d != b))
+                takes_overrun
+                    || by_loader
+                    || single.is_some_and(|b| data.is_some_and(|d| d.len() == b.len() && d != b))
             }
             Rank::Proven { proof, .. } => {
                 proof >= Proof::Verified
@@ -458,7 +508,14 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
         .and_then(|k| signal(cut(&base.blocks[k], base.extents[k], base.rate_hz, span.signal_end..)));
     let at = run.start + usize::from(head.is_some());
     let (block, extent) = if tie {
-        let mut block = base.blocks[at].clone();
+        // The block kept, read otherwise: with the donor's bytes, and as the donor's block where
+        // the loader's prevails over the ROM's.
+        let mut block = if by_loader { donor.blocks[j].clone() } else { base.blocks[at].clone() };
+        if let (true, Some(pause), Some(kept)) =
+            (by_loader, pause_of(&base.blocks[at]), pause_mut(&mut block))
+        {
+            *kept = pause;
+        }
         if let (Some(bytes), Some(d)) = (image_mut(&mut block), data) {
             *bytes = d.to_vec();
         }
@@ -552,18 +609,25 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
 ///
 /// Such a block's checksum fails, holds over what a misread leaves, or holds only by the last
 /// byte the decode filled out (which then has no vote); a turbo loader's block has no check,
-/// and the majority is the most a stereo recording can say of it.
+/// and the majority is the most a stereo recording can say of it, unless its loader ends its
+/// blocks in the ROM's checksum (`checked`): then it is voted on only where that fails.
 /// A byte is taken from a majority of `readings` in step there, three at least
 /// (`by_majority`), since two readings can share a wrong byte where both tracks carry the
 /// tape's own defects; a standard block is replaced only where the result answers the header
 /// ([`Proof::Answer`], [`Finding::Voted`]), a turbo loader's wherever the majority differs from
-/// it. `readings` are those the decode was kept and merged from, not `base`.
+/// it, or where its checksum holds for a loader that writes one. `readings` are those the
+/// decode was kept and merged from, not `base`.
 pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
     for i in 0..base.blocks.len() {
         let Some(data) = image(&base.blocks[i]) else { continue };
+        let check = checked(base, i);
         let asked = if read(&base.blocks[i]).is_some() {
             // A turbo loader's block has no check to fail: it is voted on wherever the readings
-            // hold it, to the length the one kept read.
+            // hold it, to the length the one kept read; one that carries the ROM's checksum is
+            // left where that holds, as a standard block that checks out is.
+            if check.is_some_and(|p| p >= Proof::Checksum) {
+                continue;
+            }
             data.len()
         } else {
             let Some(asked) = base.blocks[..i].iter().rev().find_map(standard).and_then(asks) else {
@@ -584,8 +648,10 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
                 })
             })
             .collect();
-        let answers =
-            |v: &Vec<u8>| read(&base.blocks[i]).is_some() || proof::answering(v, asked) >= Proof::Answer;
+        let answers = |v: &Vec<u8>| match check {
+            Some(_) => proof::of(v) >= Proof::Checksum,
+            None => read(&base.blocks[i]).is_some() || proof::answering(v, asked) >= Proof::Answer,
+        };
         let Some(voted) = by_majority(&at, asked).filter(answers).filter(|v| v != data) else {
             continue;
         };
@@ -593,10 +659,15 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
             *data = voted;
         }
         // What was said of the block's bytes and how they were read is said of none of them now;
-        // what its pause holds stays.
+        // what its pause holds stays, and so does the loader that read it.
         base.findings.retain(|f| {
             f.block() != Some(i)
-                || matches!(f, Finding::Collapsed { .. } | Finding::Lost { what: Loss::Pilot, .. })
+                || matches!(
+                    f,
+                    Finding::Collapsed { .. }
+                        | Finding::Lost { what: Loss::Pilot, .. }
+                        | Finding::ReadBy { .. }
+                )
         });
         base.findings.push(Finding::Voted { block: i, readings: at.len() });
     }
@@ -684,18 +755,28 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof, readings: &[&Decoded]) -> Rank {
     }
 }
 
-/// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder.
+/// Where block `i` of `d`, a turbo loader's whose bytes carry no check that holds, sits on the
+/// `Rank` ladder.
 fn read_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
     let (asymmetric, peak, alike) = ties_of(d, i, readings);
     Rank::Read { asymmetric, peak, alike }
 }
 
+/// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder: by its checksum where
+/// its loader ends its blocks in the ROM's and it holds ([`checked`]), as read otherwise.
+fn turbo_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
+    match checked(d, i) {
+        Some(proof) if proof >= Proof::Checksum => rank_of(d, i, proof, readings),
+        _ => read_rank(d, i, readings),
+    }
+}
+
 /// Where block `i` of `d` sits on the `Rank` ladder as it ranks among `d`'s own blocks:
-/// a turbo loader's block as read, a standard block by its proof there, `None` where that proves
-/// less than a checksum.
+/// a turbo loader's block as read or by its checksum, a standard block by its proof there,
+/// `None` where that proves less than a checksum.
 fn rank_at(d: &Decoded, i: usize, readings: &[&Decoded]) -> Option<Rank> {
     if read(&d.blocks[i]).is_some() {
-        return Some(read_rank(d, i, readings));
+        return Some(turbo_rank(d, i, readings));
     }
     let proof = d.proof_of(i, proof::at(&d.blocks, i));
     (proof >= Proof::Checksum).then(|| rank_of(d, i, proof, readings))

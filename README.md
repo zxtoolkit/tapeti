@@ -62,9 +62,10 @@ Multiface) cannot be restored. The method and the loader come from [Taper](#cred
 **Tape recordings**: opening a `.wav`, `.voc`, `.iff` or `.csw` recording, or an emulator's `.out`
 trace, decodes it into blocks. Standard blocks are read the way the Spectrum's ROM reads them, so
 what loads on a real machine comes out as headers, programs and data, and a block with a bad
-checksum is marked in the list. A tape protected with Alkatraz is read on with its own loader's
-timings from the block that names it, into Turbo Speed blocks. What neither reads, another turbo or
-protected loader's blocks among it, is kept as raw signal, which loads in an emulator as it is. A
+checksum is marked in the list. A tape protected with Alkatraz, the Paul Owens Protection System,
+Power-Load, the Search Loader, Injectaload or The Excelerator Loader is read on with its own
+loader's timings from the block that names it, into Turbo Speed blocks. What neither reads, another
+turbo or protected loader's blocks among it, is kept as raw signal, which loads in an emulator as it is. A
 dialog asks which loader to read with and which channel of a stereo recording, and offers a
 band-pass filter for hiss and hum that helps some recordings and costs others blocks. In the desktop
 app the Tape menu tries again: Decode Recording Again with another loader, channel or filter, Decode
