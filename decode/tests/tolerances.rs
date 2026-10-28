@@ -51,7 +51,8 @@ fn data_block() -> Block {
     Block::new(Body::Standard { pause: 1000, data: with_checksum(data) })
 }
 
-/// A header asking for the data block, and the data block.
+/// A header asking for the data block, and the data block. The name's bytes stay as they are: every
+/// tolerance was measured over them, and another name moves a dozen.
 fn tape() -> Vec<Block> {
     let mut h = vec![0x00, 0x03];
     h.extend(b"walls     ");

@@ -431,7 +431,7 @@ fn a_short_rom_block_between_turbo_blocks_stays_the_roms() {
 fn a_rom_header_the_loader_misreads_stays_the_roms() {
     // A ROM 0 bit's pair, 1,710 T, lies close under the loader's threshold, and a 44.1 kHz recording puts
     // some a sample longer: here every 0 bit plays at 873 T a half, a 1 to Excelerator's loop and a 0
-    // to the ROM's. The header, named with control codes, proves little, but the ROM honours it, and it stands.
+    // to the ROM's.
     let h = header(0, "\u{16}\0\0No1\r\u{6}\u{6} ", 434);
     let Body::Standard { data, .. } = &h.body else { unreachable!() };
     let long = Block::new(Body::Turbo {

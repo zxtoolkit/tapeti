@@ -254,6 +254,27 @@ fn a_recording_whose_pauses_hold_no_noise_has_no_quiet_pulse() {
     assert!(p.iter().all(|p| !p.quiet));
 }
 
+#[test]
+fn a_render_with_no_second_of_silence_has_no_quiet_pulse() {
+    // Every pause is under two seconds, so no whole second of the render holds samples that never
+    // change, and one step out of a held level overshoots the envelope to twice the signal's scale.
+    // A block that opens with a run of 0x00 bytes is where pulses marked quiet in a row would end it.
+    let mut body = vec![0u8; 32];
+    body.extend((0..6881u32).map(|i| (i * 37 + 11) as u8));
+    let mut csw = vec![22u8; 200];
+    csw.push(0);
+    csw.extend(10_000u32.to_le_bytes());
+    let blocks = [
+        standard(1000, with_checksum(0xFF, &body)),
+        Block::new(Body::Csw { pause: 500, sample_rate: 44100, compression: 1, pulse_count: 201, data: csw }),
+    ];
+    let s = render(&blocks, 44100, false);
+    let p = detect_pulses(|| s.iter().copied(), 44100, Filter::None).unwrap();
+    assert_eq!(p.iter().filter(|p| p.quiet).count(), 0);
+    let got = decode_wav(&encode_wav(&s, 44100, 16), Filter::None);
+    assert!(datas(&got.blocks).contains(&with_checksum(0xFF, &body)), "{:?}", got.findings);
+}
+
 /// Half-sines of `(amplitude, samples)` laid end to end, with a quarter of a second of silence
 /// either side, and where each lobe starts.
 fn lobes(list: &[(f64, f64)], rate: u32) -> (Vec<f32>, Vec<f64>) {

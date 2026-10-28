@@ -3,14 +3,14 @@
 
 //! The edge detector: where a recording's signal changes sides, and so the pulses it holds.
 //!
-//! The samples lose their DC offset and go through the user's filter, then a comparator with a
-//! band decides each crossing, timed at the zero line between samples. The band follows the
-//! loudest sample within 10 ms (`ENV_HALF_WINDOW_MS`), never below a floor that keeps it off the
-//! hiss in a pause; a weak lobe between two strong ones of the other sign counts, one with a
-//! strong neighbour on one side only is noise. A block a dropout ended is cut again on a band
-//! that follows the level down ([`Slicer::Fade`]). The samples are walked three times, never held
-//! as floats: once for statistics over the whole recording, once for the edges and the
-//! half-waves the slicer dropped, and once to mark pulses that never rise over the noise floor.
+//! The samples lose their DC offset and go through the user's filter, then a data slicer decides
+//! each crossing: a comparator with hysteresis whose slicing level follows the loudest sample
+//! within 10 ms (`ENV_HALF_WINDOW_MS`), never below a minimum level that keeps it off the hiss in
+//! a pause, timing each edge at the zero line between samples. A weak lobe between two strong
+//! ones of the other sign counts, one with a strong neighbour on one side only is noise. A block
+//! a dropout ended is cut again by a slicer that follows the level down ([`Slicer::Fade`]). The
+//! samples are walked three times, never held as floats: for statistics over the whole recording,
+//! for the edges and the half-waves the slicer dropped, and to mark pulses under the noise floor.
 
 use super::filter::{Filter, FilterError};
 use crate::pulses::Pulse;
@@ -78,8 +78,8 @@ const ARM_FRAC: f32 = 0.25;
 /// chosen between.
 const REV_FRAC: f32 = 0.10;
 
-/// The slicer's minimum level as a share of the recording's reference level ([`PEAK_PCTILE`]), so the slicing level
-/// does not sink onto the noise in a pause. Over what the DC blocker leaves of a player's 1 ms
+/// The slicer's minimum level as a share of the recording's reference level ([`PEAK_PCTILE`]), so the
+/// slicing level does not sink onto the noise in a pause. Over what the DC blocker leaves of a player's 1 ms
 /// pause level once the envelope lets go of it, 0.021; under the weakest half-wave the ROM
 /// writes, through the default band-pass, the second sync pulse at 0.42 (lost from 0.45). 0.05
 /// is chosen between, near the lower bound.
@@ -118,7 +118,8 @@ const SCALE_BLOCK_MS: f64 = 1000.0;
 
 /// Where no whole second is blank tape, the count runs again on seconds cut in this many: from
 /// two (a block fits the ROM's pause wherever it falls) to fifty (a block still holds an
-/// envelope window). A tenth is chosen between.
+/// envelope window). A tenth is chosen between. Silence is looked for in the same blocks, beside
+/// whole seconds ([`noise_floor`]).
 const BLANK_TAPE_FINE: usize = 10;
 
 /// How far either side, in seconds, the minimum level looks for the loudest material. A block leaves
@@ -178,7 +179,8 @@ pub enum Slicer {
     /// The loudest sample in the window.
     #[default]
     Peak,
-    /// The median of the window's block peaks, with a minimum level `FADE_MIN_LEVEL_SPAN` of the peak slicer's.
+    /// The median of the window's block peaks, with a minimum level `FADE_MIN_LEVEL_SPAN` of the peak
+    /// slicer's.
     Fade,
 }
 
@@ -388,8 +390,8 @@ fn measure<I: Iterator<Item = f32>>(
     })
 }
 
-/// The edges of the recording on `baseline`, by `slicer`. On the tracked baseline `about`, if given, keeps the
-/// samples about it as they are walked, so they are not made again to be marked quiet.
+/// The edges of the recording on `baseline`, by `slicer`. On the tracked baseline `about`, if given,
+/// keeps the samples about it as they are walked, so they are not made again to be marked quiet.
 fn edges_on<I: Iterator<Item = f32>>(
     samples: &impl Fn() -> I,
     rate_hz: u32,
@@ -1237,11 +1239,16 @@ const QUIET_GUARD: f32 = 0.7;
 /// lowered to the tape's own blank segments where that percentile's share of blank tape is not there.
 /// `None` where the recording has no quiet to measure: the percentile is not under
 /// [`QUIET_GUARD`] of the loudest, or the only quiet is samples that never change (a tape
-/// rendered from a file, whose pauses hold no noise).
+/// rendered from a file, whose pauses hold no noise). Those are looked for in whole seconds and
+/// in whole tenths of one: a 1,000 ms pause renders as 999 ms that never change, which holds no
+/// whole second but always a whole tenth. Without the tenths, a render whose pauses are all under
+/// two seconds is left to the guard, and one step out of a held level lifts the loudest past
+/// the signal's own scale.
 fn noise_floor(env: &[f32], moved: &[(bool, bool)], per_sec: usize, peak: f32) -> Option<f32> {
     let dead = blank_tape_level(env, moved, per_sec, peak);
     let per_sec = per_sec.max(1);
-    let silent = moved.chunks(per_sec).any(|m| !holds_tape(m));
+    let fine = (per_sec / BLANK_TAPE_FINE).max(1);
+    let silent = moved.chunks(per_sec).chain(moved.chunks_exact(fine)).any(|m| !holds_tape(m));
     let mut tape: Vec<f32> = env
         .chunks(per_sec)
         .zip(moved.chunks(per_sec))
@@ -1289,7 +1296,8 @@ struct MinLevels {
 }
 
 impl MinLevels {
-    /// The minimum levels for `slicer`: the fade slicer's are [`FADE_MIN_LEVEL_SPAN`] of the peak slicer's share.
+    /// The minimum levels for `slicer`: the fade slicer's are [`FADE_MIN_LEVEL_SPAN`] of the peak
+    /// slicer's share.
     fn local(env: &[f32], per_block: usize, stride: usize, peak: f32, mark: f32, slicer: Slicer) -> Self {
         let nb = env.len().div_ceil(per_block).max(1);
         let mut buf = Vec::with_capacity(per_block);
