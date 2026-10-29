@@ -12,8 +12,10 @@
 //! ([`Speed`]). The windows are uncontended: on a 48K in the screen's lines a read can wait for
 //! the ULA, widening every window by 2.6 to 4%, so these are the strictest a real machine applies.
 
+mod measured;
 mod merged;
 
+pub use measured::{measure, Measured, TWO_CLASSES};
 pub use merged::{ASK, DECIDE, WIDTH};
 
 use crate::fallback::TONE_RUN;
@@ -80,6 +82,14 @@ impl Speed {
 /// own band (2,481 to 2,540 T), where all but one in eight bits fall. A block is read with it
 /// at its own [`Speed`].
 pub const ONE_ABOVE: f64 = 2510.0;
+
+/// The bottom of the ROM's threshold band: a pair under it reads as a 0 at every position and
+/// every phase.
+///
+/// The lowest position's, a data byte's first bit ([`ONE_ABOVE`]). A block every pair of which
+/// lies under it, at its own [`Speed`], is bytes of 0x00 to the ROM whatever the saver wrote: a
+/// turbo loader's, read by timings measured from its own pulses ([`measure`]).
+pub const ZERO_PAIR_MOST: f64 = 2478.0;
 
 /// A loader's timings and the constants of its leader, sync and bit loops, as one scheme: what the readers
 /// here read by.
@@ -433,6 +443,10 @@ pub struct RawBlock {
     /// Whether the sync pair had merged into a half-wave beside it, or lay past the ROM's window,
     /// and the bits were read where they are (`merged`).
     pub merged_sync: bool,
+    /// The two pulses the ROM's sync loop took for the sync pair, where it took one: the first
+    /// and the second, each as `rom_pulse` measures it. The bits begin elsewhere where a merged
+    /// form stands (`merged_sync`).
+    pub sync: Option<(usize, usize)>,
     /// Whether the leader in front held fewer pairs than the ROM's [`LEADER_PAIRS`], and the block
     /// stands on its own proof ([`SHORT_LEADER_PAIRS`]).
     pub short_leader: bool,
@@ -528,7 +542,7 @@ fn block_from(
     expected: Option<usize>,
     scheme: &Scheme,
 ) -> Option<RawBlock> {
-    let Locked { first_checked, bits, pilot_half, merged_sync } = locked;
+    let Locked { first_checked, bits, pilot_half, merged_sync, sync } = locked;
     let Read { mut bytes, mut end, short, gate, stray_zero, remainder, asymmetric, drag, pace, .. } =
         read_bytes(pulses, bits, expected, pilot_half, scheme);
     let mut used_bits = 8;
@@ -564,6 +578,7 @@ fn block_from(
         stray_zero,
         used_bits,
         merged_sync,
+        sync,
         short_leader: false,
         asymmetric,
         drag,
@@ -596,6 +611,8 @@ struct Locked {
     /// Half the mean pair the leader checked.
     pilot_half: f64,
     merged_sync: bool,
+    /// The sync loop's own sync pair ([`RawBlock::sync`]).
+    sync: Option<(usize, usize)>,
 }
 
 /// Where the sync loop stopped.
@@ -652,11 +669,11 @@ fn sync_behind(
             stop => break stop,
         }
     };
-    let (anchor, rom) = match stop {
-        SyncLoop::Sync { at, bits, .. } => (at, Some(bits)),
-        SyncLoop::Timeout(at) | SyncLoop::LongSecond { at, .. } => (at, None),
+    let (anchor, rom, sync) = match stop {
+        SyncLoop::Sync { at, second, bits } => (at, Some(bits), Some((at, second))),
+        SyncLoop::Timeout(at) | SyncLoop::LongSecond { at, .. } => (at, None, None),
     };
-    let locked = |bits, merged_sync| Locked { first_checked, bits, pilot_half, merged_sync };
+    let locked = |bits, merged_sync| Locked { first_checked, bits, pilot_half, merged_sync, sync };
     if let Some(bits) = merged::bits_start(pulses, behind, anchor, rom, pilot_half, expected, scheme) {
         return Ok(locked(bits, true));
     }

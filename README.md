@@ -64,7 +64,9 @@ trace, decodes it into blocks. Standard blocks are read the way the Spectrum's R
 what loads on a real machine comes out as headers, programs and data, and a block with a bad
 checksum is marked in the list. A tape protected with Alkatraz, the Paul Owens Protection System,
 Power-Load, the Search Loader, Injectaload or The Excelerator Loader is read on with its own
-loader's timings from the block that names it, into Turbo Speed blocks. What neither reads, another
+loader's timings from the block that names it, into Turbo Speed blocks. A turbo block that no
+loader names, such as a tape's second side, is read by timings measured from its own pulses. What
+neither reads, another
 turbo or protected loader's blocks among it, is kept as raw signal, which loads in an emulator as it is. A
 dialog asks which loader to read with and which channel of a stereo recording, and offers a
 band-pass filter for hiss and hum that helps some recordings and costs others blocks. In the desktop

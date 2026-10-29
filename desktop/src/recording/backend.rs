@@ -212,23 +212,33 @@ fn from_decoded(path: &Path, d: Decoded, asked: Option<Loaders>) -> Decode {
 }
 
 /// The "Loader" row: how the decode was asked to read, then each loader that read a block and
-/// how many. Standard blocks are the ROM's reading; a turbo loader's blocks say so in a finding.
+/// how many, and the blocks read by timings measured from their own pulses. Standard blocks are
+/// the ROM's reading; a turbo loader's blocks and a measured one say so in a finding.
 fn read_by(d: &Decoded, asked: Loaders, standard: usize) -> Vec<String> {
     use tapeti_decode::loaders::Loader;
     let mut counts = vec![0usize; Loader::ALL.len()];
     counts[0] = standard;
+    let mut measured = 0usize;
     for f in &d.findings {
-        if let Found::ReadBy { loader, .. } = f {
-            if let Some(i) = Loader::ALL.iter().position(|l| l == loader) {
-                counts[i] += 1;
+        match f {
+            Found::ReadBy { loader, .. } => {
+                if let Some(i) = Loader::ALL.iter().position(|l| l == loader) {
+                    counts[i] += 1;
+                }
             }
+            Found::Measured { .. } => measured += 1,
+            _ => {}
         }
     }
+    let blocks = |n: usize| format!("{n} block{}", if n == 1 { "" } else { "s" });
     let mut lines = vec![asked.title().to_string()];
     for (loader, n) in Loader::ALL.into_iter().zip(counts) {
         if n > 0 {
-            lines.push(format!("{}: {n} block{}", loader.title(), if n == 1 { "" } else { "s" }));
+            lines.push(format!("{}: {}", loader.title(), blocks(n)));
         }
+    }
+    if measured > 0 {
+        lines.push(format!("Measured timings: {}", blocks(measured)));
     }
     lines
 }
@@ -318,7 +328,8 @@ mod tests {
     }
 
     /// A turbo loader's blocks are counted in the Loader row by the `Found::ReadBy` that names the
-    /// loader, the ROM's by being standard blocks.
+    /// loader, the ROM's by being standard blocks, a block read by measured timings by its
+    /// `Found::Measured`.
     #[test]
     fn the_loader_row_counts_the_blocks_each_loader_read() {
         use tapeti_decode::loaders::{Loader, Signature};
@@ -327,18 +338,28 @@ mod tests {
                 Block::new(Body::Standard { pause: 1000, data: with_checksum(&[1]) }),
                 Block::new(Loader::Alkatraz.block(vec![1, 2, 3], 3000, 8)),
                 Block::new(Loader::Alkatraz.block(vec![4], 3000, 8)),
+                Block::new(Loader::Alkatraz.block(vec![5, 6], 3000, 8)),
             ],
             extents: Vec::new(),
             findings: vec![
                 Found::Loader { block: 0, loader: Loader::Alkatraz, signature: Signature::Alkatraz },
                 Found::ReadBy { block: 1, loader: Loader::Alkatraz, checked: None },
                 Found::ReadBy { block: 2, loader: Loader::Alkatraz, checked: None },
+                Found::Measured { block: 3, matches: Some(Loader::Alkatraz) },
             ],
             rate_hz: 44100,
             collapsed_ends: [0; 2],
         };
         let rows = read_by(&d, Loaders::Recognised, 1);
-        assert_eq!(rows, ["Recognised from the tape", "ROM loader: 1 block", "Alkatraz loader: 2 blocks"]);
+        assert_eq!(
+            rows,
+            [
+                "Recognised from the tape",
+                "ROM loader: 1 block",
+                "Alkatraz loader: 2 blocks",
+                "Measured timings: 1 block"
+            ]
+        );
         let d = Decoded { findings: Vec::new(), ..d };
         assert_eq!(read_by(&d, Loaders::Only(Loader::Rom), 1), ["ROM loader only", "ROM loader: 1 block"]);
     }

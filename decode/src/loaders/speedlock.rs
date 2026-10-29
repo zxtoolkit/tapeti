@@ -985,7 +985,7 @@ enum Piece {
     MidSync { pulses: Range<usize>, folded: bool },
     /// A ROM block between two sub-blocks, as the ROM read it, and the pause behind it in
     /// milliseconds.
-    Rom { reading: Reading, pause: u16 },
+    Rom { reading: Box<Reading>, pause: u16 },
 }
 
 /// The pieces of a part from its first block's bytes `first`, from pulse `at`, on: each sub-block
@@ -1025,7 +1025,7 @@ fn chain_from(
                 if let Some(Piece::Bytes { pause, .. }) = out.last_mut() {
                     *pause = before;
                 }
-                out.push(Piece::Rom { reading, pause: after });
+                out.push(Piece::Rom { reading: Box::new(reading), pause: after });
                 out.push(Piece::MidSync { pulses: sync.clone(), folded });
                 sync.end
             }
@@ -1479,7 +1479,7 @@ fn written(
     }
     blocks.push((Body::GroupEnd, end..end));
     Reading {
-        scheme,
+        scheme: *scheme,
         blocks,
         findings,
         lock,

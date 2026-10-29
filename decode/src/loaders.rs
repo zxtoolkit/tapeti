@@ -547,8 +547,9 @@ impl Loaders {
                 "Standard blocks, read as the Spectrum's ROM reads them; from a block that names a custom \
                  loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
                  Power-Load, the Search Loader, Injectaload, Excelerator and SpeedLock, whose clicking train or \
-                 composite lead-in names it where its BASIC loader does not. What neither reads is kept as raw \
-                 signal."
+                 composite lead-in names it where its BASIC loader does not; and a turbo block no loader names, \
+                 behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
+                 reads is kept as raw signal."
                     .into()
             }
             Loaders::Only(Loader::Rom) => {

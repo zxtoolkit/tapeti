@@ -767,6 +767,7 @@ fn merge_unit(
                 | Finding::Drag { .. }
                 | Finding::Loader { .. }
                 | Finding::ReadBy { .. }
+                | Finding::Measured { .. }
                 | Finding::BadChecksum { .. }
         );
         let about = f.block().filter(|k| unit.contains(k));
@@ -844,7 +845,7 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
         }
         // What was said of the block's bytes and how they were read is said of none of them now;
         // what its pause holds stays, and so does the loader that read it, its check now holding
-        // where it makes one.
+        // where it makes one, or the timings it was measured by.
         base.findings.retain(|f| {
             f.block() != Some(i)
                 || matches!(
@@ -852,6 +853,7 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
                     Finding::Collapsed { .. }
                         | Finding::Lost { what: Loss::Pilot, .. }
                         | Finding::ReadBy { .. }
+                        | Finding::Measured { .. }
                 )
         });
         for f in &mut base.findings {

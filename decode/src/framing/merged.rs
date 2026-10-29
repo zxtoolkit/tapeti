@@ -171,7 +171,8 @@ impl Boundary<'_> {
         }
         // The pair whole, by its sum, unless the ROM's reading proves more. Where the ROM took
         // the pair's second pulse for its sync, its reading lies half a bit out and a block
-        // there is one by chance; between two that prove as much, the phase decides (`half_a_bit_out`).
+        // there is one by chance; between two that prove as much, the phase decides
+        // (`half_a_bit_out`).
         let (kind, last) = self.skew(b);
         let pair = len(b + 1).map(|t| breaker + t);
         let (floor, ceiling) =
@@ -179,7 +180,11 @@ impl Boundary<'_> {
         let whole = Start::At(b + 2);
         if pair.is_some_and(|p| (floor..=ceiling).contains(&p)) {
             let (sum, rom) = (self.rank(whole), self.rom_rank());
-            if sum > rom || rom == Proof::None || sum == rom && self.half_a_bit_out(b + 2) {
+            // A ROM reading that proves nothing yields to the pair only under a scheme whose saver
+            // writes a checksum. Under one that writes none nothing proves, and only the phase
+            // decides, since a loader's 1 and 0 half side by side sum into the window too.
+            let unproven = rom == Proof::None && self.scheme.checksum;
+            if sum > rom || unproven || sum == rom && self.half_a_bit_out(b + 2) {
                 return Some(whole);
             }
         }
@@ -267,8 +272,9 @@ impl Boundary<'_> {
     /// threshold. The checksum is the XOR of every byte, so two such bytes wrong in the same bit
     /// leave it holding.
     fn half_a_bit_out(&self, at: usize) -> bool {
+        // Under a scheme whose saver writes a checksum, the reading from `at` must also check out.
         self.rom == Some(at + 1)
-            && self.rank(Start::At(at)) >= Proof::Checksum
+            && (!self.scheme.checksum || self.rank(Start::At(at)) >= Proof::Checksum)
             && self.fit(at) < self.fit(at + 1)
     }
 

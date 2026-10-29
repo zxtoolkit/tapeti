@@ -421,12 +421,21 @@ fn a_second_game_is_recognised_again_and_a_rom_program_ends_the_loader() {
 }
 
 #[test]
-fn a_side_with_no_basic_loader_reads_only_when_the_loader_is_named() {
-    // Nothing names the loader, so the ROM reads the blocks as it would, as 0x00 bytes whose
-    // checksum holds: a side of a tape whose loader is on the other side needs the loader named.
+fn a_side_with_no_basic_loader_reads_by_measured_timings_and_as_the_rom_reads_it_under_the_rom_alone() {
+    // Nothing names the loader: the ROM reads the blocks as it would, as 0x00 bytes whose checksum
+    // holds, and under the default each is read again by timings measured from its own pulses,
+    // which here are the loader's own.
     let tape = vec![turbo(turbo_bytes(5000, 1)), turbo(turbo_bytes(2000, 2))];
-    let rom = decode(&tape, Loaders::Recognised);
+    let rom = decode(&tape, Loaders::Only(By::Rom));
     assert!(rom.blocks.iter().all(zeros), "{:?}", rom.blocks);
+    let got = decode(&tape, Loaders::Recognised);
+    whole(&got, &tape, 1.0..=1.0).unwrap();
+    assert_eq!(read_by(&got), (vec![], vec![]), "{:?}", got.findings);
+    for block in 0..2 {
+        let measured = Finding::Measured { block, matches: Some(By::Alkatraz) };
+        assert!(got.findings.contains(&measured), "{:?}", got.findings);
+    }
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
     let got = decode(&tape, Loaders::Only(By::Alkatraz));
     whole(&got, &tape, 1.0..=1.0).unwrap();
     assert_eq!(read_by(&got), (vec![0, 1], vec![]), "{:?}", got.findings);

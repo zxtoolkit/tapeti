@@ -18,6 +18,8 @@
 //                                  train, a marker, pure data, sub-blocks behind mid-syncs
 //   Tapeti demo (SpeedLock 7).tzx  a SpeedLock 7 tape in the same form: a lead-in and its tones
 //                                  behind a sync pair, at 2,450 / 1,225 Hz, the keys in the group name
+//   Tapeti demo (second side).tzx  a tape's second side: turbo blocks at timings a little off any
+//                                  loader's nominals, with no BASIC loader in front to name the loader
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -412,6 +414,31 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a second side: turbo blocks with no BASIC loader in front -----------------------
+  //
+  // The second side of a tape whose loader is on the first: three Turbo Speed blocks at timings a
+  // little off any loader's nominals, and nothing in front to name the loader. Block 1 runs straight
+  // into block 2's pilot with no pause, and block 3 ends inside a byte.
+  const measuredTurbo = (data, pilotLen, usedBits, pause) =>
+    block(0x11, { pilot: 2147, sync1: 630, sync2: 945, zero: 602, one: 1093, pilotLen, usedBits, pause, data });
+  const secondSide = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (second side)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'Turbo blocks with no BASIC loader in front: a tape\'s second side' },
+        { type: 0xff, text: 'Synthetic tape: three Turbo Speed blocks at timings measured off a tape, no loader named. No copyrighted content.' },
+      ],
+    }),
+    measuredTurbo(filler(3000, 21), 4100, 8, 0),
+    measuredTurbo(filler(2000, 22), 3300, 8, 1000),
+    measuredTurbo(filler(1500, 23), 2700, 5, 1000),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -433,6 +460,7 @@ try {
   write('Tapeti demo.tap', serializeTap(demo).bytes);
   write('Tapeti demo (SpeedLock 2).tzx', verify('SpeedLock 2', speedlock2));
   write('Tapeti demo (SpeedLock 7).tzx', verify('SpeedLock 7', speedlock7));
+  write('Tapeti demo (second side).tzx', verify('second side', secondSide));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;
