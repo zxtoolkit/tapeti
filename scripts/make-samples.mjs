@@ -11,9 +11,13 @@
 //   node scripts/make-samples.mjs
 //
 // Produces:
-//   Tapeti demo.tzx            every block type the editor can create, in one tape
-//   Tapeti demo (variant).tzx  a variation of the same program for the compare modes
-//   Tapeti demo.tap            the TAP export of the demo tape
+//   Tapeti demo.tzx                every block type the editor can create, in one tape
+//   Tapeti demo (variant).tzx      a variation of the same program for the compare modes
+//   Tapeti demo.tap                the TAP export of the demo tape
+//   Tapeti demo (SpeedLock 2).tzx  a SpeedLock 2 tape in the form Taper writes one: a clicking
+//                                  train, a marker, pure data, sub-blocks behind mid-syncs
+//   Tapeti demo (SpeedLock 7).tzx  a SpeedLock 7 tape in the same form: a lead-in and its tones
+//                                  behind a sync pair, at 2,450 / 1,225 Hz, the keys in the group name
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -27,7 +31,7 @@ const OUT = path.resolve('core/tests/samples');
 const vite = await createServer({ configFile: 'web/vite.config.ts', server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' });
 try {
   const { createBlock } = await vite.ssrLoadModule('/src/tzx/types.ts');
-  const { serializeTzx, serializeTap, encodeHeader, checksum, encodePokes, checkConsistency, parseTzx } =
+  const { serializeTzx, serializeTap, encodeHeader, checksum, encodePokes, checkConsistency, parseTzx, encryptBytes } =
     await vite.ssrLoadModule('/src/tzx/core.ts');
   // Parsing runs in the Rust core, which has to be instantiated first.
   await (await vite.ssrLoadModule('/src/tzx/core.ts')).initCore();
@@ -245,6 +249,169 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- two SpeedLock tapes, in the form Taper writes them -------------------------------
+  //
+  // Each SpeedLock block is a group "SpeedLock N block M" holding its train, its marker and its
+  // bytes as pure data, the chained sub-blocks each behind a mid-sync. The bytes XOR to 0 as the
+  // loader checks them, so the core's group parity check passes.
+
+  /** `body` with the byte appended that makes the whole XOR to 0, the loader's check. */
+  const withParity = (body) => Uint8Array.from([...body, checksum(body, 0, body.length)]);
+  /** `n` bytes of filler from `seed`, no two runs alike. */
+  const filler = (n, seed) => Uint8Array.from({ length: n }, (_, i) => (i * 37 + seed * 11 + (i >> 5)) & 0xff);
+  /** A BASIC line of just a REM holding `body`. */
+  const remLine = (no, body) => line(no, T.REM, ...body);
+  const groupStart = (name) => block(0x21, { name });
+  const groupEnd = () => block(0x22);
+  const tone = (count) => block(0x12, { pulseLen: 2168, count });
+  const pulses = (...list) => block(0x13, { pulses: list.flat() });
+  const pair = (half) => [half, half];
+  /** The 6-bit marker 111010 the loaders compare, at the data's halves. */
+  const marker = (zero, one) => pulses(pair(one), pair(one), pair(one), pair(zero), pair(one), pair(zero));
+  /** The 21-bit mid-sync between chained sub-blocks: 00000 then eleven 1s then 00000, two
+   *  pulses a bit at 875 and 1,750 T. */
+  const midSync = () => pulses(
+    ...Array.from({ length: 5 }, () => pair(875)),
+    ...Array.from({ length: 11 }, () => pair(1750)),
+    ...Array.from({ length: 5 }, () => pair(875)),
+  );
+  const pureData = (zero, one, data, pause) => block(0x14, { zero, one, usedBits: 8, pause, data });
+
+  // SpeedLock 2: the BASIC loader is a block of exactly 0x6EC bytes with "Protected by SPEEDLOCK"
+  // at 0x6A of it, counted from the flag, and "SPEEDLOCK Protection System" 0x1B behind that,
+  // which is what names the version. A block's bytes play at 3,100 / 1,550 Hz (564 / 1,129 T).
+  const slock2Text = () => {
+    const content = new Uint8Array(1746);
+    const words = latin1('SYNTHETIC LOADER ');
+    for (let i = 0; i < content.length; i++) content[i] = words[i % words.length];
+    content.set(latin1('Protected by SPEEDLOCK'), 0x64);
+    content.set(latin1('SPEEDLOCK Protection System'), 0x64 + 0x1b);
+    return content;
+  };
+  const slock2Basic = program([remLine(10, slock2Text()), line(20, T.RANDOMIZE, T.USR, num(23760))]);
+  if (slock2Basic.length !== 0x6ea) throw new Error(`SpeedLock 2 loader is ${slock2Basic.length} bytes, not 0x6ea`);
+  // (byte XOR x) + y, as the loaders store the bytes, so a data window opens them decrypted.
+  const slock2Keys = [0x98, 0x0b];
+  // A clicking block's and each of its sub-blocks' bytes XOR to 0 on their own.
+  const slock2Bytes = (plain) => withParity(encryptBytes(plain, ...slock2Keys));
+  /** A clicking train: `cycles` cycles of two bursts of pilot, each behind a click, in a loop of the pattern's
+   *  period, then the last burst and the end pair. */
+  const clickingTrain = (cycles) => [
+    block(0x24, { count: cycles }),
+    tone(212), pulses(pair(715)), tone(220), pulses(pair(715)),
+    block(0x25),
+    tone(212), pulses(pair(3153)),
+  ];
+  const slock2Block = (data, pause) => pureData(564, 1129, data, pause);
+  const speedlock2 = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (SpeedLock 2)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'SpeedLock 2: clicking train, marker, chained sub-blocks' },
+        { type: 0xff, text: 'Synthetic tape in the form Taper writes a SpeedLock 2 tape. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: slock2Basic.length, param1: 10, param2: slock2Basic.length }),
+    block(0x10, { pause: 1000, data: romData(0xff, slock2Basic) }),
+    groupStart('SpeedLock 2 block 1'),
+    ...clickingTrain(3),
+    marker(564, 1129),
+    slock2Block(slock2Bytes(Uint8Array.from([...code, ...filler(256 - code.length, 1)])), 1500),
+    groupEnd(),
+    groupStart('SpeedLock 2 block 2'),
+    ...clickingTrain(2),
+    marker(564, 1129),
+    slock2Block(slock2Bytes(screen('TAPETI', 2, 0, [0, 0, 1, 1, 0, 0, 2, 2])), 0),
+    midSync(),
+    slock2Block(slock2Bytes(filler(512, 2)), 0),
+    midSync(),
+    slock2Block(slock2Bytes(filler(256, 3)), 1000),
+    groupEnd(),
+    block(0x20, { pause: 0 }),
+  ];
+
+  // SpeedLock 7: the BASIC loader's REM holds the code that names the version, 0xF3 (DI) at
+  // 0x3C of the block and AF D3 FE (XOR A; OUT (FE),A) at 0x49, counted from the flag.
+  const slock7Base = 0xfe00;
+  const slock7Text = () => {
+    const content = filler(96, 7);
+    content[0x36] = 0xf3;
+    content.set([0xaf, 0xd3, 0xfe], 0x43);
+    // ADD HL,DE; LD DE,nn; ADD HL,DE; PUSH DE: the code the loader sums Block 1's load address from.
+    content.set([0x19, 0x11, slock7Base & 0xff, slock7Base >> 8, 0x19, 0xd5], 0x50);
+    return content;
+  };
+  const slock7Basic = program([remLine(10, slock7Text()), line(20, T.RANDOMIZE, T.USR, num(23760))]);
+  const slock7Keys = [0xc1, 0x11];
+  const slock7NewXor = 0x5a;
+  const slock7Encrypt = (plain, xor = slock7Keys[0]) => encryptBytes(plain, xor, slock7Keys[1]);
+  const entry = (addr, len) => [addr & 0xff, addr >> 8, (len - 1) & 0xff, (len - 1) >> 8, 0x10];
+  const tableAt = 0x23;
+  const slock7Screen = screen('TAPETI', 6, 0, [0, 0, 6, 6, 0, 0, 2, 2]);
+  const extension = Uint8Array.from([...entry(0xfd80, 2), ...entry(0x8400, 64)]);
+  // Block 1, the bootstrap loaded at FE00h: the first call loads a screen, 6,912 bytes; the table at 0x23
+  // lists the sub-blocks behind it, five bytes an entry (load position, length less one, page), a length of
+  // 0 the end; the epilogue's LD DE,0003h loads four bytes, as the releases that change the key have it.
+  const slock7Bootstrap = () => {
+    const image = filler(256, 5);
+    image.set([0xdd, 0x21, 0x00, 0x40, 0x11, 0xff, 0x1a], 0); // LD IX,4000h; LD DE,1AFFh: the first call
+    image.set([...entry(0x8000, 768), ...entry(slock7Base + tableAt + 10, extension.length)], tableAt);
+    image.fill(0, tableAt + 10, tableAt + 25); // the end of the table, the extension lands on its first ten bytes
+    image.set([0x11, 0x03, 0x00], tableAt + 25); // LD DE,0003h: the epilogue
+    return image;
+  };
+  const compositeTrain = (count) => [
+    tone(count),
+    pulses(667, 735, pair(714), pair(1429), pair(2147), pair(2147), pair(2147), pair(1429), pair(714)),
+    marker(714, 1428),
+  ];
+  // A block's bytes play at 2,450 / 1,225 Hz (714 / 1,428 T).
+  const slock7Block = (data, pause) => pureData(714, 1428, data, pause);
+  // Block 2, the chain the loader walks: ten bytes that land on the table's end and extend it by two
+  // entries; two bytes that decrypt to LD A,5Ah, which load over the store's LD A,C1h and change the
+  // key for every sub-block behind them; the epilogue.
+  const chain = [
+    slock7Encrypt(slock7Screen),
+    slock7Encrypt(filler(768, 1)),
+    slock7Encrypt(extension),
+    slock7Encrypt(Uint8Array.from([0x3e, slock7NewXor])),
+    slock7Encrypt(filler(64, 3), slock7NewXor),
+    slock7Encrypt(filler(3, 4), slock7NewXor),
+  ];
+  // The epilogue's last byte is the parity over the whole chain.
+  const chainParity = checksum(Uint8Array.from(chain.flatMap((d) => [...d])), 0, chain.reduce((n, d) => n + d.length, 0));
+  chain[chain.length - 1] = Uint8Array.from([...chain[chain.length - 1], chainParity]);
+  // The group names carry the keys as the decoder writes them.
+  const slock7Group = (n, keys) => `SpeedLock 7 block ${n} (${keys})`;
+  const speedlock7 = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (SpeedLock 7)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'SpeedLock 7: composite lead-in, marker, sub-blocks from a table' },
+        { type: 0xff, text: 'Synthetic tape in the form Taper writes a SpeedLock 7 tape. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: slock7Basic.length, param1: 10, param2: slock7Basic.length }),
+    block(0x10, { pause: 1000, data: romData(0xff, slock7Basic) }),
+    groupStart(slock7Group(1, 'XOR C1, ADD 11')),
+    ...compositeTrain(260),
+    slock7Block(withParity(slock7Encrypt(slock7Bootstrap())), 1500),
+    groupEnd(),
+    groupStart(slock7Group(2, 'XOR C1, ADD 11; from 5: XOR 5A, ADD 11')),
+    ...compositeTrain(130),
+    ...chain.flatMap((d, i) => [...(i > 0 ? [midSync()] : []), slock7Block(d, i + 1 === chain.length ? 1000 : 0)]),
+    groupEnd(),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -264,6 +431,8 @@ try {
   write('Tapeti demo.tzx', verify('demo', demo));
   write('Tapeti demo (variant).tzx', verify('variant', variant));
   write('Tapeti demo.tap', serializeTap(demo).bytes);
+  write('Tapeti demo (SpeedLock 2).tzx', verify('SpeedLock 2', speedlock2));
+  write('Tapeti demo (SpeedLock 7).tzx', verify('SpeedLock 7', speedlock7));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

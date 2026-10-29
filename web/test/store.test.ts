@@ -231,6 +231,7 @@ describe('store: undo and dirty tracking', () => {
     expect(loaders[0].title).toBe('Recognised from the tape');
     expect(loaders[1].title).toBe('ROM loader only');
     expect(loaders.map((l) => l.title)).toContain('Alkatraz loader');
+    expect(loaders.map((l) => l.title)).toContain('SpeedLock');
     expect(loaders.every((l) => l.about.length > 0)).toBe(true);
     answers.length = 0;
     scope.self = fake;

@@ -706,10 +706,9 @@ fn runs_of_one_byte_that_check_out_name_no_incumbent() {
 
 #[test]
 fn a_block_enters_over_a_failed_reading_of_it_only_where_the_checksum_tells_the_two_apart() {
-    // The zero line reads a long block in step with the tracked baseline but fails its checksum, whether
-    // they part at one byte, a burst of them, two places whose differences do not cancel, or
-    // from one byte on as the failed reading slips: the checksum holds over the tracked baseline's reading
-    // and fails over the zero line's, so the tracked baseline's is the tape's.
+    // The zero line reads a long block in step with the tracked baseline but fails its checksum:
+    // whether they part at one byte, a burst of them, two places whose differences do not cancel, or
+    // the failed reading slips from one byte on, the tracked baseline's checksum holds and wins.
     let a = program("LONG", &(0..2000u32).map(|k| (k * 13 + 1) as u8).collect::<Vec<u8>>());
     let tracked = Source::Baseline(Baseline::Tracked);
     for failed in [
@@ -811,10 +810,9 @@ fn a_block_whose_last_byte_was_filled_out_proves_nothing_where_the_0s_complete_i
 
 #[test]
 fn a_header_another_reading_proves_brings_in_the_block_at_the_length_it_asks() {
-    // The kept reading read the header a bit late, its checksum holding, and cut the block
-    // behind at the length the shifted header asks; another reads both right. The header enters
-    // as one in every field, and the block answering it goes in over the cut one, read again at
-    // the header's length.
+    // The kept reading read the header a bit late, its checksum holding, and cut the block behind
+    // at the length the shifted header asks; another reads both right. The header enters as one in
+    // every field, and the block answering it goes in over the cut one, read again at the header's length.
     let a = program("ARCHIVE", &(0..144u8).map(|k| k.wrapping_mul(37).wrapping_add(11)).collect::<Vec<u8>>());
     let header = datas(&a)[0].clone();
     let shifted: Vec<u8> =
@@ -877,9 +875,8 @@ fn a_header_read_with_its_stray_zero_takes_the_place_of_one_whose_zero_ran_on() 
 #[test]
 fn a_block_read_a_bit_late_gives_way_to_the_read_its_header_answers() {
     // The kept reading read the data block a bit late, its flag 0xFF shifted to 0xFE and checksum
-    // holding as a slip does half the time; another reads it right. The ROM loads the block
-    // behind a header only under flag 0xFF, so the late read answers nothing and the right one
-    // takes its place at its pause, whichever reading is kept.
+    // holding as a slip does half the time; another reads it right. The ROM loads a block behind a
+    // header only under flag 0xFF.
     let a = program("A", &(0..64u8).collect::<Vec<u8>>());
     let right = datas(&a)[1].clone();
     let mut late = right.clone();
@@ -901,7 +898,9 @@ fn bytes(blocks: &[Block]) -> Vec<Vec<u8>> {
     blocks
         .iter()
         .filter_map(|b| match &b.body {
-            Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data.clone()),
+            Body::Standard { data, .. } | Body::Turbo { data, .. } | Body::PureData { data, .. } => {
+                Some(data.clone())
+            }
             _ => None,
         })
         .collect()
@@ -1039,8 +1038,9 @@ fn owens_bytes(seed: u8) -> Vec<u8> {
 fn read_by_owens(blocks: Vec<Block>, at: f64) -> Decoded {
     let mut d = laid(blocks, at);
     for i in 0..d.blocks.len() {
-        if matches!(d.blocks[i].body, Body::Turbo { .. }) {
-            d.findings.push(Finding::ReadBy { block: i, loader: Loader::PaulOwens });
+        if let Body::Turbo { data, .. } = &d.blocks[i].body {
+            let checked = Some(data.iter().fold(0, |x, &b| x ^ b) == 0);
+            d.findings.push(Finding::ReadBy { block: i, loader: Loader::PaulOwens, checked });
         }
     }
     d
@@ -1069,13 +1069,13 @@ fn a_turbo_block_that_carries_the_roms_checksum_stands_by_it() {
     assert_eq!(
         got.findings,
         [
-            Finding::ReadBy { block: 2, loader: Loader::PaulOwens },
+            Finding::ReadBy { block: 2, loader: Loader::PaulOwens, checked: Some(true) },
             Finding::FromChannel { block: 2, channel: Channel::Right }
         ]
     );
     let got = combined(&own, &[(right, &rom)]);
     assert!(matches!(got.blocks[2].body, Body::Turbo { .. }));
-    assert_eq!(got.findings, [Finding::ReadBy { block: 2, loader: Loader::PaulOwens }]);
+    assert_eq!(got.findings, [Finding::ReadBy { block: 2, loader: Loader::PaulOwens, checked: Some(true) }]);
     // Nor to a standard block of other bytes that checks out at its place: at one rank, the
     // reading kept stands.
     let other = laid([a.clone(), vec![lone_block(301)]].concat(), 0.0);
@@ -1107,11 +1107,345 @@ fn a_turbo_block_that_carries_the_roms_checksum_stands_by_it() {
     assert_eq!(bytes(&base.blocks), bytes(&tape));
     assert_eq!(
         base.findings,
-        [Finding::ReadBy { block: 2, loader: Loader::PaulOwens }, Finding::Voted { block: 2, readings: 3 }]
+        [
+            Finding::ReadBy { block: 2, loader: Loader::PaulOwens, checked: Some(true) },
+            Finding::Voted { block: 2, readings: 3 }
+        ]
     );
     let others = read_by_owens([a.clone(), vec![owens(owens_bytes(0x40))]].concat(), 0.0);
     let mut base = own.clone();
     vote(&mut base, &[&others, &others, &others]);
     assert_eq!(bytes(&base.blocks), bytes(&tape));
     assert_eq!(base.findings, own.findings);
+}
+
+/// A part a loader reads as one, written as a group named `name`: a train of two bursts behind
+/// clicks and an end pair, a marker, then `data` as pure data with the pause. The data block is
+/// the part's seventh block.
+fn part_blocks(name: &str, data: Vec<u8>) -> Vec<Block> {
+    let tone = || Block::new(Body::PureTone { pulse_len: 2168, count: 216 });
+    let pulses = |p: &[u16]| Block::new(Body::PulseSeq { pulses: p.to_vec() });
+    vec![
+        Block::new(Body::GroupStart { name: name.into() }),
+        tone(),
+        pulses(&[715, 715]),
+        tone(),
+        pulses(&[3153, 3153]),
+        pulses(&[1129, 1129, 1129, 1129, 1129, 1129, 564, 564, 1129, 1129, 564, 564]),
+        Block::new(Body::PureData { zero: 564, one: 1129, used_bits: 8, pause: 1000, data }),
+        Block::new(Body::GroupEnd),
+    ]
+}
+
+/// A reading of `blocks`, each pure data block among them read by a loader whose own check says
+/// `checked` of it. The merge and the selection read the finding, not the loader, so which loader
+/// is named does not matter here.
+fn read_part(blocks: Vec<Block>, at: f64, checked: Option<bool>) -> Decoded {
+    let mut d = laid(blocks, at);
+    for i in 0..d.blocks.len() {
+        if matches!(d.blocks[i].body, Body::PureData { .. }) {
+            d.findings.push(Finding::ReadBy { block: i, loader: Loader::Alkatraz, checked });
+            if checked == Some(false) {
+                d.findings.push(Finding::BadChecksum { block: i });
+            }
+        }
+    }
+    d
+}
+
+#[test]
+fn a_parts_bytes_count_as_read_and_as_verified_where_its_loaders_check_holds() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let data = checksummed(turbo_bytes(0));
+    let with: Vec<Block> = [a.clone(), part_blocks("SpeedLock 1 block 1", data.clone())].concat();
+    // Weighed by the bytes alone, the part's data is read; a reading that holds it is kept over
+    // one that leaves raw signal.
+    assert_eq!(delivered(&with), (1, 6, 301));
+    let raw = laid([a.clone(), vec![raw_signal(400, 0.0, 1000).0]].concat(), 0.0);
+    let unchecked = read_part(with.clone(), 0.0, None);
+    assert_eq!(select_reading(&[Some(&raw), Some(&unchecked)]), 1);
+    // Where the loader's check holds, the data is verified, which a reading whose check fails
+    // or that makes none cannot match.
+    let checked = read_part(with.clone(), 0.0, Some(true));
+    let failed = read_part(with.clone(), 0.0, Some(false));
+    assert_eq!(select_reading(&[Some(&unchecked), Some(&checked)]), 1);
+    assert_eq!(select_reading(&[Some(&checked), Some(&unchecked)]), 0);
+    assert_eq!(select_reading(&[Some(&failed), Some(&checked)]), 1);
+    // A short block's check proves less: under 64 bytes it is neither verified nor read.
+    let short: Vec<Block> =
+        [a.clone(), part_blocks("SpeedLock 1 block 1", checksummed(vec![7; 20]))].concat();
+    assert_eq!(select_reading(&[Some(&read_part(short.clone(), 0.0, Some(true))), Some(&checked)]), 1);
+}
+
+#[test]
+fn a_part_enters_the_merge_whole_and_is_never_cut() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let b = program("B", &[5, 6, 7, 8]);
+    let data = checksummed(turbo_bytes(0));
+    let whole: Vec<Block> = [a.clone(), part_blocks("SpeedLock 1 block 1", data.clone()), b.clone()].concat();
+    let donor = read_part(whole.clone(), 0.0, Some(true));
+    let left = Source::Channel(Channel::Left);
+    // Over raw signal at its place the part enters whole, its framing with its data, and the
+    // pause the raw signal played goes on its last block that plays one.
+    let mut base = laid([a.clone(), vec![raw_signal(400, 0.0, 1000).0], b.clone()].concat(), 0.0);
+    base.extents[2] = Extent { start: 200_000.0, signal_end: 990_000.0, end: 1_000_000.0 };
+    for k in 3..5 {
+        let start = 1_000_000.0 + (k - 3) as f64 * 100_000.0;
+        base.extents[k] = Extent { start, signal_end: start + 90_000.0, end: start + 100_000.0 };
+    }
+    base.findings.push(Finding::RawSignal { block: 2 });
+    let got = combined(&base, &[(left, &donor)]);
+    assert_eq!(got.blocks.len(), whole.len(), "{:?}", got.blocks);
+    assert_eq!(bytes(&got.blocks), bytes(&whole));
+    assert!(matches!(got.blocks[2].body, Body::GroupStart { .. }));
+    assert!(matches!(got.blocks[9].body, Body::GroupEnd));
+    assert!(matches!(got.blocks[8].body, Body::PureData { pause: 227, .. }), "{:?}", got.blocks[8].body);
+    assert_eq!(
+        got.findings,
+        [
+            Finding::ReadBy { block: 8, loader: Loader::Alkatraz, checked: Some(true) },
+            Finding::FromChannel { block: 8, channel: Channel::Left }
+        ]
+    );
+    // A standard block another reading proves over the part's data is ranked against the whole
+    // part: at one rank the part stands, and where it ranks higher it takes the part's place
+    // whole, framing and all, since a part is never cut.
+    let mut other = laid([a.clone(), vec![lone_block(300)], b.clone()].concat(), 0.0);
+    other.extents[2] = donor.extents[8];
+    for k in 3..5 {
+        other.extents[k] = donor.extents[k + 7];
+    }
+    let got = combined(&donor, &[(left, &other)]);
+    assert_eq!(bytes(&got.blocks), bytes(&whole), "{:?}", got.findings);
+    assert!(got.findings.iter().all(|f| !matches!(f, Finding::FromChannel { .. })), "{:?}", got.findings);
+    let weak: Vec<Block> = [
+        a.clone(),
+        part_blocks("SpeedLock 1 block 1", checksummed(turbo_bytes(0)[..40].to_vec())),
+        b.clone(),
+    ]
+    .concat();
+    let got = combined(&read_part(weak, 0.0, Some(true)), &[(left, &other)]);
+    assert_eq!(bytes(&got.blocks), bytes(&other.blocks), "{:?}", got.findings);
+    assert_eq!(got.blocks.len(), 5);
+    assert!(got.blocks.iter().all(|b| !matches!(b.body, Body::GroupStart { .. } | Body::GroupEnd)));
+}
+
+#[test]
+fn a_part_both_readings_hold_is_merged_block_of_data_by_block_of_data() {
+    let a = program("A", &[1, 2, 3, 4]);
+    let data = checksummed(turbo_bytes(0));
+    let mut bad = data.clone();
+    bad[5] ^= 0x10;
+    let part = |d: Vec<u8>| [a.clone(), part_blocks("SpeedLock 1 block 1", d)].concat();
+    let base = read_part(part(bad), 0.0, Some(false));
+    let donor = read_part(part(data.clone()), 0.0, Some(true));
+    let right = Source::Channel(Channel::Right);
+    // The donor's data block takes the place of the base's inside the group, which stays whole.
+    let got = combined(&base, &[(right, &donor)]);
+    assert_eq!(bytes(&got.blocks), bytes(&donor.blocks));
+    assert_eq!(got.blocks.len(), donor.blocks.len());
+    assert!(matches!(got.blocks[2].body, Body::GroupStart { .. }));
+    assert!(matches!(got.blocks[9].body, Body::GroupEnd));
+    assert_eq!(
+        got.findings,
+        [
+            Finding::ReadBy { block: 8, loader: Loader::Alkatraz, checked: Some(true) },
+            Finding::FromChannel { block: 8, channel: Channel::Right }
+        ]
+    );
+    // At one rank the base's stands, as any block's does.
+    let other = read_part(part(checksummed(turbo_bytes(0x40))), 0.0, Some(true));
+    let got = combined(&donor, &[(right, &other)]);
+    assert_eq!(got.blocks, donor.blocks);
+    assert_eq!(got.findings, donor.findings);
+    // A block of data no reading's check holds is voted on byte by byte, as a turbo block is.
+    let wrong = |at: usize| {
+        let mut d = turbo_bytes(0);
+        d[at] ^= 0x10;
+        read_part(part(d), 0.0, None)
+    };
+    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
+    let mut voted = mix.clone();
+    vote(&mut voted, &[&mix, &l, &r]);
+    assert_eq!(bytes(&voted.blocks), bytes(&part(turbo_bytes(0))));
+    assert_eq!(
+        voted.findings,
+        [
+            Finding::ReadBy { block: 8, loader: Loader::Alkatraz, checked: None },
+            Finding::Voted { block: 8, readings: 3 }
+        ]
+    );
+}
+
+#[test]
+fn the_parts_of_a_merged_decode_are_named_as_one_decode_s() {
+    // The base read the first part and kept the second as raw signal; the donor named its
+    // second part as a chaining reading of it alone would. Merged, both are the tape's version
+    // and numbered in order.
+    let a = program("A", &[1, 2, 3, 4]);
+    let first = part_blocks("SpeedLock 1 block 1", checksummed(turbo_bytes(0)));
+    let second = part_blocks("SpeedLock 2 block 1", checksummed(turbo_bytes(0x40)));
+    let mut base =
+        read_part([a.clone(), first.clone(), vec![raw_signal(400, 0.0, 1000).0]].concat(), 0.0, Some(true));
+    base.extents[10] = Extent { start: 1_000_000.0, signal_end: 1_790_000.0, end: 1_800_000.0 };
+    base.findings.push(Finding::RawSignal { block: 10 });
+    let donor = read_part([a, first, second].concat(), 0.0, Some(true));
+    let got = combined(&base, &[(Source::Channel(Channel::Left), &donor)]);
+    let names: Vec<&str> = got
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            Body::GroupStart { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["SpeedLock 2 block 1", "SpeedLock 2 block 2"], "{:?}", got.findings);
+}
+
+// ---- a SpeedLock tape on two channels ----------------------------------------------------
+
+/// The SpeedLock 2 sample tape: a BASIC loader carrying its texts (block 2), Block 1 (block 13),
+/// and Block 2's chain of a screen (25), 513 bytes (27) and 257 bytes (29) behind mid-syncs.
+fn speedlock_tape() -> Vec<Block> {
+    let bytes = std::fs::read("../core/tests/samples/Tapeti demo (SpeedLock 2).tzx").unwrap();
+    tapeti_core::parser::parse_tzx(&bytes).unwrap().blocks
+}
+
+/// The bytes of `blocks`' standard blocks, then of their blocks of data, and the names of their
+/// groups.
+type Read = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<String>);
+
+fn read_of(blocks: &[Block]) -> Read {
+    let mut read: Read = (Vec::new(), Vec::new(), Vec::new());
+    for b in blocks {
+        match &b.body {
+            Body::Standard { data, .. } => read.0.push(data.clone()),
+            Body::PureData { data, .. } => read.1.push(data.clone()),
+            Body::GroupStart { name } => read.2.push(name.clone()),
+            _ => {}
+        }
+    }
+    read
+}
+
+/// What SpeedLock's check said of each block of data `got` holds.
+fn speedlock_checks(got: &Decoded) -> Vec<Option<bool>> {
+    got.findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::ReadBy { loader: Loader::SpeedLock, checked, .. } => Some(*checked),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `got` reads `tape` whole: every block's bytes, the groups as named, every block of data
+/// checked and no problem.
+fn speedlock_whole(got: &Decoded, tape: &[Block]) {
+    assert_eq!(read_of(&got.blocks), read_of(tape), "{:?}", got.findings);
+    assert_eq!(speedlock_checks(got), [Some(true); 4], "{:?}", got.findings);
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+}
+
+/// Samples `from` to `to` thousandths into the signal of block `k` of `tape`'s rendering, its
+/// pause left out.
+fn inside(tape: &[Block], k: usize, from: usize, to: usize) -> std::ops::Range<usize> {
+    let mut tape = tape.to_vec();
+    if let Body::PureData { pause, .. } = &mut tape[k].body {
+        *pause = 0;
+    }
+    let s = span(&tape, k, render);
+    s.start + s.len() * from / 1000..s.start + s.len() * to / 1000
+}
+
+#[test]
+fn a_speedlock_part_one_channel_loses_is_read_on_the_other() {
+    // The left channel loses the BASIC loader, so only the train names SpeedLock there; the right
+    // loses Block 2's marker, so it reads no part there and keeps the rest of it as raw signal.
+    // Folded, the BASIC comes from the right and the part, whole, from the left.
+    let tape = speedlock_tape();
+    let x = render(&tape);
+    let (mut left, mut right) = (x.clone(), x.clone());
+    trash(&mut left, span(&tape, 2, render), 3);
+    trash(&mut right, span(&tape, 24, render), 5);
+    let wav = stereo_wav(&left, &right);
+    let alone = |only| read_of(&decode(&wav, Channels::Only(only)).blocks);
+    assert_eq!(alone(Channel::Left).0.len(), 1, "the left reads the header alone");
+    assert_eq!(alone(Channel::Right).2.len(), 1, "the right reads Block 1's part alone");
+    let got = decode(&wav, Channels::Best);
+    speedlock_whole(&got, &tape);
+    assert!(
+        got.findings.contains(&Finding::FromChannel { block: 1, channel: Channel::Right }),
+        "{:?}",
+        got.findings
+    );
+}
+
+#[test]
+fn a_sub_block_each_channel_loses_comes_from_the_other() {
+    // Two milliseconds of noise inside the 513-byte sub-block on the left and inside the 257-byte
+    // one on the right: each channel reads the chain on with one sub-block failing its check,
+    // and the mix with both. No decode holds every sub-block; merged, the part is whole.
+    let tape = speedlock_tape();
+    let x = render(&tape);
+    let (mut left, mut right) = (x.clone(), x.clone());
+    let ms2 = |r: std::ops::Range<usize>| r.start..r.start + 88;
+    trash(&mut left, ms2(inside(&tape, 27, 500, 1000)), 1);
+    trash(&mut right, ms2(inside(&tape, 29, 500, 1000)), 2);
+    let wav = stereo_wav(&left, &right);
+    for only in [Channel::Mix, Channel::Left, Channel::Right] {
+        let alone = decode(&wav, Channels::Only(only));
+        assert_ne!(speedlock_checks(&alone), [Some(true); 4], "{only:?} alone: {:?}", alone.findings);
+    }
+    speedlock_whole(&decode(&wav, Channels::Best), &tape);
+}
+
+#[test]
+fn a_sub_block_the_kept_reading_s_chain_lacks_enters_behind_it_inside_the_group() {
+    // The left loses the mid-sync in front of the 257-byte sub-block, so its chain lacks it: under noise it
+    // reads the 513-byte one long, over the noise and the sub-block behind; under a dropout its chain ends
+    // there and the rest is raw signal. The right loses the BASIC loader.
+    let tape = speedlock_tape();
+    let x = render(&tape);
+    for dropout in [false, true] {
+        let (mut left, mut right) = (x.clone(), x.clone());
+        let lost = span(&tape, 28, render);
+        if dropout {
+            left[lost].fill(0.0);
+        } else {
+            trash(&mut left, lost, 3);
+        }
+        trash(&mut right, span(&tape, 2, render), 5);
+        let wav = stereo_wav(&left, &right);
+        let alone = decode(&wav, Channels::Only(Channel::Left));
+        assert_eq!(read_of(&alone.blocks).1.len(), 3, "dropout {dropout}: {:?}", alone.findings);
+        let got = decode(&wav, Channels::Best);
+        assert_eq!(got.findings[0], Finding::Channel { kept: Channel::Left }, "{:?}", got.findings);
+        speedlock_whole(&got, &tape);
+        let last = |kind: fn(&Body) -> bool| got.blocks.iter().rposition(|b| kind(&b.body)).unwrap();
+        let data = last(|b| matches!(b, Body::PureData { .. }));
+        let end = last(|b| matches!(b, Body::GroupEnd));
+        assert!(data < end, "dropout {dropout}: {:?}", &got.blocks[data..]);
+        let kinds: Vec<_> =
+            got.blocks[data - 3..=end].iter().map(|b| std::mem::discriminant(&b.body)).collect();
+        let want: Vec<_> = tape[26..=30].iter().map(|b| std::mem::discriminant(&b.body)).collect();
+        assert_eq!(kinds, want, "dropout {dropout}: {:?}", &got.blocks[data - 3..=end]);
+    }
+}
+
+#[test]
+fn a_marker_whose_zero_lobes_cancel_in_the_mix_is_read_on_a_channel() {
+    // The right head 7 samples behind the left, a 0 bit's half at 44.1 kHz: mixed, the 0 lobes of
+    // the marker and the data cancel and no block of data reads, while the ROM blocks and the
+    // mid-sync, whose halves are longer, still do; either channel alone reads the tape whole.
+    let tape = speedlock_tape();
+    let x = render(&tape);
+    let late: Vec<f32> = std::iter::repeat_n(0.0, 7).chain(x.iter().copied()).collect();
+    let wav = stereo_wav(&x, &late);
+    let mixed = read_of(&decode(&wav, Channels::Only(Channel::Mix)).blocks);
+    assert_eq!(mixed.0, read_of(&tape).0);
+    assert!(mixed.1.iter().all(|d| !read_of(&tape).1.contains(d)), "{:?}", mixed.1);
+    let best = decode(&wav, Channels::Best);
+    speedlock_whole(&best, &tape);
+    assert_eq!(best.findings[0], Finding::Channel { kept: Channel::Left }, "{:?}", best.findings);
 }

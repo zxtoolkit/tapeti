@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 AJ Banck
 
-//! The decoder's side of `recording.rs`: the only file that calls `tapeti-decode`. What it hands
+//! The decoder's side of `recording.rs`: the only file that calls into the decoder. What it hands
 //! back is plain data ([`Decode`], [`Loader`], [`DecodeError`], [`Progress`]), so the jobs,
 //! dialogs and splicing that read it would work over any other way of decoding.
 
@@ -36,7 +36,7 @@ impl Cancel {
 }
 
 /// The ways of reading the dialogs offer: the decoder's default first (the loaders the tape
-/// names), then each loader alone, for every block.
+/// names), then each loader alone, reading every block with it.
 pub fn loaders() -> Vec<Loader> {
     Loaders::all()
         .into_iter()
@@ -311,14 +311,14 @@ mod tests {
     fn silence_alone_is_floor_only_and_an_unknown_loader_is_refused() {
         let d = decode_pulses("signal", &[3500, 350_000], TSTATES_PER_SEC, DecodeChoice::default()).unwrap();
         assert!(d.floor_only);
-        let choice = DecodeChoice { loader: Some("speedlock"), ..DecodeChoice::default() };
+        let choice = DecodeChoice { loader: Some("no-such-loader"), ..DecodeChoice::default() };
         assert!(check(choice).is_err());
         assert!(loaders().iter().all(|l| check(DecodeChoice { loader: l.name, ..choice }).is_ok()));
         assert_eq!(loaders()[0].name, None, "the default comes first");
     }
 
-    /// A turbo loader's blocks are counted in the Loader row by the finding that says which
-    /// loader read them; the ROM's by being standard blocks.
+    /// A turbo loader's blocks are counted in the Loader row by the `Found::ReadBy` that names the
+    /// loader, the ROM's by being standard blocks.
     #[test]
     fn the_loader_row_counts_the_blocks_each_loader_read() {
         use tapeti_decode::loaders::{Loader, Signature};
@@ -331,8 +331,8 @@ mod tests {
             extents: Vec::new(),
             findings: vec![
                 Found::Loader { block: 0, loader: Loader::Alkatraz, signature: Signature::Alkatraz },
-                Found::ReadBy { block: 1, loader: Loader::Alkatraz },
-                Found::ReadBy { block: 2, loader: Loader::Alkatraz },
+                Found::ReadBy { block: 1, loader: Loader::Alkatraz, checked: None },
+                Found::ReadBy { block: 2, loader: Loader::Alkatraz, checked: None },
             ],
             rate_hz: 44100,
             collapsed_ends: [0; 2],
@@ -341,5 +341,26 @@ mod tests {
         assert_eq!(rows, ["Recognised from the tape", "ROM loader: 1 block", "Alkatraz loader: 2 blocks"]);
         let d = Decoded { findings: Vec::new(), ..d };
         assert_eq!(read_by(&d, Loaders::Only(Loader::Rom), 1), ["ROM loader only", "ROM loader: 1 block"]);
+    }
+
+    /// SpeedLock's data blocks are counted by their finding as a turbo loader's are; its train,
+    /// marker and mid-syncs are not counted at all.
+    #[test]
+    fn the_loader_row_counts_speedlock_s_blocks_of_data() {
+        let bytes = std::fs::read("../core/tests/samples/Tapeti demo (SpeedLock 2).tzx").unwrap();
+        let blocks = tapeti_core::parser::parse_tzx(&bytes).unwrap().blocks;
+        let pulses = tapeti_decode::pulses::of_blocks(&blocks).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let d = tapeti_decode::entry::decode_pulses_as(
+            Loaders::Recognised,
+            &pulses,
+            TSTATES_PER_SEC,
+            &mut |_| {},
+            &cancel,
+        )
+        .unwrap();
+        let standard = d.blocks.iter().filter(|b| matches!(b.body, Body::Standard { .. })).count();
+        let rows = read_by(&d, Loaders::Recognised, standard);
+        assert_eq!(rows, ["Recognised from the tape", "ROM loader: 2 blocks", "SpeedLock: 4 blocks"]);
     }
 }

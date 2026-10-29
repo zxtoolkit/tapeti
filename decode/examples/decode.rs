@@ -5,11 +5,10 @@
 //!
 //! `cargo run --release -p tapeti-decode --example decode -- INPUT [OUTPUT.tzx] [--left|--right|--mix]
 //! [--filter] [--loader NAME] [--raw]`. With no channel a stereo recording is read from whichever
-//! channel reads best; with no loader, the ones the tape names, else `NAME` (`rom`, `alkatraz`,
-//! `paul-owens`, `power-load`, `search-loader`, `injectaload`, `excelerator`) for every block. The
-//! findings, where each block lies in the recording (`extent N: start signal-end end`, in samples)
-//! and the time taken go to stderr. A compressed (Z-RLE) CSW file needs zlib, which this crate does
-//! not have, so it is refused.
+//! channel reads best; with no loader, the ones the tape names, else `NAME`, one of `Loader::name`'s
+//! (`rom` for the ROM's alone), for every block. The findings, where each block lies in the
+//! recording (`extent N: start signal-end end`, in samples) and the time taken go to stderr. A
+//! compressed (Z-RLE) CSW file needs zlib, which this crate does not have, so it is refused.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;

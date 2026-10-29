@@ -128,10 +128,34 @@ pub fn filled_out(proof: Proof) -> Proof {
     proof.min(Proof::Trivial)
 }
 
-/// The bytes of a block of data, if it is one: a standard block's, or a turbo loader's.
+/// What bytes a turbo loader's own check holds over prove, the check being the loader's and not
+/// the ROM's.
+///
+/// The ladder of [`of`] with no flag to read, since a loader's first byte is whatever its saver
+/// put there: Paul Owens' is the flag its table asks for, SpeedLock's is data. [`Proof::Trivial`]
+/// over bytes a misread leaves as readily as a tape, [`Proof::Checksum`] under
+/// `OTHER_FLAG_LEAST` bytes, [`Proof::Verified`] from there.
+pub fn of_checked(data: &[u8]) -> Proof {
+    if data.len() < 3 || data.windows(2).all(|w| w[0] == w[1]) {
+        Proof::Trivial
+    } else if data.len() >= OTHER_FLAG_LEAST {
+        Proof::Verified
+    } else {
+        Proof::Checksum
+    }
+}
+
+/// The bytes of a block of data, if it is one: a standard block's, or a turbo loader's, which a
+/// pure data block in a decode is too, since the decoder writes one only inside a part a loader
+/// read.
 pub fn image(b: &Block) -> Option<&[u8]> {
-    match &b.body {
-        Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data),
+    image_of(&b.body)
+}
+
+/// [`image`] of a block's body.
+pub fn image_of(body: &Body) -> Option<&[u8]> {
+    match body {
+        Body::Standard { data, .. } | Body::Turbo { data, .. } | Body::PureData { data, .. } => Some(data),
         _ => None,
     }
 }
@@ -140,7 +164,7 @@ pub fn image(b: &Block) -> Option<&[u8]> {
 ///
 /// A turbo loader's block is neither, and its bytes carry no check the decoder can make, so
 /// they are never asked for a proof here: such a block stands on its reading alone, unless
-/// its loader ends its blocks in the ROM's checksum, which `crate::combine` asks of them.
+/// its loader makes a check of its own, which `crate::combine` asks of them ([`of_checked`]).
 pub fn standard(b: &Block) -> Option<&[u8]> {
     match &b.body {
         Body::Standard { data, .. } => Some(data),

@@ -94,18 +94,52 @@ pub fn encrypt_bytes(d: &[u8], xor: u8, add: u8) -> Vec<u8> {
 /// The values the SpeedLock versions use unless a game changes them.
 pub const CRYPT_PRESETS: [(&str, u8, u8); 2] = [("SpeedLock 2/3", 0x98, 0x0b), ("SpeedLock 4-7", 0xc1, 0x11)];
 
-/// The preset for the loader a group is named after, read from a name like
-/// "SpeedLock N block M".
-///
-/// Versions 2 and 3 share one pair, 4 to 7 the other; version 1 does not encrypt and a name
-/// without a version matches nothing. Returns `None` rather than guess: decrypting with the
-/// wrong values still looks like data, which is worse than leaving it alone.
+/// The values the first pure data block of a group named like "SpeedLock N block M" was
+/// encrypted with: [`crypt_key_for`] block 1.
 pub fn crypt_preset_for(name: &str) -> Option<(u8, u8)> {
+    crypt_key_for(name, 1)
+}
+
+/// The values the `nth` pure data block (counted from 1) of a group named like "SpeedLock N
+/// block M" was encrypted with.
+///
+/// A name ending in "(XOR C1, ADD 11)" carries the values a decoder read off the loader's own
+/// bytes, and "(XOR C1, ADD 11; from 5: XOR 5A, ADD 11)" those from each pure data block on
+/// where the loader changed them; such values win over the version's. Otherwise versions 2 and
+/// 3 share one preset, 4 to 7 the other; as in Taper, a "2.5" group is read as version 3 and a
+/// "3.5" group as version 6. Version 1 does not encrypt, and a name without a version it knows
+/// matches nothing. Returns `None` rather than guess: decrypting with the wrong values still
+/// looks like data, which is worse than leaving it alone.
+pub fn crypt_key_for(name: &str, nth: usize) -> Option<(u8, u8)> {
     let rest = name.trim_start().to_ascii_lowercase();
     let rest = rest.strip_prefix("speedlock")?.trim_start();
-    match rest.chars().next()?.to_digit(10)? {
-        2 | 3 => Some((CRYPT_PRESETS[0].1, CRYPT_PRESETS[0].2)),
-        4..=7 => Some((CRYPT_PRESETS[1].1, CRYPT_PRESETS[1].2)),
+    let version = rest.split_whitespace().next()?;
+    if let Some(keys) = rest.rsplit_once('(').and_then(|(_, s)| crypt_keys(s.strip_suffix(')')?)) {
+        let from = keys.iter().rev().find(|(from, _)| *from <= nth).or(keys.first());
+        return from.map(|(_, key)| *key);
+    }
+    match version {
+        "2" | "2.5" | "3" => Some((CRYPT_PRESETS[0].1, CRYPT_PRESETS[0].2)),
+        "3.5" | "4" | "5" | "6" | "7" => Some((CRYPT_PRESETS[1].1, CRYPT_PRESETS[1].2)),
         _ => None,
     }
+}
+
+/// The keys a group name's suffix `keys` carries, lower-cased and without its brackets: "xor
+/// c1, add 11", then any number of "; from N: xor 5a, add 11", each with the pure data block it
+/// applies from; `None` where it reads otherwise.
+fn crypt_keys(keys: &str) -> Option<Vec<(usize, (u8, u8))>> {
+    let pair = |s: &str| {
+        let (xor, add) = s.trim().split_once(',')?;
+        let hex = |s: &str, word: &str| u8::from_str_radix(s.trim().strip_prefix(word)?.trim(), 16).ok();
+        Some((hex(xor, "xor")?, hex(add, "add")?))
+    };
+    let mut segments = keys.split(';');
+    let mut out = vec![(1, pair(segments.next()?)?)];
+    for segment in segments {
+        let (from, key) = segment.trim().strip_prefix("from")?.split_once(':')?;
+        let from: usize = from.trim().parse().ok()?;
+        out.push((from, pair(key)?));
+    }
+    Some(out)
 }

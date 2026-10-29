@@ -13,15 +13,18 @@
 //! first, and the selection moves off it only to a decode that delivers every image the incumbent
 //! does plus more verified bytes (a header adds a name, which is no loaded material), then
 //! more bytes read by a turbo loader, whose blocks carry no check and are never verified
-//! ([`crate::proof::standard`]), unless the loader ends its blocks in the ROM's checksum: such
-//! a block is weighed and ranked, where its checksum holds, as the standard block its bytes are
-//! (`checked`).
+//! ([`crate::proof::standard`]), unless the loader makes a check of its own: such a block is
+//! weighed and ranked, where its check holds, as the standard block its bytes are (`checked`).
+//! The blocks of a part a loader reads as one, a group from its start to its end, are one unit
+//! in the merge: the part enters whole or not at all, and only against another reading of the
+//! same part is it merged block by block, a sub-block that reading lacks entering inside the group.
 
 use crate::entry::{Decoded, Extent, Finding, Loss, PilotHeard};
 use crate::proof::{self, asks, header_shaped, image, standard, Proof};
 use crate::readers::Channel;
 use crate::waveform::edges::Baseline;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use tapeti_core::audio::TSTATES_PER_SEC;
 use tapeti_core::types::{Block, Body, RomTimings};
 
@@ -58,43 +61,64 @@ pub(crate) fn expects_a_block(d: &Decoded) -> bool {
     })
 }
 
-/// A block whose bytes alone prove themselves as loaded material ([`Proof::Verified`]). A
-/// header is a name, no loaded material, and counts with the program it heads.
-fn verified(b: &Block) -> Option<&[u8]> {
-    standard(b).filter(|d| proof::of(d) == Proof::Verified)
+/// What a loader's own check proves of block `i`, from `checks` as [`checks_of`] lists them;
+/// `None` past its end, as for a reading weighed by its bytes alone.
+fn check_at(checks: &[Option<Proof>], i: usize) -> Option<Proof> {
+    checks.get(i).copied().flatten()
+}
+
+/// Block `i`, whose bytes alone prove it as loaded material: a standard block at
+/// [`Proof::Verified`], or a loader's block whose own check proves as much (`checks`). A header
+/// is a name, no loaded material, and counts with the program it heads.
+fn verified<'a>(blocks: &'a [Block], checks: &[Option<Proof>], i: usize) -> Option<&'a [u8]> {
+    let b = &blocks[i];
+    match standard(b) {
+        Some(d) => (proof::of(d) == Proof::Verified).then_some(d),
+        None => read(b).filter(|_| check_at(checks, i) == Some(Proof::Verified)),
+    }
 }
 
 /// A turbo loader's block: bytes read whole by its loop, which carry no check the decoder can
-/// make ([`proof::standard`]) but where its loader ends its blocks in the ROM's checksum
-/// ([`checked`]).
+/// make ([`proof::standard`]) unless the loader makes one of its own ([`checked`]).
 fn read(b: &Block) -> Option<&[u8]> {
     match &b.body {
-        Body::Turbo { data, .. } => Some(data),
+        Body::Turbo { data, .. } | Body::PureData { data, .. } => Some(data),
         _ => None,
     }
 }
 
-/// What the bytes of block `i` of `d`, a turbo loader's, prove where its loader ends its blocks
-/// in the ROM's checksum ([`crate::loaders::Loader::checksum`], told by [`Finding::ReadBy`]):
-/// [`proof::of`] over its whole bytes, no more than [`Proof::Trivial`] where its bits stopped
-/// inside a byte ([`proof::filled_out`]), as a standard block's last byte filled out proves
-/// nothing. `None` for a standard block, and for a turbo block of a loader whose blocks carry
-/// no check, whose bytes are never asked for a proof.
+/// Block `i`, a loader's block that stands on its reading alone: its loader makes no check, or
+/// the check proves nothing (`checks`).
+fn read_at<'a>(blocks: &'a [Block], checks: &[Option<Proof>], i: usize) -> Option<&'a [u8]> {
+    read(&blocks[i]).filter(|_| check_at(checks, i).is_none_or(|p| p < Proof::Checksum))
+}
+
+/// What the bytes of block `i` of `d`, a turbo loader's, prove where its loader makes a check of
+/// its own ([`Finding::ReadBy`]): [`proof::of_checked`] over its whole bytes where the check holds,
+/// no more than [`Proof::Trivial`] where its bits stopped inside a byte ([`proof::filled_out`]), as
+/// a standard block's last byte filled out proves nothing, and [`Proof::None`] where it fails.
+/// `None` for a standard block, and for a turbo block of a loader whose blocks carry no check,
+/// whose bytes are never asked for a proof.
 fn checked(d: &Decoded, i: usize) -> Option<Proof> {
-    let Body::Turbo { data, used_bits, .. } = &d.blocks[i].body else { return None };
-    let checks = d
-        .findings
-        .iter()
-        .any(|f| matches!(f, Finding::ReadBy { block, loader } if *block == i && loader.checksum()));
-    checks.then(|| {
-        let partial = *used_bits < 8;
-        let proof = proof::of(&data[..data.len() - usize::from(partial)]);
-        if partial {
-            proof::filled_out(proof)
-        } else {
-            proof
-        }
-    })
+    let (data, used_bits) = match &d.blocks[i].body {
+        Body::Turbo { data, used_bits, .. } | Body::PureData { data, used_bits, .. } => (data, *used_bits),
+        _ => return None,
+    };
+    let holds = d.findings.iter().find_map(|f| match f {
+        Finding::ReadBy { block, checked, .. } if *block == i => Some(*checked),
+        _ => None,
+    })??;
+    if !holds {
+        return Some(Proof::None);
+    }
+    let partial = used_bits < 8;
+    let proof = proof::of_checked(&data[..data.len() - usize::from(partial)]);
+    Some(if partial { proof::filled_out(proof) } else { proof })
+}
+
+/// What a loader's own check proves of each block of `d`, by index ([`checked`]).
+fn checks_of(d: &Decoded) -> Vec<Option<Proof>> {
+    (0..d.blocks.len()).map(|i| checked(d, i)).collect()
 }
 
 /// The header that heads the pair at `i`, and the block answering it.
@@ -104,23 +128,33 @@ fn program_at(blocks: &[Block], i: usize) -> Option<(&[u8], &Block)> {
 }
 
 /// What a decode delivers: the programs it proves, its verified bytes, and the bytes a turbo
-/// loader read, each counted once.
+/// loader read, each counted once; its loader's blocks weighed by their bytes alone.
 ///
 /// A program is its header's bytes, counted once with the bytes of the block answering it, so
 /// a second copy adds nothing. A verified block no header answers counts once for its bytes,
 /// and so does a turbo loader's block, among the read bytes.
 pub fn delivered(blocks: &[Block]) -> (usize, usize, usize) {
+    delivered_by(blocks, &[])
+}
+
+/// [`delivered`], with each loader's block weighed by what its own check proves (`checks`,
+/// [`checks_of`]): a block whose check proves it among the verified bytes, the rest among the
+/// read bytes.
+fn delivered_by(blocks: &[Block], checks: &[Option<Proof>]) -> (usize, usize, usize) {
     let mut programs: std::collections::BTreeMap<&[u8], usize> = std::collections::BTreeMap::new();
     let mut answered: BTreeSet<&[u8]> = BTreeSet::new();
     for i in 0..blocks.len() {
         if let Some((header, leg)) = program_at(blocks, i) {
-            programs.entry(header).or_insert(verified(leg).map_or(0, <[u8]>::len));
+            let verified = standard(leg).filter(|d| proof::of(d) == Proof::Verified);
+            programs.entry(header).or_insert(verified.map_or(0, <[u8]>::len));
             answered.extend(standard(leg));
         }
     }
-    let unanswered: BTreeSet<&[u8]> =
-        blocks.iter().filter_map(verified).filter(|d| !answered.contains(d)).collect();
-    let read: BTreeSet<&[u8]> = blocks.iter().filter_map(read).collect();
+    let unanswered: BTreeSet<&[u8]> = (0..blocks.len())
+        .filter_map(|i| verified(blocks, checks, i))
+        .filter(|d| !answered.contains(d))
+        .collect();
+    let read: BTreeSet<&[u8]> = (0..blocks.len()).filter_map(|i| read_at(blocks, checks, i)).collect();
     (
         programs.len(),
         programs.values().sum::<usize>() + unanswered.iter().map(|d| d.len()).sum::<usize>(),
@@ -129,13 +163,14 @@ pub fn delivered(blocks: &[Block]) -> (usize, usize, usize) {
 }
 
 /// Every image [`delivered`] counts: each verified block, and the header of each program.
-fn images(blocks: &[Block]) -> BTreeSet<&[u8]> {
-    let mut out: BTreeSet<&[u8]> = blocks.iter().filter_map(verified).collect();
+fn images<'a>(blocks: &'a [Block], checks: &[Option<Proof>]) -> BTreeSet<&'a [u8]> {
+    let mut out: BTreeSet<&[u8]> = (0..blocks.len()).filter_map(|i| verified(blocks, checks, i)).collect();
     out.extend((0..blocks.len()).filter_map(|i| program_at(blocks, i)).map(|(header, _)| header));
     out
 }
 
-/// The shape of a decode: blocks that check out and headers that are answered, then payload.
+/// The shape of a decode: blocks that check out and headers that are answered, then payload;
+/// its loader's blocks weighed by their bytes alone.
 ///
 /// A block counts at [`Proof::Checksum`] or better; a header counts when it is shaped like one
 /// whose next block is as long as it declares, checksum or not, since a one-bit slip keeps a
@@ -143,12 +178,21 @@ fn images(blocks: &[Block]) -> BTreeSet<&[u8]> {
 /// channel that reads pilot tones and headers as runs of 0xFF would outscore one that reads every
 /// block whole. A turbo loader's block counts as read, with its bytes.
 pub fn shape(blocks: &[Block]) -> (usize, usize) {
+    shape_by(blocks, &[])
+}
+
+/// [`shape`], with each loader's block whose own check holds (`checks`) counted as the standard
+/// block its bytes are.
+fn shape_by(blocks: &[Block], checks: &[Option<Proof>]) -> (usize, usize) {
     let (mut count, mut bytes, mut pairs) = (0, 0, 0);
     let mut pending = None;
-    for b in blocks {
+    for (i, b) in blocks.iter().enumerate() {
         if let Some(d) = read(b) {
             count += 1;
-            bytes += d.len();
+            bytes += match check_at(checks, i) {
+                Some(p) if p >= Proof::Checksum => d.len() - 2,
+                _ => d.len(),
+            };
             continue;
         }
         let Some(data) = standard(b) else { continue };
@@ -168,25 +212,36 @@ pub fn shape(blocks: &[Block]) -> (usize, usize) {
     (count + pairs, bytes)
 }
 
-/// Which of `decodes`, in the order they were read, to keep.
+/// Which of `decodes`, in the order they were read, to keep, each weighed by its bytes alone.
 ///
 /// The shape names the incumbent, the earliest on a tie. The selection is, among the decodes that
 /// deliver every image the incumbent does, the one with the most verified bytes, then the most
 /// bytes a turbo loader read, then the most programs, then the incumbent, then the best shape,
 /// then the earliest.
 pub fn select(decodes: &[&[Block]]) -> usize {
-    let n = decodes.len();
-    let shapes: Vec<_> = decodes.iter().map(|d| shape(d)).collect();
+    let views: Vec<(&[Block], &[Option<Proof>])> = decodes.iter().map(|&d| (d, &[][..])).collect();
+    select_by(&views)
+}
+
+/// [`select`] among `views`, each a decode's blocks with what its loaders' own checks prove of
+/// them ([`checks_of`]).
+fn select_by(views: &[(&[Block], &[Option<Proof>])]) -> usize {
+    let n = views.len();
+    let shapes: Vec<_> = views.iter().map(|&(d, c)| shape_by(d, c)).collect();
     let incumbent = (0..n).max_by_key(|&i| (shapes[i], std::cmp::Reverse(i))).expect("a decode to pick from");
-    let held = images(decodes[incumbent]);
+    let held = images(views[incumbent].0, views[incumbent].1);
     (0..n)
-        .filter(|&i| held.is_subset(&images(decodes[i])))
+        .filter(|&i| held.is_subset(&images(views[i].0, views[i].1)))
         .max_by_key(|&i| {
-            let (programs, bytes, read) = delivered(decodes[i]);
+            let (programs, bytes, read) = delivered_by(views[i].0, views[i].1);
             (bytes, read, programs, i == incumbent, shapes[i], std::cmp::Reverse(i))
         })
         .expect("the incumbent delivers all of itself")
 }
+
+/// A reading's blocks as the selection weighs them ([`witnessed`]), with what their loaders' own
+/// checks prove of them ([`checks_of`]).
+type View<'a> = (std::borrow::Cow<'a, [Block]>, Vec<Option<Proof>>);
 
 /// Which of `readings` to keep, in the order they were read, `None` for one that failed.
 ///
@@ -201,15 +256,16 @@ pub fn select_reading(readings: &[Option<&Decoded>]) -> usize {
     if read.is_empty() {
         return readings.iter().position(Option::is_some).unwrap_or(0);
     }
-    let views: Vec<std::borrow::Cow<'_, [Block]>> = read
+    let views: Vec<View<'_>> = read
         .iter()
         .map(|&i| {
+            let d = readings[i].expect("a reading that read");
             let others = readings.iter().enumerate().filter(move |&(k, _)| k != i).filter_map(|(_, r)| *r);
-            witnessed(readings[i].expect("a reading that read"), others)
+            (witnessed(d, others), checks_of(d))
         })
         .collect();
-    let views: Vec<&[Block]> = views.iter().map(|v| &v[..]).collect();
-    read[select(&views)]
+    let views: Vec<(&[Block], &[Option<Proof>])> = views.iter().map(|(v, c)| (&v[..], &c[..])).collect();
+    read[select_by(&views)]
 }
 
 /// The blocks of `d`, each block that checks out weighed as a failed reading of it in one of
@@ -217,21 +273,17 @@ pub fn select_reading(readings: &[Option<&Decoded>]) -> usize {
 ///
 /// A block whose last byte the decode filled out proves nothing ([`proof::filled_out`]): it is
 /// weighed with the bits it did not read set, under which the checksum the 0s complete fails.
-/// A turbo loader's block whose loader ends its blocks in the ROM's checksum is, where that
-/// holds, weighed as the standard block its bytes are ([`checked`]), so a reading that reads it
-/// is kept by its verified bytes.
 fn witnessed<'a, 'b>(
     d: &'a Decoded,
     others: impl Iterator<Item = &'b Decoded> + Clone,
 ) -> std::borrow::Cow<'a, [Block]> {
     let mut out = std::borrow::Cow::Borrowed(&d.blocks[..]);
     for i in 0..d.blocks.len() {
-        if let (Some(Body::Turbo { pause, data, .. }), true) =
-            (Some(&d.blocks[i].body), checked(d, i).is_some_and(|p| p >= Proof::Checksum))
-        {
-            out.to_mut()[i] = Block::new(Body::Standard { pause: *pause, data: data.clone() });
-        }
-        let Some(data) = standard(&out[i]).map(<[u8]>::to_vec) else { continue };
+        let proves = match standard(&d.blocks[i]) {
+            Some(data) => proof::of(data),
+            None => checked(d, i).unwrap_or(Proof::None),
+        };
+        let Some(data) = image(&d.blocks[i]).map(<[u8]>::to_vec) else { continue };
         let read = d.findings.iter().find_map(|f| match f {
             Finding::PartialFinalByte { block, used_bits, .. } if *block == i => Some(*used_bits),
             _ => None,
@@ -242,7 +294,7 @@ fn witnessed<'a, 'b>(
             }
             continue;
         }
-        if proof::of(&data) < Proof::Checksum {
+        if proves < Proof::Checksum {
             continue;
         }
         let span = d.extents[i];
@@ -267,7 +319,7 @@ fn witnessed<'a, 'b>(
 /// The bytes of a block of data, to change them ([`image`]).
 fn image_mut(b: &mut Block) -> Option<&mut Vec<u8>> {
     match &mut b.body {
-        Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data),
+        Body::Standard { data, .. } | Body::Turbo { data, .. } | Body::PureData { data, .. } => Some(data),
         _ => None,
     }
 }
@@ -288,7 +340,7 @@ pub enum Source {
 /// Silence, then signal that proves nothing (raw signal, a checksum that fails, a block
 /// [`Proof::Trivial`]), then a block a turbo loader read whole, whose bytes carry no check the
 /// decoder can make ([`proof::standard`]) or whose check fails, then a block by its [`Proof`]
-/// from [`Proof::Checksum`] up, a turbo loader's block whose checksum holds among them
+/// from [`Proof::Checksum`] up, a turbo loader's block whose own check holds among them
 /// ([`checked`]). At one rank, ties go, in order: to the ROM's own sync pair over a
 /// form of it where the two readings differ in most of their bytes ([`Finding::MergedSync`]);
 /// to fewer bits read through halves no saver writes ([`Finding::Asymmetric`]), each where a
@@ -309,24 +361,31 @@ enum Rank {
 /// and another starts the next.
 const POSITION_TOL: f64 = 1000.0;
 
-/// Merges into `base`, the reading kept, each block of `donors` that ranks higher on the
+/// Merges into `base`, the reading kept, each unit of `donors` that ranks higher on the
 /// `Rank` ladder than what `base` holds at its place.
 ///
-/// A donor's block is ranked against the run of `base`'s blocks it falls between, within
-/// `POSITION_TOL` (or a quarter of its own signal where that is less), ranked there between
-/// `base`'s neighbouring blocks of data ([`proof::between`]). What enters: a block past chance
-/// ([`Proof::Verified`] or more) that the checksum tells apart from a read of the run that
-/// proves nothing (`told_apart`); a turbo loader's block over a run that proves nothing, where
-/// its bytes tell it from any read of the run; at the same rank, the same block read otherwise,
-/// where the run is one block of data as long, and a turbo loader's block whose checksum holds
-/// over the ROM's reading of its very bytes, which never saw the loader named; or raw signal
-/// where `base` heard silence and read nothing proved, from another channel only, since a stereo
-/// recording can hold a segment, such as a custom loader's data, on one track alone, while the
-/// two lines of one channel read the same samples and are no second hearing. Nothing a donor
-/// failed to read enters; donors are asked in order, block by block, against `base` as merged
-/// so far, and each block placed is reported
-/// ([`Finding::FromChannel`], [`Finding::FromBaseline`], or [`Finding::BothChannels`] where readings
-/// alike decided).
+/// A unit is a block, or the blocks of a part a loader read as one, from its group's start to
+/// its end (`unit_at`). A donor's block is ranked against the run of `base`'s blocks it falls
+/// between, within `POSITION_TOL` (or a quarter of its own signal where that is less), ranked
+/// there between `base`'s neighbouring blocks of data ([`proof::between`]); a run that cuts into
+/// a part of `base` is widened to the whole part, which is one unit (`run_at`). What enters: a
+/// block past chance ([`Proof::Verified`] or more) that the checksum tells apart from a read of
+/// the run that proves nothing (`told_apart`); a turbo loader's block over a run that proves
+/// nothing, where its bytes tell it from any read of the run; at the same rank, the same block
+/// read otherwise, where the run is one block of data as long, and a turbo loader's block whose
+/// own check holds over the ROM's reading of its very bytes, which never saw the loader named;
+/// or raw signal where `base` heard silence and read nothing proved, from another channel only,
+/// since a stereo recording can hold a segment, such as a custom loader's data, on one track
+/// alone, while the two lines of one channel read the same samples and are no second hearing.
+/// A donor's part ranks by the best of its blocks of data and enters whole, its framing with
+/// its data; where `base` holds a part over the same segment, the donor's is merged block of
+/// data by block of data instead, each against `base`'s of the same segment, and a sub-block at
+/// whose place `base` holds no block of data enters with the mid-sync in front of it, inside the
+/// group (`Within::Lacked`). Nothing a donor
+/// failed to read enters; donors are asked in order, unit by unit, against `base` as merged so
+/// far, and each block placed is reported ([`Finding::FromChannel`], [`Finding::FromBaseline`],
+/// or [`Finding::BothChannels`] where readings alike decided). SpeedLock's parts are then named
+/// again, as one decode's (`speedlock::name_parts`).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     if donors.is_empty() {
         return;
@@ -334,8 +393,26 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     let kept = base.clone();
     let readings: Vec<&Decoded> = std::iter::once(&kept).chain(donors.iter().map(|&(_, d)| d)).collect();
     for &(source, donor) in donors {
-        for j in 0..donor.blocks.len() {
-            merge_block(base, source, donor, j, &readings);
+        let mut j = 0;
+        while j < donor.blocks.len() {
+            let unit = unit_at(donor, j);
+            j = unit.end;
+            if unit.len() > 1 && part_at(base, &span_of(donor, &unit)).is_some() {
+                // Block of data by block of data, each against what `base` holds at its place as
+                // merged so far: a block of data of its own, or none, where its chain ended or
+                // where a block of its own read long over a lost mid-sync was replaced.
+                let data: Vec<usize> = unit.clone().filter(|&k| image(&donor.blocks[k]).is_some()).collect();
+                for (n, &k) in data.iter().enumerate() {
+                    let (_, run) = run_at(base, &donor.extents[k], Within::Block);
+                    if n == 0 || run.clone().any(|i| image(&base.blocks[i]).is_some()) {
+                        merge_unit(base, source, donor, k..k + 1, &readings, Within::Block);
+                    } else {
+                        merge_unit(base, source, donor, data[n - 1] + 1..k + 1, &readings, Within::Lacked);
+                    }
+                }
+            } else {
+                merge_unit(base, source, donor, unit, &readings, Within::Whole);
+            }
         }
     }
     // Where no reading read a block, a pilot one of them heard is the tape's, as whole as any
@@ -353,17 +430,84 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
             *pilot = (*pilot).max(heard.unwrap_or(PilotHeard::None));
         }
     }
+    crate::loaders::speedlock::name_parts(&mut base.blocks);
 }
 
-/// Merges block `j` of `donor` into `base`, as [`merge`] says.
-fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, readings: &[&Decoded]) {
-    let span = donor.extents[j];
-    let data = image(&donor.blocks[j]);
-    let raw = matches!(donor.blocks[j].body, Body::Csw { .. } | Body::Direct { .. });
+/// The blocks of `d` that are read as one: from a group's start at `j` to its end, the part a
+/// loader read as a unit, or block `j` alone.
+fn unit_at(d: &Decoded, j: usize) -> Range<usize> {
+    if !matches!(d.blocks[j].body, Body::GroupStart { .. }) {
+        return j..j + 1;
+    }
+    let end = (j + 1..d.blocks.len()).find(|&k| matches!(d.blocks[k].body, Body::GroupEnd));
+    j..end.map_or(d.blocks.len(), |k| k + 1)
+}
+
+/// The group of `d`'s blocks that block `i` lies in, its start and end included, if any.
+fn group_around(d: &Decoded, i: usize) -> Option<Range<usize>> {
+    let start = (0..=i).rev().find(|&k| matches!(d.blocks[k].body, Body::GroupStart { .. }))?;
+    Some(unit_at(d, start)).filter(|unit| i < unit.end)
+}
+
+/// Where `d`'s blocks `unit` lie: from the first's start to the last end among them, their signal
+/// ending with the last of theirs.
+fn span_of(d: &Decoded, unit: &Range<usize>) -> Extent {
+    let last = |f: fn(&Extent) -> f64| unit.clone().map(|k| f(&d.extents[k])).fold(f64::MIN, f64::max);
+    Extent { start: d.extents[unit.start].start, signal_end: last(|e| e.signal_end), end: last(|e| e.end) }
+}
+
+/// The part `base` holds, a group of blocks, whose signal overlaps `span`, if any: its blocks from
+/// the group's start to its end.
+fn part_at(base: &Decoded, span: &Extent) -> Option<Range<usize>> {
+    (0..base.blocks.len())
+        .filter(|&k| matches!(base.blocks[k].body, Body::GroupStart { .. }))
+        .map(|k| unit_at(base, k))
+        .find(|unit| overlap(&span_of(base, unit), span))
+}
+
+/// How a unit of a donor meets `base` in [`merge`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Within {
+    /// A block, or a whole part, ranked against the run of `base` at its place.
+    Whole,
+    /// A block of data of a part `base` holds too, ranked against `base`'s block of the same
+    /// segment rather than against the whole part.
+    Block,
+    /// A block of data of a part `base` holds too, with the framing in front of it, where `base`
+    /// holds no block of data at its place: its chain ended there, or its block over the segment
+    /// was read long over a lost mid-sync and has been replaced. It enters inside the group, the
+    /// group's end moved behind it where the chain had ended.
+    Lacked,
+}
+
+/// Where the part `unit` of `d` sits on the `Rank` ladder: where the best of its blocks of data
+/// does.
+fn part_rank(d: &Decoded, unit: &Range<usize>, readings: &[&Decoded]) -> Rank {
+    unit.clone().filter_map(|k| rank_at(d, k, readings)).max().unwrap_or(Rank::Unproven)
+}
+
+/// Merges `donor`'s blocks `unit` into `base`, as [`merge`] says: one block, a whole part, or a
+/// block of data of a part `base` holds too, alone or with the framing in front of it (`within`).
+fn merge_unit(
+    base: &mut Decoded,
+    source: Source,
+    donor: &Decoded,
+    unit: Range<usize>,
+    readings: &[&Decoded],
+    within: Within,
+) {
+    let j = unit.start;
+    let part = unit.len() > 1;
+    let span = span_of(donor, &unit);
+    let joined: Option<Vec<u8>> = part
+        .then(|| unit.clone().filter_map(|k| image(&donor.blocks[k])).flatten().copied().collect::<Vec<u8>>())
+        .filter(|d| !d.is_empty());
+    let data: Option<&[u8]> = if part { joined.as_deref() } else { image(&donor.blocks[j]) };
+    let raw = !part && matches!(donor.blocks[j].body, Body::Csw { .. } | Body::Direct { .. });
     if data.is_none() && !(raw && matches!(source, Source::Channel(_))) {
         return;
     }
-    let (before, run) = run_at(base, &span);
+    let (before, run) = run_at(base, &span, within);
     // An overrun is said of the block in front, the donor's own reading of its tail, where `base`
     // read that block to its own end; it goes only behind that block taken from the donor.
     let taken = |b: usize| {
@@ -379,6 +523,7 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
     }
     let there = match data {
         None => Rank::Unproven,
+        Some(_) if part => part_rank(donor, &unit, readings),
         Some(_) if read(&donor.blocks[j]).is_some() => turbo_rank(donor, j, readings),
         Some(d) => {
             let front = base.blocks[..run.start].iter().rev().find_map(standard);
@@ -412,7 +557,9 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
             *rom_sync = matches!(there, Rank::Proven { rom_sync: true, .. });
         }
     }
+    // A part is never the same block read otherwise: at one rank the part `base` holds stands.
     let (tie, by_votes) = match (here, there) {
+        _ if part => (false, false),
         (
             Rank::Proven { proof: a, rom_sync: s, asymmetric: u, peak: o, .. },
             Rank::Proven { proof: b, rom_sync: t, asymmetric: v, peak: p, .. },
@@ -507,7 +654,7 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
         .filter(|&k| !tie && raw(k) && base.extents[k].signal_end > span.signal_end + tol)
         .and_then(|k| signal(cut(&base.blocks[k], base.extents[k], base.rate_hz, span.signal_end..)));
     let at = run.start + usize::from(head.is_some());
-    let (block, extent) = if tie {
+    let with: Vec<(Block, Extent)> = if tie {
         // The block kept, read otherwise: with the donor's bytes, and as the donor's block where
         // the loader's prevails over the ROM's.
         let mut block = if by_loader { donor.blocks[j].clone() } else { base.blocks[at].clone() };
@@ -519,39 +666,47 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
         if let (Some(bytes), Some(d)) = (image_mut(&mut block), data) {
             *bytes = d.to_vec();
         }
-        (block, base.extents[at])
-    } else if tail.is_some() {
-        // The raw signal behind it starts where its signal ends.
-        let mut block = donor.blocks[j].clone();
-        if let Some(pause) = pause_mut(&mut block) {
-            *pause = 0;
-        }
-        (block, Extent { end: span.signal_end, ..span })
+        vec![(block, base.extents[at])]
     } else {
-        let mut block = donor.blocks[j].clone();
-        match run.clone().next_back().filter(|&k| !is_pause(&base.blocks[k])) {
-            Some(last) => {
-                let end = base.extents[last].end.max(span.signal_end);
-                if let Some(pause) = pause_mut(&mut block) {
-                    *pause = ms(end - span.signal_end, base.rate_hz);
-                }
-                (block, Extent { start: span.start, signal_end: span.signal_end, end })
+        let mut with: Vec<(Block, Extent)> =
+            unit.clone().map(|k| (donor.blocks[k].clone(), donor.extents[k])).collect();
+        // The last block that plays a pause takes the one the segment leaves, as a block alone does.
+        let last = with.iter().rposition(|(b, _)| pause_of(b).is_some()).unwrap_or(0);
+        let (block, extent) = &mut with[last];
+        if tail.is_some() {
+            // The raw signal behind it starts where its signal ends.
+            if let Some(pause) = pause_mut(block) {
+                *pause = 0;
             }
-            // Into silence it comes as the donor has it, its pause ending where `base`'s next
-            // block starts, so that nothing after it moves.
-            None => match base.extents.get(run.end).map(|e| e.start.max(span.signal_end)) {
-                Some(next) if next < span.end => {
-                    if let Some(pause) = pause_mut(&mut block) {
-                        *pause = ms(next - span.signal_end, base.rate_hz);
+            extent.end = extent.signal_end;
+        } else {
+            match run.clone().next_back().filter(|&k| !is_pause(&base.blocks[k])) {
+                Some(k) => {
+                    let end = base.extents[k].end.max(span.signal_end);
+                    if let Some(pause) = pause_mut(block) {
+                        *pause = ms(end - span.signal_end, base.rate_hz);
                     }
-                    (block, Extent { end: next, ..span })
+                    extent.end = end;
                 }
-                _ => (block, span),
-            },
+                // Into silence it comes as the donor has it, its pause ending where `base`'s next
+                // block starts, so that nothing after it moves.
+                None => {
+                    if let Some(next) = base.extents.get(run.end).map(|e| e.start.max(span.signal_end)) {
+                        if next < span.end {
+                            if let Some(pause) = pause_mut(block) {
+                                *pause = ms(next - span.signal_end, base.rate_hz);
+                            }
+                            extent.end = next;
+                        }
+                    }
+                }
+            }
         }
+        with
     };
+    let start = with[0].1.start;
     if let (false, Some(b)) = (tie, before) {
-        end_pause_at(base, b, head.as_ref().map_or(extent.start, |h| h.1.start));
+        end_pause_at(base, b, head.as_ref().map_or(start, |h| h.1.start));
     }
     if !tie && run.clone().all(|k| is_pause(&base.blocks[k])) {
         // Put into the pause behind `before`, or before the first block, it is the block whose
@@ -563,17 +718,40 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
     // block, its pulses those `base` heard in the whole of it.
     for f in &mut base.findings {
         if let Finding::NoBlock { pulses, .. } = *f {
-            let ms = (extent.start.max(0.0) / f64::from(base.rate_hz) * 1000.0).round() as u64;
+            let ms = (start.max(0.0) / f64::from(base.rate_hz) * 1000.0).round() as u64;
             *f = Finding::LeadIn { ms, pulses };
         }
     }
     let pieces = (head.is_some(), tail.is_some());
-    splice_into(base, run, head.into_iter().chain([(block, extent)]).chain(tail).collect());
+    let behind = at + with.len();
+    let with_end = with.last().map_or(start, |(_, e)| e.signal_end);
+    splice_into(base, run, head.into_iter().chain(with).chain(tail).collect());
+    let mut at = at;
+    if let (Within::Lacked, Some(ge)) =
+        (within, before.filter(|&b| matches!(base.blocks[b].body, Body::GroupEnd)))
+    {
+        // `base`'s chain ended in front: its group's end moves behind the sub-block put in, to
+        // where its signal ends, and the blocks between come forward one place.
+        let block = base.blocks.remove(ge);
+        base.extents.remove(ge);
+        for f in &mut base.findings {
+            if let Some(b) = f.block_mut() {
+                if *b == ge {
+                    *b = behind - 1;
+                } else if *b > ge && *b < behind {
+                    *b -= 1;
+                }
+            }
+        }
+        base.blocks.insert(behind - 1, block);
+        base.extents.insert(behind - 1, Extent { start: with_end, signal_end: with_end, end: with_end });
+        at -= 1;
+    }
     if pieces.0 {
         base.findings.push(Finding::RawSignal { block: at - 1 });
     }
     if pieces.1 {
-        base.findings.push(Finding::RawSignal { block: at + 1 });
+        base.findings.push(Finding::RawSignal { block: behind });
     }
     for f in &donor.findings {
         let said = matches!(
@@ -589,42 +767,45 @@ fn merge_block(base: &mut Decoded, source: Source, donor: &Decoded, j: usize, re
                 | Finding::Drag { .. }
                 | Finding::Loader { .. }
                 | Finding::ReadBy { .. }
+                | Finding::BadChecksum { .. }
         );
-        if said && f.block() == Some(j) {
+        let about = f.block().filter(|k| unit.contains(k));
+        if let (true, Some(k)) = (said, about) {
             let mut f = f.clone();
-            *f.block_mut().expect("about a block") = at;
+            *f.block_mut().expect("about a block") = at + (k - unit.start);
             base.findings.push(f);
         }
     }
-    base.findings.push(match source {
-        _ if by_votes => Finding::BothChannels { block: at },
-        Source::Channel(channel) => Finding::FromChannel { block: at, channel },
-        Source::Baseline(baseline) => Finding::FromBaseline { block: at, baseline },
-        Source::BandPass => Finding::BandPass { block: at },
-    });
+    // A block alone is reported as placed; of a part, each block of data.
+    let placed = unit.clone().filter(|&k| !part || image(&donor.blocks[k]).is_some());
+    for k in placed {
+        let block = at + (k - unit.start);
+        base.findings.push(match source {
+            _ if by_votes => Finding::BothChannels { block },
+            Source::Channel(channel) => Finding::FromChannel { block, channel },
+            Source::Baseline(baseline) => Finding::FromBaseline { block, baseline },
+            Source::BandPass => Finding::BandPass { block },
+        });
+    }
 }
 
 /// Reads again, byte by byte, each block of `base` that the header in front asks for and that
-/// proves nothing, and each block a turbo loader read.
+/// proves nothing, and each block a turbo loader read, unless its loader's own check holds (`checked`).
 ///
 /// Such a block's checksum fails, holds over what a misread leaves, or holds only by the last
-/// byte the decode filled out (which then has no vote); a turbo loader's block has no check,
-/// and the majority is the most a stereo recording can say of it, unless its loader ends its
-/// blocks in the ROM's checksum (`checked`): then it is voted on only where that fails.
+/// byte the decode filled out (which then has no vote).
 /// A byte is taken from a majority of `readings` in step there, three at least
 /// (`by_majority`), since two readings can share a wrong byte where both tracks carry the
-/// tape's own defects; a standard block is replaced only where the result answers the header
-/// ([`Proof::Answer`], [`Finding::Voted`]), a turbo loader's wherever the majority differs from
-/// it, or where its checksum holds for a loader that writes one. `readings` are those the
-/// decode was kept and merged from, not `base`.
+/// tape's own defects. `readings` are those the decode was kept and merged from, not `base`; a
+/// block replaced is reported ([`Finding::Voted`]).
 pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
     for i in 0..base.blocks.len() {
         let Some(data) = image(&base.blocks[i]) else { continue };
         let check = checked(base, i);
         let asked = if read(&base.blocks[i]).is_some() {
-            // A turbo loader's block has no check to fail: it is voted on wherever the readings
-            // hold it, to the length the one kept read; one that carries the ROM's checksum is
-            // left where that holds, as a standard block that checks out is.
+            // A turbo loader's block has no check to fail, and the majority is the most a stereo
+            // recording can say of it: it is voted on wherever the readings hold it, to the length the
+            // one kept read; one whose own check holds is left as a standard block that checks out is.
             if check.is_some_and(|p| p >= Proof::Checksum) {
                 continue;
             }
@@ -648,8 +829,11 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
                 })
             })
             .collect();
+        // A standard block is replaced only where the result answers the header (`Proof::Answer`),
+        // a turbo loader's wherever the majority differs, and, for a loader with a check, only where
+        // it holds over the bytes voted (`proof::of_checked`).
         let answers = |v: &Vec<u8>| match check {
-            Some(_) => proof::of(v) >= Proof::Checksum,
+            Some(_) => proof::xor_ok(v) && proof::of_checked(v) >= Proof::Checksum,
             None => read(&base.blocks[i]).is_some() || proof::answering(v, asked) >= Proof::Answer,
         };
         let Some(voted) = by_majority(&at, asked).filter(answers).filter(|v| v != data) else {
@@ -659,7 +843,8 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
             *data = voted;
         }
         // What was said of the block's bytes and how they were read is said of none of them now;
-        // what its pause holds stays, and so does the loader that read it.
+        // what its pause holds stays, and so does the loader that read it, its check now holding
+        // where it makes one.
         base.findings.retain(|f| {
             f.block() != Some(i)
                 || matches!(
@@ -669,6 +854,13 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
                         | Finding::ReadBy { .. }
                 )
         });
+        for f in &mut base.findings {
+            if let Finding::ReadBy { block, checked: Some(holds), .. } = f {
+                if *block == i {
+                    *holds = true;
+                }
+            }
+        }
         base.findings.push(Finding::Voted { block: i, readings: at.len() });
     }
 }
@@ -762,8 +954,8 @@ fn read_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
     Rank::Read { asymmetric, peak, alike }
 }
 
-/// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder: by its checksum where
-/// its loader ends its blocks in the ROM's and it holds ([`checked`]), as read otherwise.
+/// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder: by its own check where
+/// its loader makes one and it holds ([`checked`]), as read otherwise.
 fn turbo_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
     match checked(d, i) {
         Some(proof) if proof >= Proof::Checksum => rank_of(d, i, proof, readings),
@@ -772,8 +964,8 @@ fn turbo_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
 }
 
 /// Where block `i` of `d` sits on the `Rank` ladder as it ranks among `d`'s own blocks:
-/// a turbo loader's block as read or by its checksum, a standard block by its proof there,
-/// `None` where that proves less than a checksum.
+/// a turbo loader's block as read or by its check, a standard block by its proof there,
+/// `None` where that proves less than a checksum, and for a block of no bytes.
 fn rank_at(d: &Decoded, i: usize, readings: &[&Decoded]) -> Option<Rank> {
     if read(&d.blocks[i]).is_some() {
         return Some(turbo_rank(d, i, readings));
@@ -805,9 +997,13 @@ fn ties_of(d: &Decoded, i: usize, readings: &[&Decoded]) -> (std::cmp::Reverse<u
     (std::cmp::Reverse(asymmetric), !d.findings.contains(&Finding::FadeSlicer { block: i }), alike)
 }
 
-/// The run of `base`'s blocks a block of another reading at `span` is ranked against, as [`merge`]
-/// says, and the block before it, if any.
-fn run_at(base: &Decoded, span: &Extent) -> (Option<usize>, std::ops::Range<usize>) {
+/// The run of `base`'s blocks a unit of another reading at `span` is ranked against, and the block
+/// before it, if any. A run that holds any block of a part of `base`, or
+/// falls empty inside one, is the whole part, start and end included, unless the unit is of a part
+/// `base` holds too (`within`): then the run is what lies at its place.
+fn run_at(base: &Decoded, span: &Extent, within: Within) -> (Option<usize>, Range<usize>) {
+    // The blocks of `base` between the unit's neighbours, within `POSITION_TOL` of its signal's ends
+    // or a quarter of its length where that is less.
     let tol = POSITION_TOL.min((span.signal_end - span.start) / 4.0);
     let after = (0..base.blocks.len())
         .find(|&i| base.extents[i].start + tol >= span.signal_end)
@@ -815,7 +1011,25 @@ fn run_at(base: &Decoded, span: &Extent) -> (Option<usize>, std::ops::Range<usiz
     let before = (0..after)
         .rev()
         .find(|&i| !is_pause(&base.blocks[i]) && base.extents[i].signal_end <= span.start + tol);
-    (before, before.map_or(0, |b| b + 1)..after)
+    let mut run = before.map_or(0, |b| b + 1)..after;
+    match within {
+        Within::Block | Within::Lacked => return (before, run),
+        Within::Whole => {}
+    }
+    let gap = || {
+        let b = group_around(base, before?)?;
+        (run.end < base.blocks.len() && group_around(base, run.end) == Some(b.clone())).then_some(b)
+    };
+    let groups = if run.is_empty() {
+        gap().into_iter().collect::<Vec<_>>()
+    } else {
+        [run.start, run.end - 1].into_iter().filter_map(|k| group_around(base, k)).collect()
+    };
+    for g in groups {
+        run = run.start.min(g.start)..run.end.max(g.end);
+    }
+    let before = (0..run.start).rev().find(|&i| !is_pause(&base.blocks[i]));
+    (before, run)
 }
 
 /// The part of raw signal `b`, a CSW block at `extent` of a recording at `rate_hz`, that lies
@@ -896,8 +1110,13 @@ fn ms(samples: f64, rate_hz: u32) -> u16 {
 /// Ends the pause of `base`'s block `i` where a block put in behind it starts, at `at`: `base`
 /// played that segment as the pause while it heard nothing there. Where the pause ended before
 /// `at`, at what the block put in took the place of, it runs on to there: what lay between
-/// was signal that holds no block, which plays as the pause.
+/// was signal that holds no block, which plays as the pause. A group's end plays no pause: the
+/// last block before it that does holds the group's.
 fn end_pause_at(base: &mut Decoded, i: usize, at: f64) {
+    let i = match base.blocks[i].body {
+        Body::GroupEnd => (0..i).rev().find(|&k| pause_of(&base.blocks[k]).is_some()).unwrap_or(i),
+        _ => i,
+    };
     let extent = base.extents[i];
     if extent.end == at {
         return;
@@ -918,6 +1137,7 @@ fn pause_of(b: &Block) -> Option<u16> {
     match b.body {
         Body::Standard { pause, .. }
         | Body::Turbo { pause, .. }
+        | Body::PureData { pause, .. }
         | Body::Csw { pause, .. }
         | Body::Direct { pause, .. } => Some(pause),
         _ => None,
@@ -928,6 +1148,7 @@ fn pause_mut(b: &mut Block) -> Option<&mut u16> {
     match &mut b.body {
         Body::Standard { pause, .. }
         | Body::Turbo { pause, .. }
+        | Body::PureData { pause, .. }
         | Body::Csw { pause, .. }
         | Body::Direct { pause, .. } => Some(pause),
         _ => None,
@@ -936,7 +1157,7 @@ fn pause_mut(b: &mut Block) -> Option<&mut u16> {
 
 /// Puts `with` in place of `range` in `base`, its findings about the blocks there dropped and
 /// those after moved along.
-fn splice_into(base: &mut Decoded, range: std::ops::Range<usize>, with: Vec<(Block, Extent)>) {
+fn splice_into(base: &mut Decoded, range: Range<usize>, with: Vec<(Block, Extent)>) {
     let (start, end, n) = (range.start, range.end, with.len());
     let (blocks, extents): (Vec<Block>, Vec<Extent>) = with.into_iter().unzip();
     base.blocks.splice(range.clone(), blocks);

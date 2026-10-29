@@ -37,7 +37,7 @@ pub const TONE_RUN: usize = 32;
 /// shortest. Under the ROM's pilot against its own 1 bits (2,168 T against 1,710 T, 1.27), so a
 /// tone does not run on into its payload; the windows slide, so a tone that drifts slowly stays
 /// one.
-const TONE_SPREAD: f64 = 1.1 / 0.9;
+pub(crate) const TONE_SPREAD: f64 = 1.1 / 0.9;
 
 /// A payload's pulses are under this share of the tone's mean. Every loader's data is well under
 /// its pilot, the ROM's 1 bits closest at 0.79 of it; a wobbling orphan tone falls under 0.9
@@ -55,8 +55,8 @@ pub enum Part {
 }
 
 /// `segment` in gaps and signal, in order, with no two parts of one kind side by side. The first
-/// `keep` pulses are signal whatever they are.
-pub fn sort(segment: &[Pulse], keep: usize) -> Vec<Part> {
+/// `keep` pulses and the last `tail` are signal whatever they are.
+pub fn sort(segment: &[Pulse], keep: usize, tail: usize) -> Vec<Part> {
     let gap = |p: &Pulse| !signal(p);
     let mut parts = Vec::new();
     let mut push = |part: Part| match (parts.last_mut(), part) {
@@ -64,23 +64,27 @@ pub fn sort(segment: &[Pulse], keep: usize) -> Vec<Part> {
         (_, part) => parts.push(part),
     };
     let keep = keep.min(segment.len());
+    let tail = segment.len() - tail.min(segment.len() - keep);
     if keep > 0 {
         push(Part::Signal(0..keep));
     }
     let mut i = keep;
-    while i < segment.len() {
+    while i < tail {
         let start = i;
         if gap(&segment[i]) {
-            while i < segment.len() && gap(&segment[i]) {
+            while i < tail && gap(&segment[i]) {
                 i += 1;
             }
             push(Part::Gap(start..i));
             continue;
         }
-        while i < segment.len() && !gap(&segment[i]) {
+        while i < tail && !gap(&segment[i]) {
             i += 1;
         }
         push(if block_shaped(&segment[start..i]) { Part::Signal(start..i) } else { Part::Gap(start..i) });
+    }
+    if tail < segment.len() {
+        push(Part::Signal(tail..segment.len()));
     }
     parts
 }
@@ -178,7 +182,7 @@ pub(crate) fn pilot_in_pieces(gap: &[Pulse]) -> bool {
 /// How far a pilot's pair may lie from the mean of its pairs: 15%, between a pilot's last pairs
 /// as it fades into a recording's end (seen to stray 10% to 20%) and a 1 bit's pair, 21% under a
 /// pilot pair.
-const PILOT_PACE: f64 = 0.15;
+pub(crate) const PILOT_PACE: f64 = 0.15;
 
 /// Whether behind `pilot`, a run of [`rom_pilot`] in `gap`, lies the signal of a block that did
 /// not read: at least a flag and a checksum of pairs the bit loop reads as bits, [`BYTE_PULSES`]

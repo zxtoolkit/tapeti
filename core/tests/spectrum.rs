@@ -227,7 +227,12 @@ fn sample_programs() -> Vec<Vec<u8>> {
     use tapeti_core::snapshot::{snapshot_to_blocks, LoaderOptions, Snapshot};
 
     let mut found = Vec::new();
-    for name in ["Tapeti demo.tzx", "Tapeti demo (variant).tzx"] {
+    for name in [
+        "Tapeti demo.tzx",
+        "Tapeti demo (variant).tzx",
+        "Tapeti demo (SpeedLock 2).tzx",
+        "Tapeti demo (SpeedLock 7).tzx",
+    ] {
         let bytes = std::fs::read(format!("tests/samples/{name}")).unwrap();
         found.extend(programs(&tapeti_core::parser::parse_tape(&bytes).unwrap().blocks));
     }

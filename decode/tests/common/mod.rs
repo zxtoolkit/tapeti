@@ -13,6 +13,7 @@
 pub mod bounds;
 pub mod degrade;
 pub mod rom;
+pub mod speedlock;
 
 use std::ops::{Range, RangeInclusive};
 use tapeti_core::types::{Block, Body};

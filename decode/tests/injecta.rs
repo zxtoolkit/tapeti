@@ -350,7 +350,7 @@ fn read_by(got: &Decoded, loader: By) -> (Vec<usize>, Vec<usize>) {
     let mut named = Vec::new();
     for f in &got.findings {
         match *f {
-            Finding::ReadBy { block, loader: l } if l == loader => read.push(block),
+            Finding::ReadBy { block, loader: l, .. } if l == loader => read.push(block),
             Finding::Loader { block, loader: l, .. } if l == loader => named.push(block),
             _ => {}
         }

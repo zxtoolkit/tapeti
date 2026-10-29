@@ -387,10 +387,26 @@ fn a_speedlock_group_decrypts_what_it_holds() {
     assert_eq!(crypt_preset_for("SpeedLock 3 block 2"), Some((xor, add)));
     assert_eq!(crypt_preset_for("speedlock 2"), Some((xor, add)));
     assert_eq!(crypt_preset_for("SpeedLock 7 block 1"), Some((CRYPT_PRESETS[1].1, CRYPT_PRESETS[1].2)));
-    // Version 1 does not encrypt, and a name with no version says nothing.
+    // The half versions read as Taper reads them: 2.5 as 3, 3.5 as 6.
+    assert_eq!(crypt_preset_for("SpeedLock 2.5 block 1"), Some((xor, add)));
+    assert_eq!(crypt_preset_for("SpeedLock 3.5 block 1"), Some((CRYPT_PRESETS[1].1, CRYPT_PRESETS[1].2)));
+    // Version 1 does not encrypt, and a name with no version, or one it does not know, says nothing.
     assert_eq!(crypt_preset_for("SpeedLock 1 block 1"), None);
+    assert_eq!(crypt_preset_for("SpeedLock 3x"), None);
     assert_eq!(crypt_preset_for("SpeedLock"), None);
     assert_eq!(crypt_preset_for("Side A"), None);
+    // Values a decoder read off the loader's bytes win over the version's, from the pure data
+    // block each names on; a suffix that reads otherwise leaves the version's.
+    use tapeti_core::bits::crypt_key_for;
+    assert_eq!(crypt_preset_for("SpeedLock 5 block 2 (XOR EE, ADD 11)"), Some((0xEE, 0x11)));
+    assert_eq!(crypt_preset_for("SpeedLock 1 block 1 (XOR 43, ADD 77)"), Some((0x43, 0x77)));
+    let keyed = "SpeedLock 7 block 2 (XOR C1, ADD 11; from 5: XOR 5A, ADD 11)";
+    assert_eq!(crypt_key_for(keyed, 1), Some((0xC1, 0x11)));
+    assert_eq!(crypt_key_for(keyed, 4), Some((0xC1, 0x11)));
+    assert_eq!(crypt_key_for(keyed, 5), Some((0x5A, 0x11)));
+    assert_eq!(crypt_key_for(keyed, 9), Some((0x5A, 0x11)));
+    assert_eq!(crypt_key_for("SpeedLock 7 block 2 (XOR C1 ADD 11)", 1), Some((0xC1, 0x11)));
+    assert_eq!(crypt_key_for("SpeedLock 7 block 2 (keyed)", 1), Some((0xC1, 0x11)));
 
     // A loading screen as the tape holds it: encrypted, inside the group.
     let screen = vec![0x38u8; 6912];
@@ -427,6 +443,22 @@ fn a_speedlock_group_decrypts_what_it_holds() {
         Block::new(Body::GroupEnd),
     ];
     assert_eq!(crypt_preset_at(&nested, 2), Some((xor, add)));
+    // Where the loader changed its values part way, each pure data block gets those for its place.
+    let rekeyed = vec![
+        Block::new(Body::GroupStart {
+            name: "SpeedLock 7 block 2 (XOR C1, ADD 11; from 3: XOR 5A, ADD 11)".into(),
+        }),
+        Block::new(Body::PureTone { pulse_len: 2168, count: 200 }),
+        pure(vec![1; 10]),
+        Block::new(Body::PulseSeq { pulses: vec![875; 42] }),
+        pure(vec![0x3E, 0x5A]),
+        Block::new(Body::PulseSeq { pulses: vec![875; 42] }),
+        pure(vec![2; 10]),
+        Block::new(Body::GroupEnd),
+    ];
+    assert_eq!(crypt_preset_at(&rekeyed, 2), Some((0xC1, 0x11)));
+    assert_eq!(crypt_preset_at(&rekeyed, 4), Some((0xC1, 0x11)));
+    assert_eq!(crypt_preset_at(&rekeyed, 6), Some((0x5A, 0x11)));
 }
 
 #[test]

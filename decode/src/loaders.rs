@@ -12,6 +12,8 @@
 //! ([`crate::proof::standard`]); a loader whose blocks end in the ROM's checksum, as Paul Owens'
 //! do, ranks by it as standard blocks do ([`Scheme::checksum`], `crate::combine`).
 
+pub mod speedlock;
+
 use crate::framing::{Scheme, ROM};
 use tapeti_core::types::Body;
 
@@ -33,11 +35,15 @@ pub enum Loader {
     Injectaload,
     /// The Excelerator Loader: Injectaload's routine with other border colours.
     Excelerator,
+    /// SpeedLock, whose blocks come behind a clicking train (versions 1 to 3) or a composite
+    /// lead-in and its tones (4 to 7), a marker in place of a flag byte, and may chain sub-blocks
+    /// behind mid-syncs; read by its own reader ([`speedlock`]).
+    SpeedLock,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 7] = [
+    pub const ALL: [Loader; 8] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -45,6 +51,7 @@ impl Loader {
         Loader::SearchLoader,
         Loader::Injectaload,
         Loader::Excelerator,
+        Loader::SpeedLock,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -58,10 +65,11 @@ impl Loader {
             Loader::SearchLoader => std::slice::from_ref(&SEARCH_LOADER),
             Loader::Injectaload => std::slice::from_ref(&INJECTALOAD),
             Loader::Excelerator => std::slice::from_ref(&EXCELERATOR),
+            Loader::SpeedLock => &speedlock::SCHEMES,
         }
     }
 
-    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's.
+    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's and SpeedLock's.
     pub fn scheme(self) -> &'static Scheme {
         &self.schemes()[0]
     }
@@ -76,6 +84,7 @@ impl Loader {
             Loader::SearchLoader => "search-loader",
             Loader::Injectaload => "injectaload",
             Loader::Excelerator => "excelerator",
+            Loader::SpeedLock => "speedlock",
         }
     }
 
@@ -94,6 +103,7 @@ impl Loader {
             Loader::SearchLoader => "Search Loader",
             Loader::Injectaload => "Injectaload loader",
             Loader::Excelerator => "The Excelerator Loader",
+            Loader::SpeedLock => "SpeedLock",
         }
     }
 
@@ -132,6 +142,13 @@ impl Loader {
                 "The Excelerator Loader's turbo blocks, Injectaload's at 3,006 and 1,503 Hz, read with its own \
                  loader's windows, a little wider. Recognised by the text its BASIC loader prints."
             }
+            Loader::SpeedLock => {
+                "SpeedLock's blocks behind a clicking train (versions 1 to 3) or a composite lead-in and its tones \
+                 (4 to 7), their bytes at 3,100 and 1,550 Hz or 2,450 and 1,225 Hz behind a marker, each block and \
+                 each sub-block chained behind a mid-sync read with its loader's windows and checked as the loader \
+                 checks it; written as Taper writes them, a group a block. Recognised by the text or code its BASIC \
+                 loader carries, or by the train itself, which nothing else writes."
+            }
         }
     }
 
@@ -150,9 +167,9 @@ impl Loader {
     /// The block a reading of `data` by this loader's `scheme` is written as: the ROM's a standard
     /// block, a turbo loader's a Turbo Speed block at the scheme's saver's timings, each to the whole
     /// T-state under it, with the pilot's pulses as counted and the bits of its last byte as read,
-    /// every bit as it plays, eight to a byte. The whole T-states are what the files other
-    /// decoders made carry: Alkatraz's 564.5 T is written 564, Paul Owens' 1,590.9 T 1,590,
-    /// Power-Load's 714.3, 426.8 and 853.7 T 714, 426 and 853.
+    /// every bit as it plays, eight to a byte. The whole T-states are the scheme's floored, not
+    /// rounded, as the files in circulation carry them: Alkatraz's 564.5 T is written 564, Paul
+    /// Owens' 1,590.9 T 1,590, Power-Load's 714.3, 426.8 and 853.7 T 714, 426 and 853.
     pub fn block_at(self, scheme: &Scheme, data: Vec<u8>, pilot_pulses: usize, used_bits: u8) -> Body {
         if self == Loader::Rom {
             return Body::Standard { pause: 0, data };
@@ -380,6 +397,13 @@ pub enum Signature {
     Injectaload,
     /// The texts Excelerator's two BASIC programs print, one each.
     Excelerator,
+    /// What SpeedLock's BASIC loaders carry: the two texts versions 1 and 2 print, or the code
+    /// version 7's opens with.
+    SpeedLock,
+    /// A SpeedLock train read whole in the signal, a clicking one or a composite lead-in and its
+    /// tones, with a check that holds behind it: what the loader's saver alone writes, in front of
+    /// blocks whose BASIC loader carries no text or code (`speedlock::part`).
+    SpeedLockTrain,
 }
 
 impl Signature {
@@ -392,6 +416,7 @@ impl Signature {
             Signature::SearchLoader => Loader::SearchLoader,
             Signature::Injectaload => Loader::Injectaload,
             Signature::Excelerator => Loader::Excelerator,
+            Signature::SpeedLock | Signature::SpeedLockTrain => Loader::SpeedLock,
         }
     }
 
@@ -399,6 +424,8 @@ impl Signature {
     pub fn title(self) -> &'static str {
         match self {
             Signature::Alkatraz2 => "Alkatraz 2 loader",
+            Signature::SpeedLock => "SpeedLock loader",
+            Signature::SpeedLockTrain => "SpeedLock train",
             other => other.loader().title(),
         }
     }
@@ -425,6 +452,16 @@ const TEXTS: [(&[u8], usize, Signature); 9] = [
     (b"The Excelerator System", 0x90, Signature::Excelerator),
 ];
 
+/// What SpeedLock's BASIC loaders carry, flag counted: the text SpeedLock 1's and 2's print, with
+/// a second text 0x1B behind its start (SpeedLock 2's program is 0x6EC bytes with the first at
+/// 0x6A; SpeedLock 1's carries it elsewhere, so it is looked for across a BASIC program's
+/// length, 0x1000), or SpeedLock 7's code, `DI` at 0x3C and `XOR A; OUT (FEh),A` at 0x49.
+const SPEEDLOCK_TEXTS: (&[u8], &[u8], usize, usize) =
+    (b"Protected by SPEEDLOCK", b"SPEEDLOCK Protection System", 0x1B, 0x1000);
+
+/// SpeedLock 7's code in its BASIC loader, each piece at its offset from the flag.
+const SPEEDLOCK_7_CODE: [(usize, &[u8]); 2] = [(0x3C, &[0xF3]), (0x49, &[0xAF, 0xD3, 0xFE])];
+
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
 ///
@@ -447,8 +484,9 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// code, near the program block's start (`TEXTS`); the same text inside a game's code, far into a
 /// long block, names nothing. A block two texts match is named by the first in the table.
 /// Alkatraz 2's loader prints none, and is named by the code its first line opens with
-/// (`ALKATRAZ_2_OPENING`), which nothing else carries. Timing cannot name a loader: SpeedLock 1
-/// and 2 load Alkatraz's bit timings through another loop.
+/// (`ALKATRAZ_2_OPENING`), which nothing else carries; SpeedLock's by two texts a fixed distance
+/// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`). Timing cannot name a
+/// loader: SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
         let head = &data[..data.len().min(within + text.len())];
@@ -456,6 +494,16 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     });
     if let Some(&(_, _, signature)) = printed {
         return Some(signature);
+    }
+    let (first, second, apart, within) = SPEEDLOCK_TEXTS;
+    let head = &data[..data.len().min(within + first.len())];
+    let speedlock = head
+        .windows(first.len())
+        .enumerate()
+        .any(|(i, w)| w == first && data.get(i + apart..).is_some_and(|d| d.starts_with(second)))
+        || SPEEDLOCK_7_CODE.iter().all(|(at, code)| data.get(*at..).is_some_and(|d| d.starts_with(code)));
+    if speedlock {
+        return Some(Signature::SpeedLock);
     }
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
@@ -498,7 +546,9 @@ impl Loaders {
             Loaders::Recognised => {
                 "Standard blocks, read as the Spectrum's ROM reads them; from a block that names a custom \
                  loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
-                 Power-Load, the Search Loader, Injectaload and Excelerator. What neither reads is kept as raw signal."
+                 Power-Load, the Search Loader, Injectaload, Excelerator and SpeedLock, whose clicking train or \
+                 composite lead-in names it where its BASIC loader does not. What neither reads is kept as raw \
+                 signal."
                     .into()
             }
             Loaders::Only(Loader::Rom) => {

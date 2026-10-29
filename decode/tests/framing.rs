@@ -382,21 +382,21 @@ fn a_burst_is_kept_only_block_shaped() {
         |p: &[Pulse]| vec![Part::Gap(0..1), Part::Signal(1..p.len() - 1), Part::Gap(p.len() - 1..p.len())];
     // A tone with nothing behind it is an orphan, which no loader loads.
     let p = tone_then(&[]);
-    assert_eq!(sort(&p, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0), gap(&p));
     // With TONE_RUN faster pulses behind it, it has a payload; with one fewer, it has none.
     let p = tone_then(&n(1710, TONE_RUN));
-    assert_eq!(sort(&p, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0), kept(&p));
     let p = tone_then(&n(1710, TONE_RUN - 1));
-    assert_eq!(sort(&p, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0), gap(&p));
     // Behind a pair that ends the tone, pulses under nine tenths of it (1,951 T) are a payload, and
     // pulses over it a second tone.
     let p = tone_then(&[[1200, 1200].as_slice(), &n(1900, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0), kept(&p));
     let p = tone_then(&[[1200, 1200].as_slice(), &n(2000, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0), gap(&p));
     // A tone is within ±10%: the ROM's pilot does not run on into its 1 bits.
     let p = tone_then(&[n(1710, TONE_RUN), n(2168, TONE_RUN), n(855, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0), kept(&p));
 }
 
 #[test]
@@ -406,12 +406,15 @@ fn quiet_pulses_and_long_ones_are_gaps_and_kept_pulses_are_signal() {
     for q in &mut p[195..201] {
         q.quiet = true;
     }
-    assert_eq!(sort(&p, 0), vec![Part::Gap(0..p.len())]);
-    // What the caller keeps is signal whatever it is.
-    assert_eq!(sort(&p, 3), vec![Part::Signal(0..3), Part::Gap(3..p.len())]);
+    assert_eq!(sort(&p, 0, 0), vec![Part::Gap(0..p.len())]);
+    // What the caller keeps, at the front or the end, is signal whatever it is.
+    assert_eq!(sort(&p, 3, 0), vec![Part::Signal(0..3), Part::Gap(3..p.len())]);
+    let n = p.len();
+    assert_eq!(sort(&p, 0, 5), vec![Part::Gap(0..n - 5), Part::Signal(n - 5..n)]);
+    assert_eq!(sort(&p, 3, n), vec![Part::Signal(0..n)]);
     // Past 65,535 T a pulse is a gap even inside a burst.
     let p = pulses(&[[2168; 100].as_slice(), &[65536], &[2168; 100]].concat());
-    assert_eq!(sort(&p, 0), vec![Part::Gap(0..p.len())]);
+    assert_eq!(sort(&p, 0, 0), vec![Part::Gap(0..p.len())]);
 }
 
 #[test]

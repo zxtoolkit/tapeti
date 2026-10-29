@@ -6,7 +6,7 @@
 //!
 //! Uses the preceding header when there is one, otherwise heuristics on the bytes.
 
-use crate::bits::{crypt_preset_for, decrypt_bytes};
+use crate::bits::{crypt_key_for, decrypt_bytes};
 use crate::describe::{decode_header, HeaderInfo};
 use crate::programs::group_ranges;
 use crate::types::{Block, Body};
@@ -294,7 +294,9 @@ pub fn detect_content(blocks: &[Block], index: usize) -> ContentInfo {
 /// Only Pure Data blocks, as TAPER's own auto-decrypt has it: a protected tape's
 /// encrypted payload is the pure data, while the loader's own header and BASIC
 /// travel in ordinary blocks that decrypting would only spoil. The innermost
-/// enclosing group decides, so a SpeedLock group inside a named one still counts.
+/// enclosing group decides, so a SpeedLock group inside a named one still counts,
+/// and the values are those for the block's place among the group's pure data
+/// ([`crypt_key_for`]), since a loader may change them part way.
 pub fn crypt_preset_at(blocks: &[Block], index: usize) -> Option<(u8, u8)> {
     if !matches!(blocks.get(index)?.body, Body::PureData { .. }) {
         return None;
@@ -305,7 +307,13 @@ pub fn crypt_preset_at(blocks: &[Block], index: usize) -> Option<(u8, u8)> {
         .collect();
     around.sort_by_key(|(s, _)| core::cmp::Reverse(*s));
     around.iter().find_map(|(s, _)| match &blocks[*s as usize].body {
-        Body::GroupStart { name } => crypt_preset_for(name),
+        Body::GroupStart { name } => {
+            let nth = blocks[*s as usize + 1..=index]
+                .iter()
+                .filter(|b| matches!(b.body, Body::PureData { .. }))
+                .count();
+            crypt_key_for(name, nth)
+        }
         _ => None,
     })
 }

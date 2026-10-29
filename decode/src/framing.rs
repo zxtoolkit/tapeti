@@ -1078,10 +1078,10 @@ impl<'a> Bits<'a> {
 }
 
 /// Bytes read from pulses.
-struct Read {
-    bytes: Vec<u8>,
+pub(crate) struct Read {
+    pub(crate) bytes: Vec<u8>,
     /// The pulse after the last whole byte.
-    end: usize,
+    pub(crate) end: usize,
     /// Whether the bits ran out before the bytes asked for were read.
     short: bool,
     /// Whether the bits stopped at the end of a byte.
@@ -1092,13 +1092,13 @@ struct Read {
     stray_zero: bool,
     /// The 1 to 7 bits read past the last whole byte: as a byte from its top bit, filled with
     /// 0s, how many bits there are, and the pulse after them.
-    remainder: Option<(u8, u8, usize)>,
+    pub(crate) remainder: Option<(u8, u8, usize)>,
     /// The pairs read whose halves differ as no saver writes a bit's ([`Scheme::asymmetric_halves`]).
-    asymmetric: usize,
+    pub(crate) asymmetric: usize,
     /// Whether a bit reads otherwise at the speed of the bits before it ([`Bits::bits_split`]).
     departs: bool,
     /// Whether the bytes were read at the speed of the bits before each pair ([`read_bytes`]).
-    drag: bool,
+    pub(crate) drag: bool,
     /// The last [`SPEED_BITS`] whole bits read and how many were taken, and the block's pairs
     /// against the saver's timing, as `Bits` keeps them: the speed the block ended at.
     pace: Pace,
@@ -1118,6 +1118,42 @@ const HEADER_LEN: usize = proof::HEADER_LEN;
 
 /// The half-waves of a byte: eight bits of two each.
 pub(crate) const BYTE_PULSES: usize = 16;
+
+/// Bytes from pulse `at` on by `scheme`, at the speed `pilot_half` measures, until the bit loop
+/// stops ([`Bits::pair`]) or, with `until`, until the next pair would start there: for a reader
+/// whose lock is its own and whose block ends where something else says.
+///
+/// The pulses from `until` on are out of sight, so the loop stops there as it does where a
+/// recording ends.
+pub(crate) fn read_from(
+    pulses: &[Pulse],
+    at: usize,
+    until: Option<usize>,
+    pilot_half: f64,
+    scheme: &Scheme,
+) -> Read {
+    let pulses = until.map_or(pulses, |u| &pulses[..u.min(pulses.len())]);
+    read_bytes(pulses, Start::At(at), None, pilot_half, scheme)
+}
+
+/// `n` bits from pulse `at` on, each a pair read by `scheme`'s bit loop as a bit inside a byte
+/// at the speed `pilot_half` measures, and the pulse after them; `None` where the loop stops
+/// first.
+pub(crate) fn read_bits(
+    pulses: &[Pulse],
+    at: usize,
+    n: usize,
+    pilot_half: f64,
+    scheme: &Scheme,
+) -> Option<(Vec<bool>, usize)> {
+    let mut bits = Bits::new(pulses, at, pilot_half, scheme);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pair = bits.pair(1, false)?;
+        out.push(bits.whole(pair));
+    }
+    Some((out, bits.at))
+}
 
 /// Bytes from `start` until the bit loop stops ([`Bits::pair`]) or `expected` bytes are read.
 ///
