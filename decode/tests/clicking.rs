@@ -4,9 +4,11 @@
 //! SpeedLock's clicking reader (`loaders::speedlock`): synthetic tapes in the form Taper writes
 //! SpeedLock 1 to 3's parts, decoded whole under the signature their BASIC loader carries, under
 //! the train alone and under the loader named; the marker at each width with the block's check
-//! deciding; the train's end on a damaged recording; and the two traps, a ROM block whose 1 bits
-//! run as pilot and tone runs in front of a ROM block, which must read no part, as must every
-//! sample tape with no SpeedLock; and a recording of a SpeedLock 2 tape, and what wears it out.
+//! deciding, and the train where it holds at two; one check over a part's blocks of data; false
+//! starts in front of a train; the train's end on a damaged recording; and the two traps, a ROM
+//! block whose 1 bits run as pilot and tone runs in front of a ROM block, which must read no part,
+//! as must every sample tape with no SpeedLock; and a recording of a SpeedLock 2 tape, and what
+//! wears it out.
 
 mod common;
 
@@ -305,6 +307,117 @@ fn the_marker_reads_whole_at_each_width_and_the_block_s_check_decides_between_th
     }
 }
 
+#[test]
+fn a_marker_reads_where_a_loader_compares_it_and_not_one_bit_off() {
+    // `78h`, `7Ah` and `7Bh` at 7 bits and `CBh` at 8, each a release's loader's compare, read.
+    let body = with_parity(&payload(4, 400));
+    for m in [
+        Marker { seed: 0x02, value: 0x78 },
+        Marker { seed: 0x02, value: 0x7A },
+        Marker { seed: 0x02, value: 0x7B },
+        Marker { seed: 0x01, value: 0xCB },
+    ] {
+        let tape = part(&group_name(1, 1), m, &[(body.clone(), 8, 1000)]);
+        let got = decode(&tape, Loaders::Only(By::SpeedLock));
+        same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{m:?}: {e}"));
+        assert_eq!(read_by(&got).0, [(8, Some(true))], "{m:?}");
+    }
+    // `3Dh` at 6 bits is `1Dh` behind one 1 bit more, which the loader that compares `1Dh` reads as
+    // `1Eh` and resets on. Its bits with the first data bit read as `7Ah` or `7Bh`, framing the
+    // bytes a bit late.
+    let late = |data: &[u8]| data.windows(2).fold(0u8, |x, w| x ^ (w[0] << 1 | w[1] >> 7));
+    let body = (5..).map(|seed| with_parity(&payload(seed, 400))).find(|d| late(d) != 0).unwrap();
+    let tape = part(&group_name(1, 1), Marker { seed: 0x04, value: 0x3D }, &[(body, 8, 1000)]);
+    let got = decode(&tape, Loaders::Recognised);
+    assert!(read_by(&got).0.is_empty(), "{:?}", got.blocks);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(read_by(&got).0, [(8, Some(false))], "{:?}", got.blocks);
+}
+
+/// A part as `part` writes one, behind a train of bursts of `counts` halves.
+fn part_behind(counts: &[u16], m: Marker, chunks: &[(Vec<u8>, u8, u16)]) -> Vec<Block> {
+    let mut out = part(&group_name(1, 1), m, chunks);
+    out.splice(1..1 + 2 * 3, train(counts));
+    out
+}
+
+#[test]
+fn the_train_says_which_marker_where_the_check_holds_at_two_widths() {
+    // A loader that times every burst by one count compares a marker of 7 bits, one that walks a
+    // table of counts one of 6. `1110100` opens with `111010`, so each marker also reads whole at the
+    // other's width: the 7-bit one at 6 bits, the 6-bit one at 7 where the first data bit is 0.
+    let early = |d: &[u8]| {
+        let mut x = d[0] >> 1;
+        for w in d.windows(2) {
+            x ^= w[0] << 7 | w[1] >> 1;
+        }
+        x
+    };
+    let late = |d: &[u8]| d.windows(2).fold(0u8, |x, w| x ^ (w[0] << 1 | w[1] >> 7));
+    let body = |seed_from: u64, holds: &dyn Fn(&[u8]) -> bool| {
+        (seed_from..)
+            .map(|seed| {
+                let mut b = payload(seed, 300);
+                b[0] &= 0x7F;
+                with_parity(&b)
+            })
+            .find(|d| holds(d))
+            .unwrap()
+    };
+    let seven = body(10, &|d| early(d) == 0);
+    let six = body(10, &|d| late(d) == 0);
+    for (counts, m, data) in
+        [(&[244u16; 4][..], MARKERS[2], seven), (&[228, 218, 216, 220][..], MARKERS[1], six)]
+    {
+        let tape = part_behind(counts, m, &[(data, 8, 1000)]);
+        let got = decode(&tape, Loaders::Only(By::SpeedLock));
+        // The bursts of one count are written as a loop: the marker and the bytes are what count.
+        let marker_and_data = |blocks: &[Block]| {
+            let k = blocks.iter().position(|b| matches!(b.body, Body::PureData { .. })).unwrap();
+            (blocks[k - 1].body.clone(), data_of(blocks))
+        };
+        assert_eq!(marker_and_data(&got.blocks), marker_and_data(&tape), "{m:?}");
+        assert_eq!(read_by(&got).0.iter().map(|r| r.1).collect::<Vec<_>>(), [Some(true)], "{m:?}");
+    }
+}
+
+#[test]
+fn a_part_s_check_is_one_parity_over_all_its_blocks_of_data() {
+    // A release whose sub-blocks carry no parity of their own: the loader keeps one over the whole
+    // chain, and every block of data is checked by it, as one with a parity byte each is.
+    let mut chain: Vec<Vec<u8>> = (0..3).map(|k| payload(20 + k, [700, 300, 200][k as usize])).collect();
+    let parity = chain.iter().flatten().fold(0u8, |x, &b| x ^ b);
+    chain[2].push(parity);
+    assert!(chain[..2].iter().all(|c| c.iter().fold(0u8, |x, &b| x ^ b) != 0));
+    let chunks: Vec<(Vec<u8>, u8, u16)> =
+        chain.iter().enumerate().map(|(k, c)| (c.clone(), 8, if k == 2 { 1000 } else { 0 })).collect();
+    let tape: Vec<Block> = [basic(true), part(&group_name(2, 1), USUAL, &chunks)].concat();
+    let got = decode(&tape, Loaders::Recognised);
+    same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap();
+    assert_eq!(read_by(&got).0.iter().map(|r| r.1).collect::<Vec<_>>(), [Some(true); 3]);
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+}
+
+#[test]
+fn false_starts_in_front_of_a_train_stay_signal() {
+    // Bursts each behind an end pair, the next burst straight behind it: at each end pair the
+    // loader reads a marker, runs out on the burst behind and searches again. They stay raw signal
+    // in front of the part rather than playing as a pause.
+    let mut tape = part(&group_name(1, 1), USUAL, &[(block(1, 300), 8, 1000)]);
+    let starts: Vec<Block> = [232u16, 232, 232].iter().flat_map(|&c| [tone(c), seq(&[3153, 3153])]).collect();
+    tape.splice(1..1, starts);
+    let got = decode(&[basic(true), tape].concat(), Loaders::Recognised);
+    assert_eq!(read_by(&got).0.iter().map(|r| r.1).collect::<Vec<_>>(), [Some(true)], "{:?}", got.findings);
+    let raw = got.blocks.iter().position(|b| matches!(b.body, Body::Csw { .. }));
+    let group = got.blocks.iter().position(|b| matches!(b.body, Body::GroupStart { .. }));
+    assert!(raw.is_some_and(|r| Some(r + 1) == group), "{:?}", got.blocks);
+    assert!(
+        !got.findings.iter().any(|f| matches!(f, Finding::Collapsed { pilot: true, .. })),
+        "{:?}",
+        got.findings
+    );
+}
+
 // ---- SpeedLock 2 --------------------------------------------------------------------------
 
 /// A SpeedLock 2 tape: the bootstrap, then a block of a loading screen and two sub-blocks
@@ -356,21 +469,8 @@ fn the_sample_tape_decodes_back_whole() {
 fn a_train_whose_bursts_repeat_is_written_in_a_loop() {
     // Seven bursts, 212 and 220 halves turn about: the first outside the loop, three cycles of
     // the two behind their clicks inside it.
-    let mut tape = vec![Block::new(Body::GroupStart { name: group_name(1, 1) })];
-    tape.extend(train(&[212, 220, 212, 220, 212, 220, 212]));
-    tape.extend([marker(USUAL), pure_data(block(1, 100), 8, 1000), Block::new(Body::GroupEnd)]);
+    let (tape, want) = seven_bursts();
     let got = decode(&tape, Loaders::Only(By::SpeedLock));
-    let want = [
-        Block::new(Body::GroupStart { name: group_name(1, 1) }),
-        tone(212),
-        Block::new(Body::LoopStart { count: 3 }),
-        seq(&[715, 715]),
-        tone(220),
-        seq(&[715, 715]),
-        tone(212),
-        Block::new(Body::LoopEnd),
-        seq(&[3153, 3153]),
-    ];
     assert_eq!(&got.blocks[..want.len()], &want[..]);
     assert_eq!(data_of(&got.blocks), data_of(&tape));
 }
@@ -409,6 +509,91 @@ fn a_closing_pair_measuring_click_length_is_the_end_behind_two_bursts_and_no_tra
 }
 
 #[test]
+fn a_click_pair_of_590_t_is_a_click_as_the_loop_sees_both_its_edges_at_every_phase() {
+    // The first click's halves shortened to 295 T: the loop's first read for the pair comes 518
+    // to 571 T behind the burst's last edge, before the second edge at 590 T, so it is a click:
+    // the train holds all three bursts, the click written as every click is.
+    let tape = part(&group_name(1, 1), USUAL, &[(block(1, 300), 8, 1000)]);
+    let got = decode_on(&moved(&tape, 715, &[-420, -420]), Loaders::Only(By::SpeedLock));
+    let want =
+        [Block::new(Body::GroupStart { name: group_name(1, 1) }), tone(212), seq(&[715, 715]), tone(220)];
+    assert_eq!(&got.blocks[..want.len()], &want[..], "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&tape));
+}
+
+/// A part whose train is seven bursts, 212 and 220 halves turn about, and what a decode writes
+/// of its train.
+fn seven_bursts() -> (Vec<Block>, [Block; 9]) {
+    let mut tape = vec![Block::new(Body::GroupStart { name: group_name(1, 1) })];
+    tape.extend(train(&[212, 220, 212, 220, 212, 220, 212]));
+    tape.extend([marker(USUAL), pure_data(block(1, 100), 8, 1000), Block::new(Body::GroupEnd)]);
+    let want = [
+        Block::new(Body::GroupStart { name: group_name(1, 1) }),
+        tone(212),
+        Block::new(Body::LoopStart { count: 3 }),
+        seq(&[715, 715]),
+        tone(220),
+        seq(&[715, 715]),
+        tone(212),
+        Block::new(Body::LoopEnd),
+        seq(&[3153, 3153]),
+    ];
+    (tape, want)
+}
+
+#[test]
+fn a_train_holds_every_click_where_the_pilot_pair_in_front_shortens_and_the_half_behind_lengthens() {
+    // As a tape's low-frequency loss leaves them: the pilot pair in front of each click 650 T
+    // short (15%, its second half under the pace), the click's second half 320 T long, and the
+    // pilot half behind 340 T long (over the pace). The burst loop counts every one of them.
+    let (tape, want) = seven_bursts();
+    let mut l = lengths(&of_blocks(&tape).unwrap());
+    for k in 2..l.len() - 3 {
+        if l[k] == 715 && l[k + 1] == 715 && l[k - 1] == 2168 {
+            l[k - 2] -= 300;
+            l[k - 1] -= 350;
+            l[k + 1] += 320;
+            l[k + 2] += 340;
+        }
+    }
+    let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(&got.blocks[..want.len()], &want[..], "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&tape));
+}
+
+#[test]
+fn a_train_holds_every_click_where_its_first_half_lengthens_and_its_second_shortens() {
+    // The other shape the loss leaves: each click's first half 380 T long, past what the burst
+    // loop counts as too short, and its second 220 T short.
+    let (tape, want) = seven_bursts();
+    let mut l = lengths(&of_blocks(&tape).unwrap());
+    for k in 1..l.len() - 1 {
+        if l[k] == 715 && l[k + 1] == 715 && l[k - 1] == 2168 {
+            l[k] += 380;
+            l[k + 1] -= 220;
+        }
+    }
+    let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(&got.blocks[..want.len()], &want[..], "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&tape));
+}
+
+#[test]
+fn a_train_whose_pilot_has_one_kind_of_edge_late_reads_whole() {
+    // Every pilot half 330 T long and short in turn, 15% either way: each pair holds its sum.
+    let (tape, want) = seven_bursts();
+    let mut l = lengths(&of_blocks(&tape).unwrap());
+    let mut late = true;
+    for x in l.iter_mut().filter(|x| **x == 2168) {
+        *x = if late { 2498 } else { 1838 };
+        late = !late;
+    }
+    let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(&got.blocks[..want.len()], &want[..], "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&tape));
+}
+
+#[test]
 fn an_edge_moved_into_the_end_pair_leaves_the_bytes_as_written() {
     // The last pilot half lengthened and the end's first half shortened by the same edge, then
     // the second a little short and the marker's first half with it: the block read one bit
@@ -425,6 +610,144 @@ fn an_edge_moved_into_the_end_pair_leaves_the_bytes_as_written() {
         assert_eq!(data_of(&got.blocks), data_of(&tape), "moved by {by:?}: {:?}", got.findings);
         assert_eq!(read_by(&got).0, [(8, Some(true))], "moved by {by:?}");
     }
+}
+
+/// The pulses of `tape` with a lobe lost in its first block of data: three half-waves merged into
+/// one where a 0 bit meets a 1, the 1's second half and the 0 bit behind it where `behind`, else
+/// the 0 bit and the 1's first half behind it.
+fn lobe_lost(tape: &[Block], behind: bool) -> Vec<tapeti_decode::pulses::Pulse> {
+    let mut l = lengths(&of_blocks(tape).unwrap());
+    // The data begin behind the end pair and the marker's twelve halves.
+    let data = l.iter().position(|&x| x == 3153).expect("the end pair") + 2 + 12;
+    let want: [u64; 4] = if behind { [1129, 1129, 564, 564] } else { [564, 564, 1129, 1129] };
+    // Some way into the block, on a bit boundary.
+    let k = (data + 400..l.len() - 4).step_by(2).find(|&k| l[k..k + 4] == want).expect("such bits");
+    let at = if behind { k + 1 } else { k };
+    let merged = l[at] + l[at + 1] + l[at + 2];
+    l.splice(at..at + 3, [merged]);
+    pulses(&l)
+}
+
+#[test]
+fn a_0_bit_merged_by_a_lost_lobe_into_the_1_beside_it_is_read_split_where_the_check_then_holds() {
+    let tape = part(&group_name(1, 1), USUAL, &[(block(3, 300), 8, 1000)]);
+    for behind in [true, false] {
+        let got = decode_on(&lobe_lost(&tape, behind), Loaders::Only(By::SpeedLock));
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {behind}: {:?}", got.findings);
+        assert_eq!(read_by(&got).0, [(8, Some(true))], "behind {behind}");
+        assert!(got.findings.contains(&Finding::LostLobe { block: 8 }), "{:?}", got.findings);
+    }
+}
+
+#[test]
+fn every_half_too_long_for_one_is_read_split_at_once_where_more_lobes_are_lost_than_are_tried_alone() {
+    // Five lobes lost in one part, more than are tried one at a time, each merging a 0 bit into
+    // the half of the 1 beside it, behind it and in front by turns. Each merged half comes out 15%
+    // short, as a recording that runs short over the gap leaves it.
+    let tape = part(&group_name(1, 1), USUAL, &[(block(3, 600), 8, 1000)]);
+    let mut l = lengths(&of_blocks(&tape).unwrap());
+    let data = l.iter().position(|&x| x == 3153).expect("the end pair") + 2 + 12;
+    for n in 0..5 {
+        let behind = n % 2 == 0;
+        let want: [u64; 4] = if behind { [1129, 1129, 564, 564] } else { [564, 564, 1129, 1129] };
+        // Some way apart, each on a bit boundary: a merge takes two halves, which keeps them so.
+        let from = data + 400 + 1800 * n;
+        let k = (from..l.len() - 4).step_by(2).find(|&k| l[k..k + 4] == want).expect("such bits");
+        let at = if behind { k + 1 } else { k };
+        let merged = (l[at] + l[at + 1] + l[at + 2]) * 85 / 100;
+        l.splice(at..at + 3, [merged]);
+    }
+    let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), data_of(&tape), "{:?}", got.findings);
+    assert_eq!(read_by(&got).0, [(8, Some(true))]);
+    assert!(got.findings.contains(&Finding::LostLobe { block: 8 }), "{:?}", got.findings);
+}
+
+#[test]
+fn a_pair_the_data_loop_reads_as_a_1_past_the_saved_1_is_one() {
+    // A 1 bit's pair stretched to 3,600 T, as a dropout does: the loop reads a 1 there, since it
+    // runs out only past 3,801 T, and the block on behind it.
+    let tape = part(&group_name(1, 1), USUAL, &[(block(3, 300), 8, 1000)]);
+    let mut l = lengths(&of_blocks(&tape).unwrap());
+    let at = l.iter().position(|&x| x == 3153).expect("the end pair") + 2 + 2 * USUAL.width() as usize;
+    let one = (at + 200..).step_by(2).find(|&i| l[i] == 1129 && l[i + 1] == 1129).expect("a 1 bit");
+    l[one..one + 2].copy_from_slice(&[1800, 1800]);
+    let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), data_of(&tape), "{:?}", got.findings);
+    assert_eq!(read_by(&got).0, [(8, Some(true))]);
+}
+
+#[test]
+fn a_part_s_end_is_framed_behind_the_count_the_part_in_front_was_read_at() {
+    // Two parts of one program behind one-count trains of 220 halves. The second's marker as
+    // written is no loader's, but framed one half early, behind a last burst of 219 halves, its
+    // pairs read `74h`.
+    let one_count = MARKERS[2];
+    let off: [u16; 13] = [564, 1129, 1129, 1129, 1129, 564, 564, 1129, 1129, 564, 564, 564, 564];
+    let mut bytes = payload(4, 300);
+    bytes[0] = 0xFF;
+    let mut second = vec![Block::new(Body::GroupStart { name: group_name(1, 2) })];
+    second.extend(train(&[220, 220, 220]));
+    second.extend([seq(&off), pure_data(with_parity(&bytes), 8, 1000), Block::new(Body::GroupEnd)]);
+    let first = part_behind(&[220, 220, 220], one_count, &[(block(3, 200), 8, 1500)]);
+    let tape = [first.clone(), second].concat();
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(groups(&got.blocks), groups(&first), "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&first));
+    // Alone, with no part in front to give the count, the framing one half early is read.
+    let alone = decode(&tape[first.len()..], Loaders::Only(By::SpeedLock));
+    assert_eq!(groups(&alone.blocks).len(), 1, "{:?}", alone.findings);
+    assert_eq!(read_by(&alone).0.len(), 1);
+}
+
+#[test]
+fn a_part_s_marker_is_the_one_the_part_in_front_was_read_with() {
+    // Two parts of one program behind trains of a table's counts, both behind `1Dh` at 5 bits. The
+    // second's bytes open with a 0 bit, so `111010`, `3Ah` at 6, reads whole there too, the bytes a
+    // bit late, and its check fails at both widths, as a part through lost lobes does.
+    let counts = [228u16, 218, 216, 220];
+    let five = MARKERS[0];
+    let late = |d: &[u8]| d.windows(2).fold(0u8, |x, w| x ^ (w[0] << 1 | w[1] >> 7));
+    let failing = (30..)
+        .map(|seed| {
+            let mut b = payload(seed, 300);
+            b[0] &= 0x7F;
+            b
+        })
+        .find(|d| d.iter().fold(0u8, |x, &b| x ^ b) != 0 && late(d) != 0)
+        .unwrap();
+    let mut first_bytes = block(3, 200);
+    first_bytes[0] = 0xFF;
+    let first_bytes = with_parity(&first_bytes[..199]);
+    let first = part_behind(&counts, five, &[(first_bytes, 8, 1500)]);
+    let second = part_behind(&counts, five, &[(failing, 8, 1000)]);
+    let tape = [first, second.clone()].concat();
+    let markers = |blocks: &[Block]| -> Vec<Body> {
+        (1..blocks.len())
+            .filter(|&k| matches!(blocks[k].body, Body::PureData { .. }))
+            .map(|k| blocks[k - 1].body.clone())
+            .collect()
+    };
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(markers(&got.blocks), markers(&tape), "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks), data_of(&tape));
+    // Alone, with no part in front to give the marker, the train's order reads 6 bits.
+    let alone = decode(&second, Loaders::Only(By::SpeedLock));
+    assert_eq!(markers(&alone.blocks), [marker(USUAL).body], "{:?}", alone.findings);
+}
+
+#[test]
+fn a_part_behind_a_last_burst_of_an_odd_count_is_read_and_proves_nothing() {
+    // No loader's count is odd: a last burst of 211 halves is a burst that lost one, or an end
+    // pair framed a half off, under which a check over bytes a bit off holds half the time. The
+    // part is still read, every byte, and its check is said to fail.
+    let tape = part_behind(&[212, 220, 211], USUAL, &[(block(3, 300), 8, 1000)]);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), data_of(&tape), "{:?}", got.findings);
+    assert_eq!(read_by(&got).0, [(8, Some(false))], "{:?}", got.findings);
+    // At an even count it proves itself.
+    let tape = part_behind(&[212, 220, 212], USUAL, &[(block(3, 300), 8, 1000)]);
+    assert_eq!(read_by(&decode(&tape, Loaders::Only(By::SpeedLock))).0, [(8, Some(true))]);
 }
 
 // ---- the traps ----------------------------------------------------------------------------

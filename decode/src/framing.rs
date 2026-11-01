@@ -580,7 +580,7 @@ fn block_from(
         merged_sync,
         sync,
         short_leader: false,
-        asymmetric,
+        asymmetric: asymmetric.len(),
         drag,
     })
 }
@@ -780,8 +780,9 @@ struct Bits<'a> {
     pilot_half: f64,
     speed: Speed,
     /// The pairs read so far whose halves differ as no saver writes a bit's
-    /// ([`Scheme::asymmetric_halves`]).
-    asymmetric: usize,
+    /// ([`Scheme::asymmetric_halves`]), each by its longer half's first pulse and whether that half
+    /// is the pair's first.
+    asymmetric: Vec<(usize, bool)>,
     /// Whether each bit is read at the speed of the bits before it rather than the pilot's
     /// ([`Bits::one`]).
     at_bits: bool,
@@ -821,7 +822,7 @@ impl<'a> Bits<'a> {
             at,
             pilot_half,
             speed,
-            asymmetric: 0,
+            asymmetric: Vec::new(),
             at_bits: false,
             window: [0.0; SPEED_BITS],
             taken: 0,
@@ -834,14 +835,14 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// The pair of halves `a` and `b`, counted where they differ as no saver writes a bit's
-    /// ([`Scheme::asymmetric_halves`]) and the longer one is longer than a 1 bit's: a pair the ROM reads as
-    /// a 0 with one half all but gone, 59 and 1,651 T, parts as far without being a merge.
-    fn cell(&mut self, a: f64, b: f64) -> f64 {
+    /// The pair of halves `a` and `b`, from pulses `at`, kept where they differ as no saver writes a
+    /// bit's ([`Scheme::asymmetric_halves`]) and the longer one is longer than a 1 bit's: a pair the ROM
+    /// reads as a 0 with one half all but gone, 59 and 1,651 T, parts as far without being a merge.
+    fn cell(&mut self, a: f64, b: f64, at: [usize; 2]) -> f64 {
         if (a - b).abs() > self.speed.of(self.scheme.asymmetric_halves())
             && a.max(b) > self.speed.of(self.scheme.one)
         {
-            self.asymmetric += 1;
+            self.asymmetric.push(if a > b { (at[0], true) } else { (at[1], false) });
             self.disturbed = true;
         }
         a + b
@@ -933,8 +934,9 @@ impl<'a> Bits<'a> {
             self.ended = true;
             return Some(2.0 * a);
         }
+        let second = self.at;
         match first.zip(self.half(timeout)) {
-            Some((a, b)) if a + b <= timeout => Some(self.cell(a, b)),
+            Some((a, b)) if a + b <= timeout => Some(self.cell(a, b, [start, second])),
             _ => {
                 self.at = start;
                 None
@@ -1017,7 +1019,7 @@ impl<'a> Bits<'a> {
         {
             let at = self.at;
             if let Some(pair) =
-                self.half(timeout).filter(|&h| first + h <= timeout).map(|h| self.cell(first, h))
+                self.half(timeout).filter(|&h| first + h <= timeout).map(|h| self.cell(first, h, [start, at]))
             {
                 let closed = pair > self.threshold()
                     && pair <= self.speed.of(CLOSED_ZERO_MOST)
@@ -1110,8 +1112,9 @@ pub(crate) struct Read {
     /// The 1 to 7 bits read past the last whole byte: as a byte from its top bit, filled with
     /// 0s, how many bits there are, and the pulse after them.
     pub(crate) remainder: Option<(u8, u8, usize)>,
-    /// The pairs read whose halves differ as no saver writes a bit's ([`Scheme::asymmetric_halves`]).
-    pub(crate) asymmetric: usize,
+    /// The pairs read whose halves differ as no saver writes a bit's ([`Scheme::asymmetric_halves`]),
+    /// each by its longer half's first pulse and whether that half is the pair's first.
+    pub(crate) asymmetric: Vec<(usize, bool)>,
     /// Whether a bit reads otherwise at the speed of the bits before it ([`Bits::bits_split`]).
     departs: bool,
     /// Whether the bytes were read at the speed of the bits before each pair ([`read_bytes`]).
@@ -1251,7 +1254,7 @@ fn read_gated(
             gate: expected,
             stray_zero: false,
             remainder: None,
-            asymmetric: 0,
+            asymmetric: Vec::new(),
             departs: false,
             drag: false,
             pace: ([0.0; SPEED_BITS], 0, [0.0; 2]),
@@ -1301,7 +1304,7 @@ fn read_gated(
     // ([`Bits::final_bit`]). A byte that is no stray zero is not the header's: what the probe
     // read of it, the speed window above all (`pace`, which [`bits_end`] reads on from), is
     // put back as the 19 bytes left it.
-    let (mut stray_zero, mut asymmetric) = (false, bits.asymmetric);
+    let (mut stray_zero, mut asymmetric) = (false, bits.asymmetric.clone());
     if gate == Some(HEADER_LEN) && proof::asks(&bytes).is_some() {
         let kept = (bits.window, bits.taken, bits.read, bits.departs, bits.at, bits.ended);
         let mut extra = 0u8;
@@ -1313,7 +1316,7 @@ fn read_gated(
         if got && extra == 0x00 {
             end = bits.at;
             stray_zero = true;
-            asymmetric = bits.asymmetric;
+            asymmetric = bits.asymmetric.clone();
         } else {
             (bits.window, bits.taken, bits.read, bits.departs, bits.at, bits.ended) = kept;
         }

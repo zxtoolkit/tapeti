@@ -355,17 +355,21 @@ fn a_table_that_lies_about_a_length_is_not_believed_and_the_signal_decides() {
 
 #[test]
 fn a_speedlock_5_part_is_named_with_the_key_its_own_bytes_give() {
-    // One tone in front of Block 2, stopping and starting, names the slow part 5; the key is read
-    // off Block 1 under either of SpeedLock 5's keys, and the core's preset follows it.
-    let stage: Vec<Block> = (0..10).flat_map(|_| [tone(1000, 200), seq(&[300, 300])]).collect();
+    // The table Block 1 carries names the slow part 5, with one tone in front of Block 2 or no
+    // stage at all; the key is read off Block 1 under either of SpeedLock 5's keys, and the core's
+    // preset follows it.
+    let one_tone: Vec<Block> = (0..10).flat_map(|_| [tone(1000, 200), seq(&[300, 300])]).collect();
     for key in [EE, KEYS[3]] {
-        let block_1 = image(Some((0x8000, 768)), TABLE_AT[0], &[entry(0x8300, 256)]);
-        let subs = [whole(768, 1), whole(256, 2), whole(14, 4)];
-        let tape = tape(5, Speed::Slow, key, &block_1, &subs, stage.clone());
-        let got = decode(&tape, Loaders::Recognised);
-        assert_eq!(data_of(&got.blocks), data_of(&tape), "{key:?}");
-        assert_eq!(groups(&got.blocks), groups(&tape), "{key:?}");
-        assert_eq!(crypt_preset_for(&groups(&tape)[1]), Some((key.xor, key.add)));
+        for stage in [one_tone.clone(), Vec::new()] {
+            let block_1 = image(Some((0x8000, 768)), TABLE_AT[0], &[entry(0x8300, 256)]);
+            let subs = [whole(768, 1), whole(256, 2), whole(14, 4)];
+            let staged = !stage.is_empty();
+            let tape = tape(5, Speed::Slow, key, &block_1, &subs, stage);
+            let got = decode(&tape, Loaders::Recognised);
+            assert_eq!(data_of(&got.blocks), data_of(&tape), "{key:?}, stage {staged}");
+            assert_eq!(groups(&got.blocks), groups(&tape), "{key:?}, stage {staged}");
+            assert_eq!(crypt_preset_for(&groups(&tape)[1]), Some((key.xor, key.add)));
+        }
     }
 }
 

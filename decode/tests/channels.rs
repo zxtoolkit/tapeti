@@ -1383,14 +1383,16 @@ fn a_speedlock_part_one_channel_loses_is_read_on_the_other() {
 
 #[test]
 fn a_sub_block_each_channel_loses_comes_from_the_other() {
-    // Two milliseconds of noise inside the 513-byte sub-block on the left and inside the 257-byte
-    // one on the right: each channel reads the chain on with one sub-block failing its check,
-    // and the mix with both. No decode holds every sub-block; merged, the part is whole.
+    // Each channel reads the chain on with one sub-block failing its check. The left's noise reads a bit
+    // too many: noise that loses one moves the mid-sync behind off a byte's end, where the loader
+    // misses it too.
     let tape = speedlock_tape();
     let x = render(&tape);
-    let (mut left, mut right) = (x.clone(), x.clone());
+    // The right head 7 samples behind the left: the mix, whose data lobes cancel, holds neither.
+    let late: Vec<f32> = std::iter::repeat_n(0.0, 7).chain(x.iter().copied()).collect();
+    let (mut left, mut right) = (x.clone(), late);
     let ms2 = |r: std::ops::Range<usize>| r.start..r.start + 88;
-    trash(&mut left, ms2(inside(&tape, 27, 500, 1000)), 1);
+    trash(&mut left, ms2(inside(&tape, 27, 500, 1000)), 2);
     trash(&mut right, ms2(inside(&tape, 29, 500, 1000)), 2);
     let wav = stereo_wav(&left, &right);
     for only in [Channel::Mix, Channel::Left, Channel::Right] {

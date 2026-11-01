@@ -764,6 +764,7 @@ fn merge_unit(
                 | Finding::StrayZero { .. }
                 | Finding::PartialFinalByte { .. }
                 | Finding::Asymmetric { .. }
+                | Finding::LostLobe { .. }
                 | Finding::Drag { .. }
                 | Finding::Loader { .. }
                 | Finding::ReadBy { .. }

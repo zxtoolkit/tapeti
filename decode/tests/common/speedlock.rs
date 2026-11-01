@@ -2,15 +2,15 @@
 // Copyright (C) 2026 AJ Banck
 
 //! SpeedLock's loops run over a list of half-waves, read by read, at each of the 54 phases their
-//! sampling loop can have against the signal: the clicking train's pair, the mid-sync, and the
-//! composite lead-in and its tones. Each is an edge-pair counter: `B` from a start value across
-//! two edge calls, one read every 54 T, then a compare.
+//! sampling loop can have against the signal: the clicking train's pair, its marker and data
+//! loops, the mid-sync, and the composite lead-in and its tones. Each is an edge-pair counter: `B`
+//! from a start value across two edge calls, one read every 54 T, then a compare.
 //!
 //! The phase is the lag of the read that saw the edge in front of the loop, 0 to 53 T: every
-//! decision is a count of reads, so that lag is the only freedom a pulse list leaves. The loops'
-//! instructions are known (their counters, compares and edge delays); the T-states of the work
-//! around each edge call are not, and each loop's are read off one of its bounds, its other
-//! bounds then reproduced as the check. Where nothing gives a figure, it is said so beside it.
+//! decision is a count of reads, so that lag is the only freedom a pulse list leaves. The T-states of
+//! the work around each edge call are counted from the code for the clicking train's pair ([`CLICK`])
+//! and its marker and data loops ([`DATA`]), and for the others read off one of each loop's bounds,
+//! its other bounds then reproduced as the check.
 
 #![allow(dead_code)]
 
@@ -29,18 +29,63 @@ pub struct Pair {
     pub from: u8,
 }
 
-/// The clicking train's pair behind a burst: `B` from `60h`, two edge calls behind `16h` delays.
-/// The second call is the ROM's `LD-EDGE-2` falling into `LD-EDGE-1` at 54 T a read, 468 less 5;
-/// the first is read off the pair's bound, a click to 4,952 T.
-pub const CLICK: Pair = Pair { first: 547.0, second: 463.0, from: 0x60 };
+/// The clicking train's pair behind a burst: `B` from `60h`, two edge calls behind `16h` delays,
+/// counted from the code read off releases' memory.
+///
+/// The edge routine is back in the loop 84 T after the read that saw an edge ([`DATA`]); a call
+/// with the `16h` delay is 384 T to its first read: `CALL`, 17 T, the delay, 347 T, then `AND A`,
+/// `INC B`, `RET Z` and `LD A,7Fh`, 20 T. To the first edge's first read, behind the burst's last
+/// pair: `JR NC`, `LD A,CDh`, `CP B`, `JR NC`, `INC H`, `JR NZ`, `LD B,60h`, `LD A,16h`, 50 T.
+/// To the second's: `JR NC`, `LD A,16h`, 14 T. A one-count train's loop and a table's run the
+/// same instructions here.
+pub const CLICK: Pair = Pair { first: 518.0, second: 482.0, from: 0x60 };
 /// A pair whose `B` ends at this or lower is a click's sync; above it, the train's end.
 pub const CLICK_CP: u8 = 0xAB;
+
+/// A burst's half-wave: `B` from [`BURST_FROM`], one edge call behind a `16h` delay, counted
+/// from the code read off releases' memory. To its first read, behind the half in front: the
+/// edge routine's 84 T, `JR NC`, `LD A,CDh`, `CP B`, `JR NC`, `INC H`, `JR NZ` taken, `LD B,C4h`
+/// and `LD A,16h`, 55 T, and the call's 384 ([`CLICK`]).
+pub const BURST_FIRST: f64 = 523.0;
+/// `B` at a burst half's start.
+pub const BURST_FROM: u8 = 0xC4;
+/// A half whose `B` ends at this or lower is too short: the loop looks for a click's sync again.
+pub const BURST_CP: u8 = 0xCD;
 
 /// The mid-sync's pair: `B` from `B3h`, two edge calls behind `0Ch` and `0Eh` delays. Their sum is
 /// read off the bound of a 0 (to 2,763 T), the first off the shortest 0 pair read (410 T).
 pub const MID_SYNC: Pair = Pair { first: 356.0, second: 355.0, from: 0xB3 };
 /// A mid-sync pair whose `B` ends above this is a 1.
 pub const MID_SYNC_CP: u8 = 0xDB;
+
+/// The clicking loaders' data loop, a bit of a block's bytes: `B` from `C4h`, two edge calls
+/// behind `0Ch` and `0Eh` delays, counted from the code read off releases' memory.
+///
+/// The edge routine is back in the loop 84 T after the read that saw an edge (the read's own
+/// `IN`, `RRA`, `XOR C`, `AND 20h`, the `JR Z` that falls through, the border's `OUT`, `SCF`,
+/// `RET`). To the second edge's first read: `RET NC`, `LD A,B`, `EX AF,AF'`, `LD A,0Eh`, `CALL`,
+/// 37 T, and the `0Eh` delay with the work in front of the read, 239 T. To the next bit's: the
+/// compare, `RL L`, `LD B,C4h`, `JP NC`, `LD A,0Ch`, `CALL`, 72 T, and the `0Ch` delay's 207 T.
+/// Releases that decrypt as they store write `NOP; NOP` in place of `LD A,B; EX AF,AF'`, the same
+/// 8 T, so their loop is this one but at a byte's first bit ([`DATA_BYTE`], [`DATA_FIRST_BYTE`]).
+pub const DATA: Pair = Pair { first: 363.0, second: 360.0, from: 0xC4 };
+/// A data pair whose `B` ends above this is a 1.
+pub const DATA_CP: u8 = 0xD7;
+
+/// The data loop's `first` at a byte's first bit, in the two forms of the store: behind the store
+/// and the `06h` delay, and behind the decrypting store (`LD A,k; XOR L; ADD A,k'`) and `05h`.
+pub const DATA_BYTE: [f64; 2] = [364.0, 366.0];
+/// Its `first` at the first byte's first bit, behind the marker's compare, in the same two forms:
+/// `LD H,A` and the `08h` delay, or `LD IY,nn` and `07h`.
+pub const DATA_FIRST_BYTE: [f64; 2] = [364.0, 358.0];
+
+/// The marker loop's pair: [`DATA`]'s delays and work, `B` from `B0h`.
+pub const MARKER_BIT: Pair = Pair { from: 0xB0, ..DATA };
+/// A marker pair whose `B` ends above this is a 1.
+pub const MARKER_CP: u8 = 0xC3;
+/// Its `first` at the marker's first bit, behind the end pair's compare: where the train's loop
+/// falls through to it (`JR NC`), and where it jumps (`JR C`).
+pub const MARKER_FIRST: [f64; 2] = [365.0, 370.0];
 
 /// One of the composite train's tones: `LD B,(HL)`, the edge pair, `LD A,(HL); CP B`, a pair
 /// whose `B` ends at `cp` or lower too short.
@@ -50,12 +95,12 @@ pub struct Tone {
     pub cp: u8,
 }
 
-/// The tones' edge pair behind the first: `second` as the clicking train's, `first` read off the
-/// shortest last tone read (606 T).
+/// The tones' `first` behind the first tone, read off the shortest last tone read (606 T).
 const TONE: f64 = 552.0;
 /// The first tone's `first`, behind the lead-in's one edge more: read off its shortest pair (583 T).
 const TONE_FIRST: f64 = 529.0;
 
+// `second` is the ROM's `LD-EDGE-2` falling into `LD-EDGE-1` at 54 T a read: 468 less 5.
 const fn tone(first: f64, from: u8, cp: u8) -> Tone {
     Tone { pair: Pair { first, second: 463.0, from }, cp }
 }
@@ -170,6 +215,13 @@ pub enum Behind {
     Fails,
 }
 
+/// What the burst loop makes of the next half-wave, from the read that saw the edge in front:
+/// whether it counts it as pilot, or `None` where the counter ran out.
+pub fn burst_half(e: &mut Edges) -> Option<bool> {
+    let mut b = BURST_FROM;
+    e.edge(BURST_FIRST, &mut b).then_some(b > BURST_CP)
+}
+
 /// The pair behind a burst, from the read that saw the burst's last edge.
 pub fn behind_burst(e: &mut Edges) -> Behind {
     match e.pair(CLICK) {
@@ -177,6 +229,11 @@ pub fn behind_burst(e: &mut Edges) -> Behind {
         Some(b) if b <= CLICK_CP => Behind::Click,
         Some(_) => Behind::End,
     }
+}
+
+/// A bit by `pair` and `cp`: a 1 where the count ends above `cp`, or `None` where it ran out.
+pub fn bit(e: &mut Edges, pair: Pair, cp: u8) -> Option<bool> {
+    e.pair(pair).map(|b| b > cp)
 }
 
 /// The mid-sync's 21 bits, or `None` where a pair ran the counter out.

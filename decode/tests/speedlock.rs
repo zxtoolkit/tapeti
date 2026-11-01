@@ -8,10 +8,13 @@
 
 mod common;
 
-use common::speedlock::{self as oracle, behind_burst, marker, mid_sync, train, Behind, Edges};
+use common::speedlock::{
+    self as oracle, behind_burst, bit, burst_half, marker, mid_sync, train, Behind, Edges, Pair,
+};
 use tapeti_decode::loaders::speedlock::{
-    Count, Tone, CLICK, CLICK_CP, LEADER, LEADER_CP, LEADER_PAIRS, MARKERS, MID_SYNC, MID_SYNC_BYTES,
-    MID_SYNC_CP, MID_SYNC_HALVES, MID_SYNC_LEN, PILOT, READ, SCHEMES, SHORT_TONES, TONES,
+    Count, Tone, BURST_CP, BURST_HALF, CLICK, CLICKING, CLICK_CP, LEADER, LEADER_CP, LEADER_PAIRS, MARKERS,
+    MID_SYNC, MID_SYNC_BYTES, MID_SYNC_CP, MID_SYNC_HALVES, MID_SYNC_LEN, PILOT, READ, SCHEMES, SHORT_TONES,
+    TONES,
 };
 
 /// The level behind a loop: longer than any count.
@@ -44,7 +47,7 @@ fn bits(bytes: &[u8], n: usize) -> Vec<bool> {
 }
 
 #[test]
-fn the_pair_behind_a_burst_is_a_click_to_4952_t_and_the_trains_end_to_9488_t() {
+fn the_pair_behind_a_burst_is_a_click_to_4942_t_and_the_trains_end_to_9478_t() {
     let behind = |pair: f64, phase: f64| {
         let [a, b] = split(pair);
         behind_burst(&mut Edges::at(&[PILOT, a, b, TAIL], phase))
@@ -52,16 +55,28 @@ fn the_pair_behind_a_burst_is_a_click_to_4952_t_and_the_trains_end_to_9488_t() {
     let is = |what: Behind| move |pair: f64, phase: f64| behind(pair, phase) == what;
     let click = 2.0 * 715.0;
     let end = 2.0 * 3153.0;
-    assert_eq!(bound(click, -1.0, is(Behind::Click)), 601.0);
-    assert_eq!(bound(click, 1.0, is(Behind::Click)), 4952.0);
-    assert_eq!(bound(end, -1.0, is(Behind::End)), 5006.0);
-    assert_eq!(bound(end, 1.0, is(Behind::End)), 9488.0);
-    assert_eq!(bound(20_000.0, -1.0, is(Behind::Fails)), 9542.0);
+    assert_eq!(bound(click, -1.0, is(Behind::Click)), 572.0);
+    assert_eq!(bound(click, 1.0, is(Behind::Click)), 4942.0);
+    assert_eq!(bound(end, -1.0, is(Behind::End)), 4996.0);
+    assert_eq!(bound(end, 1.0, is(Behind::End)), 9478.0);
+    assert_eq!(bound(20_000.0, -1.0, is(Behind::Fails)), 9532.0);
     // The constants say the same: a band of a read between a click and the end, and between the
     // end and a failed load.
-    assert_eq!(CLICK.least(), 601.0);
-    assert_eq!([CLICK.to(CLICK_CP), CLICK.to(CLICK_CP) + READ], [4952.0, 5006.0]);
-    assert_eq!([CLICK.most(), CLICK.most() + READ], [9488.0, 9542.0]);
+    assert_eq!(CLICK.least(), 572.0);
+    assert_eq!([CLICK.to(CLICK_CP), CLICK.to(CLICK_CP) + READ], [4942.0, 4996.0]);
+    assert_eq!([CLICK.most(), CLICK.most() + READ], [9478.0, 9532.0]);
+}
+
+#[test]
+fn a_burst_half_is_pilot_from_1009_t_to_3655_t_and_too_short_to_955_t() {
+    let half = |t: f64, phase: f64| burst_half(&mut Edges::at(&[PILOT, t, TAIL], phase));
+    assert_eq!(bound(PILOT, -1.0, |t, p| half(t, p) == Some(true)), 1009.0);
+    assert_eq!(bound(PILOT, 1.0, |t, p| half(t, p) == Some(true)), 3655.0);
+    assert_eq!(bound(715.0, 1.0, |t, p| half(t, p) == Some(false)), 955.0);
+    assert_eq!(bound(20_000.0, -1.0, |t, p| half(t, p).is_none()), 3709.0);
+    // The constants say the same, a band of a read at either end.
+    assert_eq!([BURST_HALF.to(BURST_CP), BURST_HALF.to(BURST_CP) + READ], [955.0, 1009.0]);
+    assert_eq!([BURST_HALF.most(), BURST_HALF.most() + READ], [3655.0, 3709.0]);
 }
 
 #[test]
@@ -166,7 +181,7 @@ fn a_marker_is_read_whole_at_the_width_its_seed_gives() {
         let width = m.width() as usize;
         assert_eq!(marker(&bits(&[m.value << (8 - width)], width), m.seed), (m.value, width), "{m:?}");
     }
-    assert_eq!(MARKERS.map(|m| m.width()), [5, 6, 7, 7]);
+    assert_eq!(MARKERS.map(|m| m.width()), [5, 6, 7, 7, 7, 7, 7, 8]);
     // A prefix of `7Ch` at five bits, and a ROM block's flag `FFh` read on from its sync at seven,
     // are no marker.
     let values = MARKERS.map(|m| m.value);
@@ -179,6 +194,10 @@ fn the_constants_are_the_loops() {
     assert_eq!(READ, oracle::READ);
     let same = |a: Count, b: oracle::Pair| (a.first, a.second, a.from) == (b.first, b.second, b.from);
     assert!(same(CLICK, oracle::CLICK) && CLICK_CP == oracle::CLICK_CP);
+    assert_eq!(
+        (BURST_HALF.first, BURST_HALF.from, BURST_CP),
+        (oracle::BURST_FIRST, oracle::BURST_FROM, oracle::BURST_CP)
+    );
     assert!(same(MID_SYNC, oracle::MID_SYNC) && MID_SYNC_CP == oracle::MID_SYNC_CP);
     assert!(same(LEADER, oracle::LEADER) && LEADER_CP == oracle::LEADER_CP);
     assert_eq!(LEADER_PAIRS, oracle::LEADER_PAIRS);
@@ -187,8 +206,76 @@ fn the_constants_are_the_loops() {
     }
 }
 
+/// What `pair` and `cp` read of a pair of `t` T-states behind the edge in front, at `phase`.
+fn data_bit(p: Pair, cp: u8, t: f64, phase: f64) -> Option<bool> {
+    let [a, b] = split(t);
+    bit(&mut Edges::at(&[PILOT, a, b, TAIL], phase), p, cp)
+}
+
 #[test]
-fn the_data_loops_bounds_are_stand_ins_at_the_saved_pairs_midpoint() {
+fn a_clicking_data_bit_is_a_0_to_1641_t_and_a_1_from_1695_t_to_3801_t() {
+    let is = |want: Option<bool>| {
+        move |t: f64, phase: f64| data_bit(oracle::DATA, oracle::DATA_CP, t, phase) == want
+    };
+    let (zero, one) = (2.0 * CLICKING.zero, 2.0 * CLICKING.one);
+    assert_eq!([bound(zero, -1.0, is(Some(false))), bound(zero, 1.0, is(Some(false)))], [417.0, 1641.0]);
+    assert_eq!([bound(one, -1.0, is(Some(true))), bound(one, 1.0, is(Some(true)))], [1695.0, 3801.0]);
+    assert_eq!(bound(5000.0, -1.0, is(None)), 3855.0);
+    // A mid-sync's 1 pair, as written, is a 1 to the data loop.
+    assert!(every(|p| data_bit(oracle::DATA, oracle::DATA_CP, 2.0 * MID_SYNC_HALVES.1, p) == Some(true)));
+    // The marker loop's bands are the data loop's, its counter running out 20 reads later.
+    let marker_is =
+        |want| move |t: f64, phase: f64| data_bit(oracle::MARKER_BIT, oracle::MARKER_CP, t, phase) == want;
+    assert_eq!(bound(zero, 1.0, marker_is(Some(false))), 1641.0);
+    assert_eq!(
+        [bound(one, -1.0, marker_is(Some(true))), bound(one, 1.0, marker_is(Some(true)))],
+        [1695.0, 4881.0]
+    );
+}
+
+/// The longest pair `p` and `cp` read as a 0 at every phase, and the longest read at all.
+fn bands(p: Pair, cp: u8) -> (f64, f64) {
+    let count = Count { first: p.first, second: p.second, from: p.from };
+    (count.to(cp), count.most())
+}
+
+#[test]
+fn the_clicking_scheme_is_its_loop() {
+    let (zero_to, most) = bands(oracle::DATA, oracle::DATA_CP);
+    assert_eq!(
+        (CLICKING.bit_c, CLICKING.read),
+        (zero_to - READ * f64::from(oracle::DATA_CP - oracle::DATA.from), READ)
+    );
+    assert_eq!(CLICKING.bit_most, f64::from(0xFF - oracle::DATA.from));
+    // The threshold is the mid-byte band's middle, and inside every position's band of both forms
+    // of the loop: mid-byte, a byte's first bit, the first byte's first bit; and the marker's.
+    assert_eq!(CLICKING.one_above, zero_to + READ / 2.0);
+    let firsts = [oracle::DATA_BYTE, oracle::DATA_FIRST_BYTE].concat();
+    let data =
+        std::iter::once(oracle::DATA).chain(firsts.iter().map(|&first| Pair { first, ..oracle::DATA }));
+    let marker = oracle::MARKER_FIRST.iter().map(|&first| Pair { first, ..oracle::MARKER_BIT });
+    for (p, cp) in data.map(|p| (p, oracle::DATA_CP)).chain(marker.map(|p| (p, oracle::MARKER_CP))) {
+        let zero_to = bands(p, cp).0;
+        assert!(CLICKING.one_above >= zero_to && CLICKING.one_above < zero_to + READ, "{p:?}");
+    }
+    // The run-out is the loop's at each position of the first form.
+    for (bit, first) in [
+        (1, oracle::DATA.first),
+        (0, oracle::DATA_FIRST_BYTE[0]),
+        (8, oracle::DATA_BYTE[0]),
+        (16, oracle::DATA_BYTE[0]),
+    ] {
+        assert_eq!(
+            CLICKING.bit_timeout(bit),
+            bands(Pair { first, ..oracle::DATA }, oracle::DATA_CP).1,
+            "bit {bit}"
+        );
+    }
+    assert_eq!(most, 3801.0);
+}
+
+#[test]
+fn the_composite_data_loops_bounds_are_stand_ins_at_the_saved_pairs_midpoint() {
     // A 1 above the midpoint of the 0 and 1 pairs, the loop run out as far above the 1 pair.
     for (s, above, out) in [(&SCHEMES[0], 1693.5, 2822.5), (&SCHEMES[1], 2142.9, 3571.5)] {
         assert!((s.one_above - above).abs() < 1e-9, "{}", s.one_above);

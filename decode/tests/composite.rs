@@ -5,9 +5,11 @@
 //! SpeedLock 4 to 7's parts, a lead-in, the pair in front of the tones, the seven or five tones
 //! and the marker, then the bytes at either speed, a mid-sync between sub-blocks and one parity
 //! byte over them all; decoded whole under the loader named, under the signature their BASIC
-//! loader carries and under the lead-in alone. The version named by the speed and the stage in
-//! front; a glitch in the lead-in; a ROM block between two sub-blocks; the sample tape decoded
-//! back; what the reader makes of a short turbo block behind a clicking part; and a recording at
+//! loader carries and under the lead-in alone. The version named by the speed, by Block 1's table
+//! at 4 and 5's and by the stage in front, each program on its own; a glitch in the lead-in; a
+//! lead-in the ROM locks on, and the ROM's reading of a part that checks out by chance or is
+//! longer than a standard block holds; a ROM block between two sub-blocks; the sample tape decoded
+//! back; a turbo block behind a part, read by timings measured from it; and a recording at
 //! each speed, and what wears it out. The table walk and the keys are `tests/walk.rs`.
 
 mod common;
@@ -22,6 +24,7 @@ use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
 use tapeti_decode::loaders::speedlock::{group_name, Tone, SHORT_TONES, SYNC_HALVES, TONES};
 use tapeti_decode::loaders::{Loader as By, Loaders, Signature};
+use tapeti_decode::proof::{self, Proof};
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
 
@@ -250,6 +253,35 @@ fn a_part_whose_parity_fails_is_read_and_said_to_fail_on_its_last_sub_block() {
 }
 
 #[test]
+fn bytes_behind_the_ones_the_check_is_clean_at_are_kept_and_the_check_holds_to_two() {
+    // The saver writes a byte or two past those its loader loads and checks, and a few bits: the
+    // check holds where the XOR comes out clean at most two bytes before the end, and the bytes and
+    // bits behind are kept; three bytes behind it fail.
+    for (behind, holds) in [(1, true), (2, true), (3, false)] {
+        for (version, speed) in [(7, Speed::Fast), (4, Speed::Slow)] {
+            let form = Form { speed, count: 3223, ..SEVEN };
+            let mut tape: Vec<Block> = [basic(false), parts(version, form)].concat();
+            for b in &mut tape {
+                if let Body::PureData { data, used_bits, pause, .. } = &mut b.body {
+                    if *pause > 0 {
+                        data.extend((0..behind).map(|k| 0x5A ^ k as u8));
+                        data.push(0xC0);
+                        *used_bits = 2;
+                    }
+                }
+            }
+            let got = decode(&tape, Loaders::Only(By::SpeedLock));
+            same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{behind} {speed:?}: {e}"));
+            let checked: Vec<Option<bool>> = read_by(&got).0.iter().map(|r| r.1).collect();
+            assert_eq!(checked, [Some(holds); 4], "{behind} {speed:?}");
+            // Where nothing names the loader, the parts stand on the check.
+            let got = decode(&tape, Loaders::Recognised);
+            assert_eq!(!read_by(&got).1.is_empty(), holds, "{behind} {speed:?}: {:?}", got.findings);
+        }
+    }
+}
+
+#[test]
 fn the_marker_is_3ah_and_no_other() {
     // The same part behind `110110`, which reads whole at 6 bits but is not 3Ah.
     let mut tape = parts(7, SEVEN);
@@ -301,6 +333,75 @@ fn a_part_found_by_its_lead_in_alone_stands_only_where_its_parity_holds() {
     assert_eq!(read_by(&got).0.iter().map(|r| r.1).collect::<Vec<_>>(), [Some(true); 3]);
     let lost = |f: &Finding| matches!(f, Finding::Lost { block: Some(2), what: Loss::Train, .. });
     assert!(got.findings.iter().any(lost), "the lead-in heard and not read is said: {:?}", got.findings);
+}
+
+#[test]
+fn a_part_whose_lead_in_the_rom_locks_on_is_found_where_nothing_names_the_loader() {
+    // A lead-in as long as a ROM pilot: the ROM's leader loop locks on it where the part's does, and
+    // reads the tones, marker and bytes behind its pair as one block that proves nothing.
+    for (version, speed) in [(7, Speed::Fast), (4, Speed::Slow)] {
+        let form = Form { speed, count: 3223, ..SEVEN };
+        let tape: Vec<Block> = [basic(false), parts(version, form)].concat();
+        let got = decode(&tape, Loaders::Recognised);
+        same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{speed:?}: {e}"));
+        assert_eq!(read_by(&got).1, [(2, Signature::SpeedLockTrain)], "{speed:?}: {:?}", got.findings);
+        assert_eq!(groups(&got.blocks), names(version, 2), "{speed:?}");
+        assert!(problems(&got).is_empty(), "{speed:?}: {:?}", got.findings);
+    }
+}
+
+#[test]
+fn a_part_whose_check_holds_prevails_over_a_rom_reading_of_it_that_checks_out_by_chance() {
+    // At SpeedLock 6 and 7's speed the ROM's loop reads the data's pairs and the mid-sync's as 0s and
+    // 1s, so the part is one block to it. One such reading in 256 checks out, here under a flag no
+    // header has and over 64 bytes, which a ROM block would prove itself past chance by.
+    let form = Form { count: 3223, ..SEVEN };
+    let tape_of = |seed: u64| {
+        let mut p = part(&group_name(7, 2), form, &chain(seed, &[300, 200, 100]), 1000);
+        // One bit behind the parity, so that the ROM's reading ends in a whole byte.
+        let last = p.iter().rposition(|b| matches!(b.body, Body::PureData { .. })).unwrap();
+        if let Body::PureData { data, used_bits, .. } = &mut p[last].body {
+            data.push(0x80);
+            *used_bits = 1;
+        }
+        [basic(true), part(&group_name(7, 1), form, &chain(1, &[256]), 1500), p].concat()
+    };
+    let by_chance = |tape: &[Block]| {
+        let rom = decode(tape, Loaders::Only(By::Rom));
+        rom.blocks.iter().enumerate().any(|(i, b)| match &b.body {
+            Body::Standard { data, .. } => {
+                data.len() > 600 && rom.proof_of(i, proof::of(data)) >= Proof::Verified
+            }
+            _ => false,
+        })
+    };
+    let tape = (0..2000).map(tape_of).find(|t| by_chance(t)).expect("a reading that checks out by chance");
+    for loaders in [Loaders::Recognised, Loaders::Only(By::SpeedLock)] {
+        let got = decode(&tape, loaders);
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "{loaders:?}: {:?}", got.findings);
+        assert_eq!(groups(&got.blocks), names(7, 2), "{loaders:?}");
+        assert!(problems(&got).is_empty(), "{loaders:?}: {:?}", got.findings);
+    }
+}
+
+#[test]
+fn a_rom_reading_longer_than_a_standard_block_holds_stays_raw_signal() {
+    // The ROM's loop reads SpeedLock 6 and 7's bits and a mid-sync's alike, so with the ROM alone
+    // in force it reads both sub-blocks and the mid-sync between as one block of 70,000 bytes and
+    // more, which no standard block holds; the decode keeps that signal raw and reads on behind it.
+    let form = Form { count: 3223, ..SEVEN };
+    let tail = standard(checksummed([vec![0xFF], payload(5, 100)].concat()), 1000);
+    let tape: Vec<Block> =
+        [part(&group_name(7, 1), form, &chain(3, &[40_000, 30_000]), 1000), vec![tail.clone()]].concat();
+    let got = decode(&tape, Loaders::Only(By::Rom));
+    assert!(
+        got.blocks.iter().all(|b| !matches!(&b.body, Body::Standard { data, .. } if data.len() > 0xFFFF)),
+        "{:?}",
+        got.findings
+    );
+    assert!(got.findings.iter().any(|f| matches!(f, Finding::RawSignal { .. })), "{:?}", got.findings);
+    assert_eq!(got.blocks.iter().rev().find(|b| matches!(b.body, Body::Standard { .. })), Some(&tail));
+    tapeti_core::writer::serialize_tzx(&got.blocks, None).expect("the decode is written");
 }
 
 // ---- the lead-in --------------------------------------------------------------------------
@@ -380,6 +481,20 @@ fn beeps() -> Vec<Block> {
     [3000, 1500, 2500, 800, 3000].into_iter().map(|t| tone(t, 60)).collect()
 }
 
+/// Beeps as a recording gives them back: each beep's halves 3% apart by turns, its last half
+/// longer by just under the tones' spread, and a pause behind it.
+fn beeps_ending_long() -> Vec<Block> {
+    [3000u16, 1500, 2500, 1200, 2000]
+        .into_iter()
+        .flat_map(|t| {
+            let (a, b) = (f64::from(t), f64::from(t) * 1.03);
+            let mut halves: Vec<u16> = (0..60).map(|k| if k % 2 == 0 { a } else { b } as u16).collect();
+            halves.push((b * 1.218) as u16);
+            [seq(&halves), Block::new(Body::Pause { pause: 45 })]
+        })
+        .collect()
+}
+
 /// A decryption stage of waves: sweeps of 243 halves from 3,125 T down to a tenth of that.
 fn waves() -> Vec<Block> {
     let sweep: Vec<u16> = (0..243).map(|k| (3125.0 - k as f64 * 2812.5 / 243.0) as u16).collect();
@@ -394,28 +509,81 @@ fn staged(form: Form, stage: Vec<Block>) -> Vec<Block> {
 }
 
 #[test]
-fn a_part_is_named_by_its_speed_and_the_stage_in_front_of_any_part_of_the_tape() {
-    let slow = Form { speed: Speed::Slow, ..SEVEN };
-    for (form, stage, stage_name, version) in [
-        (slow, Vec::new(), "none", 4),
-        (slow, one_tone(), "one tone", 5),
-        (slow, beeps(), "beeps", 4),
-        (slow, waves(), "waves", 5),
-        (SEVEN, Vec::new(), "none", 7),
-        (SEVEN, one_tone(), "one tone", 6),
-        (SEVEN, beeps(), "beeps", 6),
-        (SEVEN, waves(), "waves", 6),
-    ] {
+fn a_part_at_6_and_7_s_speed_is_named_by_the_stage_in_front_of_any_part_of_the_program() {
+    for (stage, stage_name, version) in
+        [(Vec::new(), "none", 7), (one_tone(), "one tone", 6), (beeps(), "beeps", 6), (waves(), "waves", 6)]
+    {
         let staged_tape = !stage.is_empty();
-        let tape = staged(form, stage);
+        let tape = staged(SEVEN, stage);
         let got = decode(&tape, Loaders::Recognised);
-        assert_eq!(groups(&got.blocks), names(version, 2), "{:?} behind {stage_name}", form.speed);
-        assert_eq!(data_of(&got.blocks), data_of(&tape), "{:?} behind {stage_name}", form.speed);
+        assert_eq!(groups(&got.blocks), names(version, 2), "behind {stage_name}");
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {stage_name}");
         assert_eq!(read_by(&got).0.len(), 4);
         // The stage is no block: it stays raw signal, played as recorded.
         let raw = got.blocks.iter().any(|b| matches!(b.body, Body::Csw { .. }));
-        assert_eq!(raw, staged_tape, "{:?} behind {stage_name}: {:?}", form.speed, got.blocks);
+        assert_eq!(raw, staged_tape, "behind {stage_name}: {:?}", got.blocks);
     }
+}
+
+#[test]
+fn a_part_at_4_and_5_s_speed_whose_block_1_carries_no_table_is_4_whatever_the_stage() {
+    // Block 1 here is bytes no key fits: SpeedLock 4's.
+    let slow = Form { speed: Speed::Slow, ..SEVEN };
+    for (stage, stage_name) in
+        [(Vec::new(), "none"), (one_tone(), "one tone"), (beeps(), "beeps"), (waves(), "waves")]
+    {
+        let tape = staged(slow, stage);
+        let got = decode(&tape, Loaders::Recognised);
+        assert_eq!(groups(&got.blocks), names(4, 2), "behind {stage_name}");
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {stage_name}");
+    }
+}
+
+#[test]
+fn a_later_part_at_4_and_5_s_speed_with_no_block_1_read_is_named_by_the_stage_in_front() {
+    // Block 2 alone: nothing says whether its loader walks a table, and the stage its loader plays
+    // tells: one tone or waves are 5's, beeps 4's, the beeps as a recording ends them too.
+    let slow = Form { speed: Speed::Slow, ..SEVEN };
+    for (stage, stage_name, version) in [
+        (Vec::new(), "none", 4),
+        (one_tone(), "one tone", 5),
+        (waves(), "waves", 5),
+        (beeps(), "beeps", 4),
+        (beeps_ending_long(), "beeps ending long", 4),
+    ] {
+        let block_2 = part(&group_name(0, 0), slow, &chain(2, &[768, 256, 64]), 1000);
+        let tape: Vec<Block> = [basic(true), stage, block_2].concat();
+        let got = decode(&tape, Loaders::Recognised);
+        assert_eq!(groups(&got.blocks), names(version, 1), "behind {stage_name}");
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {stage_name}");
+    }
+}
+
+#[test]
+fn a_part_whose_stage_runs_straight_into_its_pilot_is_read_by_speedlock_and_not_the_rom() {
+    // The ROM's loop locks on the stage tone first, Taper's stand-in for a long stage or SpeedLock 5's,
+    // and reads on through the pilot into the tones and bytes; the part's lead-in lies inside that
+    // leader, so the two readings are of one pilot.
+    let slow = Form { speed: Speed::Slow, ..SEVEN };
+    for (stage, stage_name) in [(tone(3000, 4000), "3,000 T"), (tone(1712, 2000), "1,712 T")] {
+        let tape: Vec<Block> = [basic(true), vec![stage], parts(4, slow)].concat();
+        for loaders in [Loaders::Recognised, Loaders::Only(By::SpeedLock)] {
+            let got = decode(&tape, loaders);
+            assert_eq!(groups(&got.blocks), names(4, 2), "{stage_name}, {loaders:?}");
+            assert_eq!(data_of(&got.blocks), data_of(&tape), "{stage_name}, {loaders:?}");
+        }
+    }
+}
+
+#[test]
+fn each_program_on_a_tape_is_named_by_its_own_parts() {
+    // Two programs, each behind its own BASIC loader: the first's Block 2 behind one tone, the
+    // second's behind beeps. Named apart, 5 and 4; under one name, both would be 5.
+    let slow = Form { speed: Speed::Slow, ..SEVEN };
+    let block_2 = |seed| part(&group_name(0, 0), slow, &chain(seed, &[768, 256, 64]), 1000);
+    let tape: Vec<Block> = [basic(true), one_tone(), block_2(2), basic(true), beeps(), block_2(5)].concat();
+    let got = decode(&tape, Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), [group_name(5, 1), group_name(4, 2)], "{:?}", got.findings);
 }
 
 #[test]
@@ -453,29 +621,54 @@ fn a_rom_block_between_two_sub_blocks_is_read_by_the_rom_and_the_sub_blocks_go_o
     assert!(problems(&got).is_empty(), "{:?}", got.findings);
 }
 
-#[test]
-fn a_four_byte_turbo_block_behind_a_clicking_part_is_read_by_the_rom_as_zeros() {
-    // SpeedLock 7's plain turbo lengths on a clicking tape: a 714 / 714 T sync, bits at 583 /
-    // 1,166 T, both pairs under the ROM's threshold, so the ROM reads it as four 0x00 bytes and
-    // nothing of SpeedLock reads it. Reported, not promised: no loader in the table has these lengths.
-    let bytes = std::fs::read("../core/tests/samples/Tapeti demo (SpeedLock 2).tzx").unwrap();
-    let mut tape: Vec<Block> = parse_tzx(&bytes).unwrap().blocks;
-    tape.pop();
-    let tail = Block::new(Body::Turbo {
-        pilot: 2168,
+/// A turbo block at SpeedLock 7's plain turbo lengths: a 2,165 T pilot, a 714 / 714 T sync and bits
+/// at 583 / 1,166 T, both pairs under the ROM's threshold.
+fn plain_turbo(data: Vec<u8>) -> Block {
+    Block::new(Body::Turbo {
+        pilot: 2165,
         sync1: 714,
         sync2: 714,
         zero: 583,
         one: 1166,
-        pilot_len: 3223,
+        pilot_len: 3250,
         used_bits: 8,
         pause: 1000,
-        data: vec![0x5A, 0xC3, 0x81, 0x18],
-    });
-    tape.push(tail);
-    let got = decode(&tape, Loaders::Recognised);
-    assert_eq!(read_by(&got).0.len(), 4, "the clicking part's four blocks");
-    assert_eq!(got.blocks.last().unwrap().body, Body::Standard { pause: 1000, data: vec![0; 4] });
+        data,
+    })
+}
+
+#[test]
+fn a_turbo_block_behind_a_speedlock_part_is_read_by_timings_measured_from_it() {
+    // The ROM reads such a block as 0x00 bytes whose checksum holds, and nothing of SpeedLock reads
+    // it; with SpeedLock named, by the train or by its loader's code, or the only loader, the route
+    // stays open for a block whose lock comes before any part's.
+    let blocks = std::fs::read("../core/tests/samples/Tapeti demo (SpeedLock 2).tzx").unwrap();
+    let mut clicking: Vec<Block> = parse_tzx(&blocks).unwrap().blocks;
+    clicking.pop();
+    clicking.push(plain_turbo(vec![0x5A, 0xC3, 0x81, 0x18]));
+    let turbo =
+        || vec![plain_turbo(checksummed(vec![0x56, 0x01])), plain_turbo(checksummed(payload(7, 3000)))];
+    let composite: Vec<Block> = [basic(true), parts(7, SEVEN), turbo()].concat();
+    let unnamed: Vec<Block> = [basic(false), parts(7, SEVEN), turbo()].concat();
+    for tape in [&clicking, &composite, &unnamed] {
+        for loaders in [Loaders::Recognised, Loaders::Only(By::SpeedLock)] {
+            let got = decode(tape, loaders);
+            let turbo_of = |blocks: &[Block]| -> Vec<Vec<u8>> {
+                blocks
+                    .iter()
+                    .filter_map(|b| match &b.body {
+                        Body::Turbo { data, .. } => Some(data.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(turbo_of(&got.blocks), turbo_of(tape), "{loaders:?}: {:?}", got.findings);
+            let measured = got.findings.iter().filter(|f| matches!(f, Finding::Measured { .. })).count();
+            assert_eq!(measured, turbo_of(tape).len(), "{loaders:?}");
+            assert_eq!(read_by(&got).0.len(), 4, "{loaders:?}: the parts' blocks of data");
+            assert!(problems(&got).is_empty(), "{loaders:?}: {:?}", got.findings);
+        }
+    }
 }
 
 // ---- the sample ---------------------------------------------------------------------------
