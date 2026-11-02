@@ -11,7 +11,7 @@
 use crate::capture::{
     csw_block, csw_of_tstates, direct_recording, spacing, tzx_size, MAX_BLOCK_BYTES, MAX_CSW_RATE,
 };
-use crate::combine::{merge, vote, Source};
+use crate::combine::{join, merge, vote, Heard, Source};
 use crate::fallback::{
     block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
@@ -313,6 +313,11 @@ pub enum Finding {
     /// `completes` where the 0s make the checksum hold, which then proves nothing
     /// ([`proof::filled_out`]).
     PartialFinalByte { block: usize, used_bits: u8, completes: bool },
+    /// The bit loop stopped at bit `from` on a pair no bit makes, a dropout or a bit stretched past
+    /// its timeout, and the block was read on behind it, the length its header asks for saying
+    /// that `bits` bits did not read there: they are 0s, and the block proves nothing
+    /// ([`crate::framing::RawBlock::lost`]).
+    Dropout { block: usize, from: usize, bits: usize },
     /// A 0x00 byte read behind the header, a tape copier's, was left out
     /// ([`crate::framing::RawBlock::stray_zero`]).
     StrayZero { block: usize },
@@ -343,10 +348,15 @@ pub enum Finding {
     /// None of the readings read the block whole, and it was read byte by byte as most of them
     /// read each byte, of `readings` that hold it ([`crate::combine::vote`]).
     Voted { block: usize, readings: usize },
-    /// `bits` of the block were read from two half-waves that differ as no saver writes a bit's:
-    /// where the signal lost a lobe and three half-waves merged into one, or where one kind of
-    /// edge runs late; read by their sum, as the ROM reads them
-    /// ([`crate::framing::Scheme::asymmetric_halves`]). A reading of the block through fewer ranks above it
+    /// None of the readings read the block whole, and it was joined from two: the start of one
+    /// and the end of another, in step where they agree, and the checksum holds
+    /// ([`crate::combine::join`]).
+    Joined { block: usize },
+    /// `bits` of the block were read from two half-waves that differ as no saver writes a bit's
+    /// ([`crate::framing::Scheme::asymmetric_halves`]) or sum to more than any bit
+    /// ([`crate::framing::Scheme::merged_pair_least`]): where the signal lost a lobe and three
+    /// half-waves merged into one, or where one kind of edge runs late; read by their sum, as the
+    /// ROM reads them. A reading of the block through fewer ranks above it
     /// ([`crate::combine::merge`]).
     Asymmetric { block: usize, bits: usize },
     /// A lobe the signal lost had merged a whole bit into a half-wave beside it, so the block read
@@ -396,6 +406,7 @@ impl Finding {
             | Finding::Collapsed { block, .. }
             | Finding::StrayZero { block }
             | Finding::PartialFinalByte { block, .. }
+            | Finding::Dropout { block, .. }
             | Finding::MergedSync { block }
             | Finding::FromChannel { block, .. }
             | Finding::FromBaseline { block, .. }
@@ -404,6 +415,7 @@ impl Finding {
             | Finding::ShortLeader { block }
             | Finding::Overrun { block }
             | Finding::Voted { block, .. }
+            | Finding::Joined { block }
             | Finding::Asymmetric { block, .. }
             | Finding::LostLobe { block }
             | Finding::Drag { block }
@@ -427,6 +439,7 @@ impl Finding {
             Finding::BadChecksum { .. }
             | Finding::Short { .. }
             | Finding::PartialFinalByte { .. }
+            | Finding::Dropout { .. }
             | Finding::Lost { .. } => true,
             Finding::NoBlock { pilot, .. } => *pilot != PilotHeard::None,
             Finding::RawSignal { .. }
@@ -443,6 +456,7 @@ impl Finding {
             | Finding::StrayZero { .. }
             | Finding::MergedSync { .. }
             | Finding::Voted { .. }
+            | Finding::Joined { .. }
             | Finding::Asymmetric { .. }
             | Finding::LostLobe { .. }
             | Finding::Drag { .. }
@@ -556,6 +570,11 @@ impl Finding {
                 if used_bits == 1 { "" } else { "s" },
                 if completes { ", and they make the checksum hold: it proves nothing here." } else { "." }
             ),
+            Finding::Dropout { from, bits, .. } => format!(
+                "The bits stop at byte {}, where the signal drops out or a bit is stretched too long to read, and {bits} bit{} lost there; the block was read on behind, the length its header asks for saying how many. They are 0s here, never read, so the checksum proves nothing.",
+                from / 8,
+                if bits == 1 { " is" } else { "s are" }
+            ),
             Finding::StrayZero { .. } => {
                 "A stray 0x00 byte behind the header, which a tape copier leaves, is left out.".into()
             }
@@ -571,8 +590,11 @@ impl Finding {
             Finding::Voted { readings, .. } => format!(
                 "None of the {readings} readings of the channels and baselines reads it whole; each byte is the one most of them read where they are in step, and the checksum holds."
             ),
+            Finding::Joined { .. } => {
+                "None of the readings of the channels and baselines reads it whole, each losing it at its own place; it is joined from the start of one and the end of another, which agree where one hands over to the other, and the checksum holds.".into()
+            }
             Finding::Asymmetric { bits, .. } => format!(
-                "{bits} of its bits {} read from two half-waves that differ as no saver writes them: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
+                "{bits} of its bits {} read from two half-waves no saver writes as a bit, which differ too far or sum to more than any bit: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
                 if bits == 1 { "is" } else { "are" }
             ),
             Finding::LostLobe { .. } => {
@@ -614,10 +636,18 @@ impl Decoded {
         self.findings.iter().any(|f| matches!(f, Finding::PartialFinalByte { block, .. } if *block == i))
     }
 
+    /// The bits of block `i` a gap took, 0s never read ([`Finding::Dropout`]).
+    pub fn lost(&self, i: usize) -> Option<std::ops::Range<usize>> {
+        self.findings.iter().find_map(|f| match *f {
+            Finding::Dropout { block, from, bits } if block == i => Some(from..from + bits),
+            _ => None,
+        })
+    }
+
     /// What block `i` proves, given `proof` from its bytes: no more than [`proof::filled_out`]
-    /// allows where its last byte was filled out.
+    /// allows where its last byte was filled out, or a gap's bits.
     pub fn proof_of(&self, i: usize, proof: Proof) -> Proof {
-        if self.filled_out(i) {
+        if self.filled_out(i) || self.lost(i).is_some() {
             proof::filled_out(proof)
         } else {
             proof
@@ -774,6 +804,10 @@ pub fn decode_file(
 const PLAIN_SHARE: f32 = 0.5;
 
 /// [`decode_file`] through `filter` alone; `stereo` whether the recording has two channels.
+///
+/// A stereo recording with no channel chosen is decoded per channel (`best_channel`); one
+/// channel, or a mono recording, has the blocks none of its baselines reads whole joined from the
+/// start of one and the end of the other ([`crate::combine::join`]).
 #[allow(clippy::too_many_arguments)]
 fn decode_through(
     name: &str,
@@ -809,12 +843,18 @@ fn decode_through(
         }
         Channels::Best => Channel::Mix,
     };
-    decode_channel(name, bytes, channel, loaders, filter, window, inflate, progress, cancel).map(|(d, _)| d)
+    let (mut kept, readings) =
+        decode_channel(name, bytes, channel, loaders, filter, window, inflate, progress, cancel)?;
+    // One channel's baselines each lose a lobe at their own places, as two channels do; with two
+    // readings at most there is no vote, and the same samples narrow no gap.
+    join(&mut kept, &readings.iter().collect::<Vec<&Decoded>>(), None);
+    Ok(kept)
 }
 
 /// The decode `decode` makes of the mix, the left or the right channel that delivers most, the
 /// other two merged into it ([`crate::combine::merge`]), and the blocks none of them reads whole
-/// read again byte by byte from every reading of every channel ([`crate::combine::vote`]). A
+/// joined from the start of one reading and the end of another ([`crate::combine::join`]) or read
+/// again byte by byte from every reading of every channel ([`crate::combine::vote`]). A
 /// channel that cannot be decoded delivers nothing; when none can, the mix's error stands.
 fn best_channel(
     mut decode: impl FnMut(Channel, &mut dyn FnMut(Progress)) -> Result<Readings, DecodeError>,
@@ -822,7 +862,7 @@ fn best_channel(
 ) -> Result<Decoded, DecodeError> {
     const ORDER: [Channel; 3] = [Channel::Mix, Channel::Left, Channel::Right];
     let mut decodes = Vec::with_capacity(ORDER.len());
-    let mut readings = Vec::new();
+    let (mut readings, mut channels) = (Vec::new(), Vec::new());
     let mut most = 0;
     for (i, channel) in ORDER.into_iter().enumerate() {
         let got = decode(channel, &mut |p| {
@@ -834,12 +874,15 @@ fn best_channel(
             return Err(DecodeError::Cancelled);
         }
         decodes.push(got.map(|(kept, read)| {
+            channels.extend(std::iter::repeat_n(channel, read.len()));
             readings.extend(read);
             kept
         }));
     }
     let (i, mut kept) = keep_and_merge(decodes, |k| Source::Channel(ORDER[k]))?;
-    vote(&mut kept, &readings.iter().collect::<Vec<_>>());
+    let readings: Vec<&Decoded> = readings.iter().collect();
+    join(&mut kept, &readings, Some(Heard { channels: &channels, kept: ORDER[i] }));
+    vote(&mut kept, &readings);
     kept.findings.insert(0, Finding::Channel { kept: ORDER[i] });
     Ok(kept)
 }
@@ -1079,6 +1122,7 @@ fn read_faded(
             // A header expected by its flag answers as a header in every field; a block behind one, as
             // the block it asks for.
             let answers_it = b.used_bits == 8
+                && b.lost.is_none()
                 && match behind {
                     Some(_) => proof::between(None, &b.data, behind) >= Proof::Answer && to <= until,
                     None if had.first() == Some(&0x00) && want == proof::HEADER_LEN => {
@@ -1578,6 +1622,9 @@ pub(crate) fn rom_reading(b: RawBlock, expected: Option<usize>) -> Reading {
     if b.short {
         findings.push(Finding::Short { block: 0, expected: expected.unwrap_or(0), read: b.data.len() });
     }
+    if let Some(lost) = &b.lost {
+        findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
+    }
     Reading {
         scheme: ROM,
         findings,
@@ -1817,13 +1864,14 @@ fn bytes_from(r: &RawBlock) -> usize {
 }
 
 /// How far the ROM's reading `r` proves itself, read where a header in front asked for `expected`
-/// bytes: a last byte filled out with 0s proves nothing ([`proof::filled_out`]).
+/// bytes: a last byte filled out with 0s proves nothing ([`proof::filled_out`]), nor do a gap's
+/// bits ([`RawBlock::lost`]).
 fn rom_proof(r: &RawBlock, expected: Option<usize>) -> Proof {
     let proof = match expected {
         Some(n) => proof::answering(&r.data, n),
         None => proof::of(&r.data),
     };
-    if r.used_bits < 8 {
+    if r.used_bits < 8 || r.lost.is_some() {
         proof::filled_out(proof)
     } else {
         proof

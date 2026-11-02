@@ -8,16 +8,11 @@
 //! alone reads it; sampled audio is also read on the zero line and on the tracked baseline
 //! ([`Baseline`]) for a worn tape whose baseline wanders. No statistic says beforehand which reading
 //! is best, so each is decoded, one kept ([`select`]) and the rest merged in ([`merge`]); a block
-//! none of them reads whole is voted on byte by byte ([`vote`]). A decode is judged by its
+//! none of them reads whole is joined ([`join`]) or voted byte by byte ([`vote`]). A decode is judged by its
 //! verified bytes, not its block count: the shape score names the incumbent, ties going to the
 //! first, and the selection moves off it only to a decode that delivers every image the incumbent
-//! does plus more verified bytes (a header adds a name, which is no loaded material), then
-//! more bytes read by a turbo loader, whose blocks carry no check and are never verified
-//! ([`crate::proof::standard`]), unless the loader makes a check of its own: such a block is
-//! weighed and ranked, where its check holds, as the standard block its bytes are (`checked`).
-//! The blocks of a part a loader reads as one, a group from its start to its end, are one unit
-//! in the merge: the part enters whole or not at all, and only against another reading of the
-//! same part is it merged block by block, a sub-block that reading lacks entering inside the group.
+//! does plus more verified bytes (a header adds a name, which is no loaded material), then more
+//! bytes read by a turbo loader, which weigh as a standard block's where its own check holds (`checked`).
 
 use crate::entry::{Decoded, Extent, Finding, Loss, PilotHeard};
 use crate::proof::{self, asks, header_shaped, image, standard, Proof};
@@ -169,14 +164,11 @@ fn images<'a>(blocks: &'a [Block], checks: &[Option<Proof>]) -> BTreeSet<&'a [u8
     out
 }
 
-/// The shape of a decode: blocks that check out and headers that are answered, then payload;
-/// its loader's blocks weighed by their bytes alone.
+/// The shape of a decode: blocks that check out and headers that are answered, then payload.
 ///
 /// A block counts at [`Proof::Checksum`] or better; a header counts when it is shaped like one
-/// whose next block is as long as it declares, checksum or not, since a one-bit slip keeps a
-/// checksum good about half the time while spoiling the declared length. Without that pairing, a
-/// channel that reads pilot tones and headers as runs of 0xFF would outscore one that reads every
-/// block whole. A turbo loader's block counts as read, with its bytes.
+/// whose next block is as long as it declares and one of the two checks out. A turbo loader's
+/// block counts as read, with its bytes.
 pub fn shape(blocks: &[Block]) -> (usize, usize) {
     shape_by(blocks, &[])
 }
@@ -196,15 +188,26 @@ fn shape_by(blocks: &[Block], checks: &[Option<Proof>]) -> (usize, usize) {
             continue;
         }
         let Some(data) = standard(b) else { continue };
+        let checks = proof::of(data) >= Proof::Checksum;
+        // A one-bit slip keeps a checksum good about half the time while spoiling the declared
+        // length, and lies in one of the two.
         match header_shaped(data) {
-            Some(len) => pending = Some(len),
+            // Without the pairing, a channel that reads pilot tones and headers as runs of 0xFF
+            // would outscore one that reads every block whole.
+            Some(len) => pending = Some((len, checks)),
             None => {
-                if pending.take() == Some(data.len()) {
+                // Two fragments that both fail pair nothing: a long block cut at its runs of 1 bits
+                // leaves fragments whose lengths its content sets, and among them one under a 0x00
+                // byte whose bytes 12 and 13 give the next fragment's length, as often as it repeats.
+                if pending
+                    .take()
+                    .is_some_and(|(len, header_checks)| len == data.len() && (header_checks || checks))
+                {
                     pairs += 1;
                 }
             }
         }
-        if proof::of(data) >= Proof::Checksum {
+        if checks {
             count += 1;
             bytes += data.len() - 2;
         }
@@ -272,7 +275,8 @@ pub fn select_reading(readings: &[Option<&Decoded>]) -> usize {
 /// `others` that the checksum cannot tell it from ([`select_reading`]).
 ///
 /// A block whose last byte the decode filled out proves nothing ([`proof::filled_out`]): it is
-/// weighed with the bits it did not read set, under which the checksum the 0s complete fails.
+/// weighed with the bits it did not read set, under which the checksum the 0s complete fails; and
+/// so does one whose bits a gap took ([`Finding::Dropout`]), weighed with the first of them set.
 fn witnessed<'a, 'b>(
     d: &'a Decoded,
     others: impl Iterator<Item = &'b Decoded> + Clone,
@@ -291,6 +295,15 @@ fn witnessed<'a, 'b>(
         if let Some(read) = read {
             if let Some(data) = image_mut(&mut out.to_mut()[i]) {
                 *data.last_mut().expect("a byte to fill out") |= 0xFF >> read;
+            }
+            continue;
+        }
+        if let Some(lost) = d.lost(i) {
+            // One of the gap's bits set, under which a checksum the 0s complete fails.
+            if proof::xor_ok(&data) {
+                if let Some(data) = image_mut(&mut out.to_mut()[i]) {
+                    data[lost.start / 8] |= 0x80 >> (lost.start % 8);
+                }
             }
             continue;
         }
@@ -333,6 +346,8 @@ pub enum Source {
     Baseline(Baseline),
     /// The decode through the band-pass ([`crate::entry::tape_band`]).
     BandPass,
+    /// Two readings of one block, the start of one and the end of the other ([`join`]).
+    Joined,
 }
 
 /// What a segment of a reading holds, from nothing up: the one ladder every merge climbs.
@@ -371,7 +386,9 @@ const POSITION_TOL: f64 = 1000.0;
 /// a part of `base` is widened to the whole part, which is one unit (`run_at`). What enters: a
 /// block past chance ([`Proof::Verified`] or more) that the checksum tells apart from a read of
 /// the run that proves nothing (`told_apart`); a turbo loader's block over a run that proves
-/// nothing, where its bytes tell it from any read of the run; at the same rank, the same block
+/// nothing, where its bytes tell it from any read of the run; likewise a block read on behind a
+/// dropout to the length the header asks, over a run holding none that long (`read_on_over_short`);
+/// at the same rank, the same block
 /// read otherwise, where the run is one block of data as long, and a turbo loader's block whose
 /// own check holds over the ROM's reading of its very bytes, which never saw the loader named;
 /// or raw signal where `base` heard silence and read nothing proved, from another channel only,
@@ -529,10 +546,13 @@ fn merge_unit(
             let front = base.blocks[..run.start].iter().rev().find_map(standard);
             let behind = base.blocks[run.end..].iter().find_map(standard);
             let proof = donor.proof_of(j, proof::between(front, d, behind));
-            if proof < Proof::Checksum {
+            if proof >= Proof::Checksum {
+                rank_of(donor, j, proof, readings)
+            } else if read_on_over_short(base, &run, donor, j, front) {
+                read_rank(donor, j, readings)
+            } else {
                 return;
             }
-            rank_of(donor, j, proof, readings)
         }
     };
     let mut here = run.clone().filter_map(|i| rank_at(base, i, readings)).max().unwrap_or_else(|| {
@@ -770,6 +790,7 @@ fn merge_unit(
                 | Finding::ReadBy { .. }
                 | Finding::Measured { .. }
                 | Finding::BadChecksum { .. }
+                | Finding::Dropout { .. }
         );
         let about = f.block().filter(|k| unit.contains(k));
         if let (true, Some(k)) = (said, about) {
@@ -787,6 +808,7 @@ fn merge_unit(
             Source::Channel(channel) => Finding::FromChannel { block, channel },
             Source::Baseline(baseline) => Finding::FromBaseline { block, baseline },
             Source::BandPass => Finding::BandPass { block },
+            Source::Joined => Finding::Joined { block },
         });
     }
 }
@@ -822,12 +844,15 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
             asked
         };
         let span = base.extents[i];
-        let at: Vec<&[u8]> = readings
+        // A byte a gap took any bit of is no reading of it.
+        let at: Vec<Vec<Option<u8>>> = readings
             .iter()
             .filter_map(|r| {
                 (0..r.blocks.len()).filter(|&k| overlap(&r.extents[k], &span)).find_map(|k| {
                     let d = image(&r.blocks[k])?;
-                    Some(if r.filled_out(k) { &d[..d.len() - 1] } else { d })
+                    let d = if r.filled_out(k) { &d[..d.len() - 1] } else { d };
+                    let lost = r.lost(k).map_or(0..0, |l| l.start / 8..l.end.div_ceil(8));
+                    Some(d.iter().enumerate().map(|(b, &v)| (!lost.contains(&b)).then_some(v)).collect())
                 })
             })
             .collect();
@@ -868,14 +893,329 @@ pub fn vote(base: &mut Decoded, readings: &[&Decoded]) {
     }
 }
 
+/// Which channel of a stereo recording each of the readings [`join`] is given heard.
+///
+/// Only another channel is a second hearing of the tape: one channel's two baselines read the same
+/// samples, and the one that reads further into a dropout reads the hole's edge, a 1 there as
+/// readily as a 0.
+#[derive(Clone, Copy)]
+pub struct Heard<'a> {
+    /// One per reading, in order.
+    pub channels: &'a [Channel],
+    /// The channel the decode was kept from.
+    pub kept: Channel,
+}
+
+impl Heard<'_> {
+    /// The channel `reading`, one of `readings`, heard.
+    fn of(&self, readings: &[&Decoded], reading: &Decoded) -> Option<Channel> {
+        let k = readings.iter().position(|r| std::ptr::eq(*r, reading))?;
+        self.channels.get(k).copied()
+    }
+
+    /// The channel block `i` of `base` was read from: the one it was taken from, else the one kept.
+    fn channel_of(&self, base: &Decoded, i: usize) -> Channel {
+        base.findings
+            .iter()
+            .find_map(|f| match *f {
+                Finding::FromChannel { block, channel } if block == i => Some(channel),
+                _ => None,
+            })
+            .unwrap_or(self.kept)
+    }
+}
+
+/// The fewest bits two readings joined must agree over in a row, where the one hands over to the
+/// other ([`join`]): eight bytes.
+const JOIN_LEAST: usize = 64;
+
+/// Joins each block of `base` that proves nothing from the start of one of `readings` and the end
+/// of another ([`Finding::Joined`]).
+///
+/// A start is a reading's bits up to where they stop or a gap took them, an end the bits behind
+/// such a gap or all of them (`ends_of`); `in_step` puts an end in step with a start and `joined`
+/// hands over between them. Where exactly one join proves itself the block is that join's; where
+/// none does, `narrow` shrinks the gap, `heard` saying which channel each reading heard.
+pub fn join(base: &mut Decoded, readings: &[&Decoded], heard: Option<Heard<'_>>) {
+    let mut i = 0;
+    while i < base.blocks.len() {
+        let Some(data) = standard(&base.blocks[i]) else {
+            i += 1;
+            continue;
+        };
+        let asked = base.blocks[..i].iter().rev().find_map(standard).and_then(asks);
+        // A join proves itself where it answers the header in front, if one asks for the block
+        // (`Proof::Answer`), else where it is past chance (`Proof::Verified`).
+        let proves = |bytes: &[u8]| match asked {
+            Some(n) => proof::answering(bytes, n) == Proof::Answer,
+            None => proof::of(bytes) >= Proof::Verified,
+        };
+        let proven = match asked {
+            Some(n) => base.proof_of(i, proof::answering(data, n)) == Proof::Answer,
+            None => base.proof_of(i, proof::of(data)) >= Proof::Checksum,
+        };
+        if proven {
+            i += 1;
+            continue;
+        }
+        let span = base.extents[i];
+        // Each reading's block at its place: the reading, the block, its start and its end.
+        let pieces: Vec<(&Decoded, usize, Vec<bool>, Option<End>)> = readings
+            .iter()
+            .filter_map(|&r| {
+                let k = (0..r.blocks.len())
+                    .find(|&k| overlap(&r.extents[k], &span) && standard(&r.blocks[k]).is_some())?;
+                let (start, end) = ends_of(r, k, asked)?;
+                Some((r, k, start, end))
+            })
+            .collect();
+        let windows: Vec<Option<Windows>> = pieces
+            .iter()
+            .map(|(.., e)| e.as_ref().filter(|e| e.at.is_none()).map(|e| windows(&e.bits)))
+            .collect();
+        let mut joins: Vec<(Vec<u8>, usize)> = Vec::new();
+        for (a, (_, _, start, _)) in pieces.iter().enumerate() {
+            for (b, (.., end)) in pieces.iter().enumerate() {
+                let Some(end) = end.as_ref().filter(|_| a != b) else { continue };
+                let shifts = match (end.at, &windows[b]) {
+                    (Some(at), _) => vec![at as isize],
+                    (None, Some(w)) => in_step(start, w),
+                    (None, None) => continue,
+                };
+                // In step where the two agree last before the start stops (behind it the start went
+                // wrong): at a shift where the block's content repeats, or before the end slipped,
+                // they agree earlier.
+                let mut best: Vec<(usize, Vec<u8>)> = Vec::new();
+                for shift in shifts {
+                    let Some((run, bytes)) = joined(start, &end.bits, shift, asked) else { continue };
+                    match best.first().map(|(r, _)| *r) {
+                        Some(r) if r > run => {}
+                        Some(r) if r == run => best.push((run, bytes)),
+                        _ => best = vec![(run, bytes)],
+                    }
+                }
+                let [(_, bytes)] = &best[..] else { continue };
+                if proves(bytes) && !joins.iter().any(|(j, _)| j == bytes) {
+                    joins.push((bytes.clone(), b));
+                }
+            }
+        }
+        let [(bytes, b)] = &joins[..] else {
+            // Where no join proves the block, its gap narrows to the bits no reading of another
+            // channel read; without `heard`, the readings of one channel, none narrows.
+            if let Some(heard) = &heard {
+                let own = heard.channel_of(base, i);
+                let others: Vec<_> =
+                    pieces.iter().filter(|(r, ..)| heard.of(readings, r) != Some(own)).collect();
+                narrow(base, i, &others);
+            }
+            i += 1;
+            continue;
+        };
+        let (r, k, ..) = pieces[*b];
+        let mut donor = r.clone();
+        if let Some(d) = image_mut(&mut donor.blocks[k]) {
+            *d = bytes.clone();
+        }
+        donor.findings.retain(|f| {
+            f.block() != Some(k)
+                || !matches!(
+                    f,
+                    Finding::BadChecksum { .. }
+                        | Finding::PartialFinalByte { .. }
+                        | Finding::Dropout { .. }
+                        | Finding::Short { .. }
+                )
+        });
+        // It enters as the block of the reading whose end it took, as a block that proves itself
+        // enters from any reading (`merge`).
+        merge_unit(base, Source::Joined, &donor, k..k + 1, readings, Within::Whole);
+        let at = (0..base.blocks.len()).find(|&j| standard(&base.blocks[j]) == Some(&bytes[..]));
+        i = at.map_or(i + 1, |j| j + 1);
+    }
+}
+
+/// Narrows the gap in block `i` of `base` to the bits none of `pieces`, the readings of it, read
+/// ([`Finding::Dropout`]), where no join proves the block ([`join`]).
+///
+/// Each channel and baseline loses a dropout's bits from its own first to its own last, as the
+/// signal falls under its slicer and rises over it again; the block is the start that reads
+/// furthest, the gap, and the end that starts soonest. A start is taken where its last
+/// [`JOIN_LEAST`] bits before the gap kept's agree with the one kept, and an end where its first
+/// behind it do, so that each is in step with the block where it hands over. The block still
+/// proves nothing.
+fn narrow(base: &mut Decoded, i: usize, pieces: &[&(&Decoded, usize, Vec<bool>, Option<End>)]) {
+    let Some(lost) = base.lost(i) else { return };
+    let Some(data) = standard(&base.blocks[i]) else { return };
+    let bits: Vec<bool> = data.iter().flat_map(|&d| (0..8).map(move |b| d & (0x80 >> b) != 0)).collect();
+    let (before, behind) = (
+        lost.start.saturating_sub(JOIN_LEAST)..lost.start,
+        lost.end..(lost.end + JOIN_LEAST).min(bits.len()),
+    );
+    let start = pieces
+        .iter()
+        .map(|(_, _, s, _)| s)
+        .filter(|s| s.len() > lost.start && s[before.clone()] == bits[before.clone()])
+        .max_by_key(|s| s.len().min(lost.end));
+    let end = pieces
+        .iter()
+        .filter_map(|(.., e)| e.as_ref())
+        .filter_map(|e| {
+            e.at.filter(|&at| at < lost.end && at + e.bits.len() == bits.len()).map(|at| (at, &e.bits))
+        })
+        .filter(|(at, e)| behind.clone().all(|p| e[p - at] == bits[p]))
+        .min_by_key(|(at, _)| *at);
+    let from = start.map_or(lost.start, |s| s.len().min(lost.end));
+    let to = end.map_or(lost.end, |(at, _)| at.max(from));
+    if (from, to) == (lost.start, lost.end) {
+        return;
+    }
+    let mut bits = bits;
+    if let Some(s) = start {
+        bits[lost.start..from].copy_from_slice(&s[lost.start..from]);
+    }
+    if let Some((at, e)) = end {
+        bits[to..lost.end].copy_from_slice(&e[to - at..lost.end - at]);
+    }
+    let bytes: Vec<u8> =
+        bits.chunks(8).map(|c| c.iter().fold(0u8, |v, &one| v << 1 | u8::from(one))).collect();
+    let holds = proof::xor_ok(&bytes);
+    if let Some(d) = image_mut(&mut base.blocks[i]) {
+        *d = bytes;
+    }
+    base.findings.retain(
+        |f| !matches!(f, Finding::Dropout { block, .. } | Finding::BadChecksum { block } if *block == i),
+    );
+    let at =
+        base.findings.iter().position(|f| f.block().is_some_and(|b| b > i)).unwrap_or(base.findings.len());
+    base.findings.insert(at, Finding::Dropout { block: i, from, bits: to - from });
+    if !holds {
+        base.findings.insert(at, Finding::BadChecksum { block: i });
+    }
+}
+
+/// A reading's end of a block ([`join`]): its bits, and where the first of them lies in the block
+/// where a gap's length says ([`Finding::Dropout`]).
+struct End {
+    bits: Vec<bool>,
+    at: Option<usize>,
+}
+
+/// Block `k` of `r`, a reading of a block asked for `asked` bytes if a header asks: its start, the
+/// bits from the first up to where they stop or a gap took them, and its end, if it read on to
+/// the block's end, through a lost lobe where it lost one, which leaves the bits behind the loss a
+/// few bits out ([`join`]). A reading that stopped short of the block's end has none: a header
+/// in front says so ([`Finding::Short`]), or the signal behind where it stopped
+/// ([`Loss::Rest`]).
+fn ends_of(r: &Decoded, k: usize, asked: Option<usize>) -> Option<(Vec<bool>, Option<End>)> {
+    let data = standard(&r.blocks[k])?;
+    let used = r.findings.iter().find_map(|f| match f {
+        Finding::PartialFinalByte { block, used_bits, .. } if *block == k => Some(usize::from(*used_bits)),
+        _ => None,
+    });
+    let bits: Vec<bool> = data.iter().flat_map(|&d| (0..8).map(move |b| d & (0x80 >> b) != 0)).collect();
+    let read = used.map_or(bits.len(), |u| bits.len() - 8 + u);
+    let stopped = r.findings.iter().any(|f| match f {
+        Finding::Short { block, .. } => *block == k,
+        Finding::Lost { block: Some(block), what: Loss::Rest, .. } => *block == k,
+        _ => false,
+    });
+    if let Some(lost) = r.lost(k) {
+        let end = End { bits: bits[lost.end..].to_vec(), at: Some(lost.end) };
+        return Some((bits[..lost.start].to_vec(), Some(end)));
+    }
+    let start = bits[..read].to_vec();
+    let end =
+        (!stopped && asked.is_none_or(|n| data.len() == n)).then(|| End { bits: start.clone(), at: None });
+    Some((start, end))
+}
+
+/// Where each run of [`JOIN_LEAST`] bits of a reading that is not one byte repeated starts in it,
+/// by its bits ([`in_step`]).
+type Windows = std::collections::HashMap<u64, Vec<usize>>;
+
+/// The [`JOIN_LEAST`] bits of `bits` from `p`, as a word.
+fn window(bits: &[bool], p: usize) -> u64 {
+    bits[p..p + JOIN_LEAST].iter().fold(0u64, |w, &b| w << 1 | u64::from(b))
+}
+
+/// Whether a window's bits are more than one byte repeated, which a reading a bit out reads alike.
+fn varied(w: u64) -> bool {
+    w.rotate_left(8) != w
+}
+
+/// The [`Windows`] of `bits`.
+fn windows(bits: &[bool]) -> Windows {
+    let mut at = Windows::new();
+    for q in 0..bits.len().saturating_sub(JOIN_LEAST - 1) {
+        let w = window(bits, q);
+        if varied(w) {
+            at.entry(w).or_default().push(q);
+        }
+    }
+    at
+}
+
+/// Each shift that puts an end, by its [`Windows`] `end`, in step with `start`, the bit of the end
+/// at `i` lying at `i + shift` in the block, where some [`JOIN_LEAST`] bits of the two that are not
+/// one byte repeated agree.
+fn in_step(start: &[bool], end: &Windows) -> Vec<isize> {
+    let mut shifts = BTreeSet::new();
+    for p in 0..start.len().saturating_sub(JOIN_LEAST - 1) {
+        if let Some(qs) = end.get(&window(start, p)) {
+            shifts.extend(qs.iter().map(|&q| p as isize - q as isize));
+        }
+    }
+    shifts.into_iter().collect()
+}
+
+/// Where the last run ends that `start`, the first bits of one reading of a block, and `end`, the
+/// bits of another lying `shift` on in the block, agree over, and the bytes of the one handing over
+/// to the other in that run's middle; `None` where no run of [`JOIN_LEAST`] bits that are not one
+/// byte repeated is left.
+///
+/// The block is as long as a header asks, or else as the reading `end` is, to the byte: it read
+/// the block to its end. Bits `end` holds past the block's last byte are the boundary, as behind
+/// any block that proves where it ends. A shift that makes another length puts `end` in step
+/// over content the block repeats, and the rest of it, to the end, out of step.
+fn joined(start: &[bool], end: &[bool], shift: isize, asked: Option<usize>) -> Option<(usize, Vec<u8>)> {
+    let reach = usize::try_from(shift + end.len() as isize).ok()?;
+    let total = 8 * asked.unwrap_or(end.len().div_ceil(8));
+    if reach < total || reach >= total + 8 {
+        return None;
+    }
+    let from = usize::try_from(shift.max(0)).ok()?;
+    let other = |p: usize| end[(p as isize - shift) as usize];
+    // The last run that counts, and the one being read: where each starts, and whether its bits
+    // are more than one byte repeated.
+    let (mut last, mut run, mut varied) = (None, from, false);
+    for p in from..start.len().min(total) {
+        if start[p] != other(p) {
+            run = p + 1;
+            varied = false;
+            continue;
+        }
+        varied |= p >= run + 8 && start[p] != start[p - 8];
+        if varied && p + 1 - run >= JOIN_LEAST {
+            last = Some(run..p + 1);
+        }
+    }
+    let last = last?;
+    let cut = last.start + last.len() / 2;
+    let bits: Vec<bool> = start[..cut].iter().copied().chain((cut..total).map(other)).collect();
+    Some((last.end, bits.chunks(8).map(|c| c.iter().fold(0u8, |v, &one| v << 1 | u8::from(one))).collect()))
+}
+
 /// `n` bytes, each the value a majority of `readings` hold where they are in step, at least
 /// three of them; `None` where a byte has no such majority.
 ///
 /// A reading is in step from its first byte up to where it slips: from there it parts from the
 /// majority of all the readings in most of its bytes to its end, a byte it lacks parting too, as
 /// [`told_apart`] sets a slip aside. That majority is a first pass over every reading, from its
-/// first byte, whose slipped tails seldom agree with each other.
-fn by_majority(readings: &[&[u8]], n: usize) -> Option<Vec<u8>> {
+/// first byte, whose slipped tails seldom agree with each other. A reading holds no byte past its
+/// end, even where the first pass found no majority to part from there, nor one a gap took
+/// (`None`), which neither holds nor parts.
+fn by_majority(readings: &[Vec<Option<u8>>], n: usize) -> Option<Vec<u8>> {
     const LEAST: usize = 3;
     if readings.len() < LEAST {
         return None;
@@ -885,27 +1225,28 @@ fn by_majority(readings: &[&[u8]], n: usize) -> Option<Vec<u8>> {
         held.iter().copied().find(|&v| 2 * held.iter().filter(|&&h| h == v).count() > held.len())
     };
     let first: Vec<Option<u8>> = (0..n)
-        .map(|k| most(&readings.iter().filter_map(|r| r.get(k).copied()).collect::<Vec<u8>>()))
+        .map(|k| most(&readings.iter().filter_map(|r| r.get(k).copied().flatten()).collect::<Vec<u8>>()))
         .collect();
     let in_step: Vec<usize> = readings
         .iter()
         .map(|r| {
             let (mut slip, mut parted) = (n, 0);
             for k in (0..n).rev() {
-                if r.get(k).copied() != first[k] {
+                let held = r.get(k).copied();
+                if held != Some(None) && held.flatten() != first[k] {
                     parted += 1;
                     if 2 * parted > n - k {
                         slip = k;
                     }
                 }
             }
-            slip
+            slip.min(r.len())
         })
         .collect();
     (0..n)
         .map(|k| {
             let held: Vec<u8> =
-                readings.iter().zip(&in_step).filter(|&(_, &s)| k < s).map(|(r, _)| r[k]).collect();
+                readings.iter().zip(&in_step).filter(|&(_, &s)| k < s).filter_map(|(r, _)| r[k]).collect();
             if held.len() < LEAST {
                 return None;
             }
@@ -955,6 +1296,27 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof, readings: &[&Decoded]) -> Rank {
 fn read_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
     let (asymmetric, peak, alike) = ties_of(d, i, readings);
     Rank::Read { asymmetric, peak, alike }
+}
+
+/// Whether block `j` of `donor` read on behind a dropout to the length `front`, the header in
+/// front, asks ([`Finding::Dropout`]) where `run`, what `base` holds at its place, holds no block
+/// of bytes that long.
+///
+/// Such a block proves nothing, but it is the block at its length with the gap's bits lost,
+/// where `base` stopped at the gap or read nothing there, and enters as a turbo loader's block
+/// does, ranked as read: over raw signal, silence or a reading short of it, never over a block
+/// that proves itself or one read to its length.
+fn read_on_over_short(
+    base: &Decoded,
+    run: &Range<usize>,
+    donor: &Decoded,
+    j: usize,
+    front: Option<&[u8]>,
+) -> bool {
+    let Some(n) = front.and_then(asks) else { return false };
+    donor.lost(j).is_some()
+        && standard(&donor.blocks[j]).is_some_and(|d| d.len() == n)
+        && run.clone().all(|i| image(&base.blocks[i]).is_none_or(|b| b.len() < n))
 }
 
 /// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder: by its own check where
@@ -1173,4 +1535,32 @@ fn splice_into(base: &mut Decoded, range: Range<usize>, with: Vec<(Block, Extent
         Some(b) => *b < start,
         None => true,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vote_takes_no_byte_from_past_a_shorter_reading_s_end() {
+        // Three readings of four bytes, two of five, which part on the fifth: the first pass finds
+        // no majority there, so the short readings part from nothing, and still hold no fifth byte.
+        let held = |r: &[u8]| r.iter().map(|&v| Some(v)).collect::<Vec<_>>();
+        let (a, b) = (held(&[1, 2, 3, 4]), held(&[1, 2, 3, 4, 5]));
+        let voted = by_majority(&[a.clone(), a.clone(), a.clone(), b.clone(), held(&[1, 2, 3, 4, 6])], 5);
+        assert_eq!(voted, None);
+        assert_eq!(by_majority(&[a, b.clone(), b.clone(), b.clone()], 5), Some(vec![1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn a_byte_a_gap_took_has_no_vote() {
+        // Three readings whose second byte a gap took, as 0s, and two that read it: no majority
+        // of three holds it, and the 0s are no reading of it.
+        let gap = vec![Some(1), None, Some(3)];
+        let read = vec![Some(1), Some(7), Some(3)];
+        let voted = by_majority(&[gap.clone(), gap.clone(), gap.clone(), read.clone(), read.clone()], 3);
+        assert_eq!(voted, None);
+        let voted = by_majority(&[gap.clone(), gap, read.clone(), read.clone(), read], 3);
+        assert_eq!(voted, Some(vec![1, 7, 3]));
+    }
 }

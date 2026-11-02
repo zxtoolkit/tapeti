@@ -10,7 +10,7 @@ use common::{same_tape, span, stereo_wav, trash};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, vote, Source};
+use tapeti_decode::combine::{delivered, join, merge, select, select_reading, shape, vote, Heard, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
 use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::readers::Channel;
@@ -702,6 +702,42 @@ fn runs_of_one_byte_that_check_out_name_no_incumbent() {
     let scraps = [vec![standard(vec![0xFF; 6]); 7], vec![slipped]].concat();
     assert_eq!(chosen(&whole, &scraps, &whole), 0);
     assert!(shape(&scraps) < shape(&whole));
+}
+
+/// A header-shaped block declaring `len` bytes for the next, with its checksum good or spoiled.
+fn fragment_header(len: usize, checks: bool) -> Block {
+    let mut h = vec![0x00, 0x03];
+    h.extend(b"fragment  ");
+    h.extend((len as u16).to_le_bytes());
+    h.extend([0x00, 0x80, 0x00, 0x80]);
+    let mut h = checksummed(h);
+    if !checks {
+        h[1] ^= 0x01;
+    }
+    standard(h)
+}
+
+#[test]
+fn two_fragments_that_both_fail_pair_nothing_in_the_shape() {
+    // The tracked baseline reads a long block out of step and in fragments, cut at its runs of
+    // 1 bits: among them one that checks out by chance, and a 19-byte fragment under a 0x00 byte
+    // followed by one as long as its bytes 12 and 13 say, both failing.
+    let whole = [program("LONG", &[1, 2, 3, 4]), vec![lone_block(300)]].concat();
+    let mut broken = lone_block(30);
+    if let Body::Standard { data, .. } = &mut broken.body {
+        data[5] ^= 0x10;
+    }
+    let fragments =
+        [program("LONG", &[1, 2, 3, 4]), vec![lone_block(99), fragment_header(30, false), broken.clone()]]
+            .concat();
+    assert!(shape(&fragments) < shape(&whole), "{:?} {:?}", shape(&fragments), shape(&whole));
+    assert_eq!(select(&[&fragments, &whole]), 1);
+    // A one-bit slip lies in the header or in its block: the other checks out, and the pair
+    // still counts.
+    let slipped = [fragment_header(30, false), lone_block(30)];
+    let spoiled = [fragment_header(30, true), broken];
+    assert_eq!((shape(&slipped).0, shape(&spoiled).0), (2, 2));
+    assert_eq!(shape(&fragments[4..]).0, 0);
 }
 
 #[test]
@@ -1450,4 +1486,157 @@ fn a_marker_whose_zero_lobes_cancel_in_the_mix_is_read_on_a_channel() {
     let best = decode(&wav, Channels::Best);
     speedlock_whole(&best, &tape);
     assert_eq!(best.findings[0], Finding::Channel { kept: Channel::Left }, "{:?}", best.findings);
+}
+
+/// The bits of `data`, each byte's top bit first.
+fn bits_of(data: &[u8]) -> Vec<bool> {
+    data.iter().flat_map(|&d| (0..8).map(move |b| d & (0x80 >> b) != 0)).collect()
+}
+
+/// `bits` as bytes, the last filled out with 0s.
+fn bytes_of(bits: &[bool]) -> Vec<u8> {
+    bits.chunks(8).map(|c| (0..8).fold(0u8, |v, k| v << 1 | u8::from(c.get(k) == Some(&true)))).collect()
+}
+
+/// `blocks` with block `k`'s bytes replaced by `data`.
+fn with_data(blocks: &[Block], k: usize, data: Vec<u8>) -> Vec<Block> {
+    let mut blocks = blocks.to_vec();
+    if let Body::Standard { data: d, .. } = &mut blocks[k].body {
+        *d = data;
+    }
+    blocks
+}
+
+/// `base` joined from `readings`, heard by the channels `channels` in order, the first kept.
+fn joined_by(base: &Decoded, readings: &[&Decoded], channels: &[Channel]) -> Decoded {
+    let mut base = base.clone();
+    join(&mut base, readings, Some(Heard { channels, kept: channels[0] }));
+    base
+}
+
+/// `base` joined from `readings`, each heard by a channel of its own: the mix, the left, the right.
+fn joined(base: &Decoded, readings: &[&Decoded]) -> Decoded {
+    joined_by(base, readings, &[Channel::Mix, Channel::Left, Channel::Right][..readings.len()])
+}
+
+#[test]
+fn a_block_each_reading_loses_at_its_own_place_is_joined_from_the_start_of_one_and_the_end_of_another() {
+    // A block no header asks for. One reading stops at byte 250, where a lobe was lost; another
+    // reads on through a loss at byte 100 to the block's end, three bits short from there. Neither
+    // checks out.
+    let tape = [program("A", &[1, 2, 3]), vec![lone_block(400)]].concat();
+    let data = datas(&tape)[2].clone();
+    let mut stopped = laid(with_data(&tape, 2, data[..250].to_vec()), 0.0);
+    stopped.findings = vec![
+        Finding::BadChecksum { block: 2 },
+        Finding::Lost { block: Some(2), pulses: 999, what: Loss::Rest },
+    ];
+    let mut bits = bits_of(&data);
+    bits.drain(805..808);
+    let mut slipped = laid(with_data(&tape, 2, bytes_of(&bits)), 0.0);
+    slipped.findings = vec![
+        Finding::PartialFinalByte { block: 2, used_bits: 5, completes: false },
+        Finding::BadChecksum { block: 2 },
+    ];
+    let got = joined(&stopped, &[&stopped, &slipped]);
+    assert_eq!(datas(&got.blocks), datas(&tape));
+    assert_eq!(got.findings, [Finding::Joined { block: 2 }]);
+    // Stopped at byte 101, the first is in step with the second for 3 bits only: no join.
+    let mut early = laid(with_data(&tape, 2, data[..101].to_vec()), 0.0);
+    early.findings = stopped.findings.clone();
+    assert_eq!(joined(&early, &[&early, &slipped]), early);
+}
+
+#[test]
+fn a_gap_a_dropout_took_is_filled_from_a_reading_that_read_past_it() {
+    // A block a header asks 302 bytes for: one reading lost 37 bits from bit 803 to a dropout and
+    // read on behind it, another stopped at byte 140, past the gap. Its start and the first's end
+    // hold the block, and the checksum holds.
+    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
+    let data = datas(&tape)[1].clone();
+    let mut bits = bits_of(&data);
+    bits[803..840].fill(false);
+    let mut gapped = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
+    gapped.findings =
+        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 803, bits: 37 }];
+    let mut short = laid(with_data(&tape, 1, data[..140].to_vec()), 0.0);
+    short.findings =
+        vec![Finding::BadChecksum { block: 1 }, Finding::Short { block: 1, expected: 302, read: 140 }];
+    let got = joined(&gapped, &[&gapped, &short]);
+    assert_eq!(datas(&got.blocks), datas(&tape));
+    assert_eq!(got.findings, [Finding::Joined { block: 1 }]);
+}
+
+#[test]
+fn a_gap_no_reading_reads_through_narrows_to_the_bits_none_read() {
+    // Two readings lose one dropout, from bit 803 to 840 and from 808 to 836: neither reads
+    // through it, and the block keeps the bits either read, the gap the 28 neither did.
+    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
+    let data = datas(&tape)[1].clone();
+    let gapped = |from: usize, to: usize| {
+        let mut bits = bits_of(&data);
+        bits[from..to].fill(false);
+        let mut d = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
+        d.findings =
+            vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from, bits: to - from }];
+        d
+    };
+    let (wide, narrow) = (gapped(803, 840), gapped(808, 836));
+    let got = joined(&wide, &[&wide, &narrow]);
+    assert_eq!(got.blocks, narrow.blocks);
+    assert_eq!(got.findings, narrow.findings);
+    // The narrower one a reading of the same channel, the other baseline of the same samples: its
+    // bits at the hole's edge are no second hearing, and the gap stays.
+    let same = joined_by(&wide, &[&wide, &narrow], &[Channel::Left, Channel::Left]);
+    assert_eq!(same, wide);
+    // Both readings of the left channel, the one kept, and the block taken from the right: the left's
+    // readings are another hearing of it, and the gap narrows.
+    let mut taken = wide.clone();
+    taken.findings.push(Finding::FromChannel { block: 1, channel: Channel::Right });
+    let got = joined_by(&taken, &[&wide, &narrow], &[Channel::Left, Channel::Left]);
+    assert!(got.findings.contains(&Finding::Dropout { block: 1, from: 808, bits: 28 }), "{:?}", got.findings);
+}
+
+#[test]
+fn a_block_read_on_behind_a_dropout_enters_over_a_reading_that_stopped_at_it() {
+    // A block a header asks 302 bytes for: the reading kept stopped at byte 100, at the dropout,
+    // another read on behind it with 37 bits from bit 803 lost. No join proves the block, which
+    // still proves nothing, but it comes in at its length with the gap said, where the short one was.
+    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
+    let data = datas(&tape)[1].clone();
+    let mut bits = bits_of(&data);
+    bits[803..840].fill(false);
+    let mut gapped = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
+    gapped.findings =
+        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 803, bits: 37 }];
+    let mut short = laid(with_data(&tape, 1, data[..100].to_vec()), 0.0);
+    short.findings =
+        vec![Finding::BadChecksum { block: 1 }, Finding::Short { block: 1, expected: 302, read: 100 }];
+    let left = Source::Channel(Channel::Left);
+    let got = joined(&combined(&short, &[(left, &gapped)]), &[&short, &gapped]);
+    assert_eq!(datas(&got.blocks), datas(&gapped.blocks));
+    assert_eq!(
+        got.findings,
+        [
+            Finding::BadChecksum { block: 1 },
+            Finding::Dropout { block: 1, from: 803, bits: 37 },
+            Finding::FromChannel { block: 1, channel: Channel::Left },
+        ]
+    );
+    // A third reading, of the right channel, that lost the dropout from bit 810 to 830 narrows the
+    // gap to its 20 bits.
+    let mut narrower = bits_of(&data);
+    narrower[810..830].fill(false);
+    let mut third = laid(with_data(&tape, 1, bytes_of(&narrower)), 0.0);
+    third.findings =
+        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 810, bits: 20 }];
+    let got = joined(&combined(&short, &[(left, &gapped)]), &[&short, &gapped, &third]);
+    assert_eq!(datas(&got.blocks), datas(&third.blocks));
+    assert!(got.findings.contains(&Finding::Dropout { block: 1, from: 810, bits: 20 }), "{:?}", got.findings);
+    // Over a reading of the block at its length, failing, the gapped one does not enter: the bits
+    // the gap took were read there.
+    let failed = laid(flipped(&tape, 1, &[150], 1), 0.0);
+    let mut failed_said = failed.clone();
+    failed_said.findings = vec![Finding::BadChecksum { block: 1 }];
+    assert_eq!(combined(&failed_said, &[(left, &gapped)]), failed_said);
 }

@@ -137,6 +137,8 @@ enum Said {
     NoBlockPieces,
     /// No block read in the whole recording, where a reading heard a pilot the ROM locks on.
     NoBlockPilot,
+    /// Bits a gap or a stretched bit took, the block read on behind them.
+    Dropout,
 }
 
 /// A decode against the tape.
@@ -196,6 +198,7 @@ fn outcome(got: &Decoded, want: &[Block], speed: (f64, f64)) -> Outcome {
             Finding::NoBlock { pilot: PilotHeard::None, .. } => Some(Said::NoBlock),
             Finding::NoBlock { pilot: PilotHeard::Pieces, .. } => Some(Said::NoBlockPieces),
             Finding::NoBlock { pilot: PilotHeard::Whole, .. } => Some(Said::NoBlockPilot),
+            Finding::Dropout { .. } => Some(Said::Dropout),
             _ => None,
         })
         .collect();
@@ -412,8 +415,8 @@ fn dropped(blocks: &[Block], len: f64) -> Judged {
 
 /// A dropout under the envelope's ±10 ms lets no edge through, and one long pulse ends the
 /// block. Behind a header, the tracked baseline still finds the half-waves either side of a hole up to
-/// 1.25 ms; from 1.5 ms the block stops there, short of the length asked for with a bad checksum,
-/// and the rest of its bits play as its pause, said as lost. A hole is 2.1 ms for every 0.1 mm of tape a
+/// 1.25 ms; from 1.5 ms the bits stop there and are read on behind the hole, the length asked for
+/// saying how many it took, which are 0s under a bad checksum. A hole is 2.1 ms for every 0.1 mm of tape a
 /// speck of oxide or a crease takes away.
 const DROPOUT_WHOLE_MS: f64 = 1.25;
 const DROPOUT_LOSS_MS: f64 = 1.5;
@@ -424,7 +427,7 @@ const HEADERLESS_DROPOUT_LOSS_MS: f64 = 1.25;
 const DROPOUT_GRID_MS: [f64; 12] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 40.0];
 
 fn dropout_lost() -> Judged {
-    (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Short, Said::Lost]), Vec::new())
+    (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Dropout]), Vec::new())
 }
 
 fn headerless_dropout_lost() -> Judged {
@@ -454,6 +457,30 @@ fn dropout_sweeps() {
         headerless_dropout_lost(),
         |len| dropped(&headerless(), len),
     );
+}
+
+#[test]
+fn a_dropout_in_a_mono_recording_keeps_every_bit_either_baseline_lost_in_its_gap() {
+    // A 2 ms hole: the zero line stops at bit 682 and reads on behind three bits, the tracked
+    // baseline reads 682 and 684 at the hole's edge, as 0s where the tape has 1s. The same
+    // samples are no second hearing, so the gap keeps all three, and every bit outside it is the tape's.
+    let blocks = tape();
+    let at = bits_at(&blocks, 1) + ms(500.0);
+    let x = dropout(&render(&blocks), at, ms(2.0), 0.0);
+    let got = decode(&encode_wav(&x, RATE, 16), Channels::Only(Channel::Mix));
+    assert_eq!(
+        got.findings[1..],
+        [Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 682, bits: 3 }]
+    );
+    let bits = |b: &Block| match &b.body {
+        Body::Standard { data, .. } => {
+            data.iter().flat_map(|&d| (0..8).map(move |k| d & (0x80 >> k) != 0)).collect::<Vec<bool>>()
+        }
+        _ => Vec::new(),
+    };
+    let (read, want) = (bits(&got.blocks[1]), bits(&blocks[1]));
+    assert_eq!(read.len(), want.len());
+    assert!((0..read.len()).filter(|p| !(682..685).contains(p)).all(|p| read[p] == want[p]));
 }
 
 /// The sample where the header's bits start: behind its 8,063 pilot pulses and the sync pair.
@@ -619,7 +646,7 @@ const DRAG_LOSS: f64 = 1.59;
 const DRAG_GRID: [f64; 11] = [1.1, 1.2, 1.3, 1.4, 1.45, 1.5, 1.55, 1.58, 1.59, 1.65, 1.8];
 
 fn drag_lost() -> Judged {
-    (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Short, Said::Lost]), Vec::new())
+    (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Collapsed, Said::Dropout]), Vec::new())
 }
 
 #[test]
