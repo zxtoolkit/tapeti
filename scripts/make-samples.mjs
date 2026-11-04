@@ -20,6 +20,8 @@
 //                                  behind a sync pair, at 2,450 / 1,225 Hz, the keys in the group name
 //   Tapeti demo (second side).tzx  a tape's second side: turbo blocks at timings a little off any
 //                                  loader's nominals, with no BASIC loader in front to name the loader
+//   Tapeti demo (BleepLoad).tzx    a BleepLoad tape: a loader block carrying the texts and the length
+//                                  code, group 1 as a chain of sub-blocks, a tone, group 2
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -439,6 +441,80 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a BleepLoad tape -----------------------------------------------------------------
+  //
+  // A sub-block is 0x109 + n bytes between a flag and the ROM's parity byte, at the ROM's timings;
+  // the groups behind group 1 are 0x10B bytes each. The tone between groups is a pilot with no sync.
+  const bleepLoader = () => {
+    const body = filler(512, 31);
+    // LD A,8 / LD (FF15h),A sets the first sub-block's length, which the routine reads by
+    // LD A,(FF15h) / LD DE,0109h.
+    body.set([0x3e, 0x08, 0x32, 0x15, 0xff], 0x16);
+    body.set([0x3a, 0x15, 0xff, 0x11, 0x09, 0x01], 0x11f);
+    // "Loading" and "Block ?" 0x19 bytes apart name the loader.
+    body.set(latin1('Loading'), 0x16e);
+    body.set(latin1('Block ?'), 0x187);
+    return body;
+  };
+  // Stored from FE00h: byte 0x102 the index, 0x103 the load address, 0x105 k, and the code the loader
+  // jumps to at 0x106 + k with the next length's byte at 0x109 + k.
+  /** A sub-block: `n` the loader's count beyond 0x109 (0 for a group's), `k` and `code` where
+   *  group 1's loader jumps, `next` the length it sets for the next sub-block, `end` a group's last. */
+  const subBlock = ({ n, index, load, k = 2, code = [0xc3, 0x1b, 0xcd], next = 1, end = false }, seed) => {
+    const len = 0x10b + n;
+    const d = new Uint8Array(len);
+    d.set(filler(len, seed));
+    d[0] = 0xff;
+    d[1] = 0x64;
+    d[0x102] = index;
+    d[0x103] = load & 0xff;
+    d[0x104] = load >> 8;
+    d[0x105] = k;
+    if (n) {
+      d.set(code, 0x106 + k);
+      d[0x109 + k] = (next - 1) | 0x40;
+    }
+    // Byte 0x106 less one is byte 0x104 in a group's last sub-block.
+    d[0x106] = (d[0x104] + (end ? 1 : 2)) & 0xff;
+    // A group's first has index 0 and the XOR of bytes 2 to 0x108 at 0x109.
+    d[0x109] = checksum(d, 2, 0x109);
+    if (n) d[0x109 + n] = checksum(d, 1, 0x109 + n);
+    d[len - 1] = checksum(d, 0, len - 1);
+    return d;
+  };
+  const bleepBlock = (data, pause) => block(0x11, { pilot: 2168, sync1: 667, sync2: 735, zero: 855, one: 1710, pilotLen: 250, usedBits: 8, pause, data });
+  const bleepload = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (BleepLoad)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'BleepLoad: a loader block, group 1 as a chain, a tone, group 2' },
+        { type: 0xff, text: 'Synthetic tape in the form BleepLoad releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: demoBasic.length, param1: 10, param2: demoBasic.length }),
+    block(0x10, { pause: 1000, data: romData(0xff, demoBasic) }),
+    headerBlock({ type: 3, typeName: '', name: 'demo1', length: 512, param1: 0xcd00, param2: 32768 }),
+    block(0x10, { pause: 500, data: romData(0xff, bleepLoader()) }),
+    // Group 1 is the chain the jumps walk (JP CD1Bh, the loader's loop) until one jumps away
+    // (JP 5B00h), whose code reads one sub-block more.
+    groupStart('BleepLoad group 1'),
+    bleepBlock(subBlock({ n: 8, index: 0, load: 0xc900, next: 5 }, 41), 0),
+    bleepBlock(subBlock({ n: 5, index: 1, load: 0xcf00, code: [0xc3, 0x00, 0x5b], next: 3 }, 42), 0),
+    bleepBlock(subBlock({ n: 3, index: 2, load: 0x5b00 }, 43), 0),
+    groupEnd(),
+    tone(1500),
+    block(0x20, { pause: 400 }),
+    groupStart('BleepLoad group 2'),
+    bleepBlock(subBlock({ n: 0, index: 0, load: 0x8000 }, 44), 0),
+    bleepBlock(subBlock({ n: 0, index: 1, load: 0x8100, end: true }, 45), 1000),
+    groupEnd(),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -461,6 +537,7 @@ try {
   write('Tapeti demo (SpeedLock 2).tzx', verify('SpeedLock 2', speedlock2));
   write('Tapeti demo (SpeedLock 7).tzx', verify('SpeedLock 7', speedlock7));
   write('Tapeti demo (second side).tzx', verify('second side', secondSide));
+  write('Tapeti demo (BleepLoad).tzx', verify('BleepLoad', bleepload));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

@@ -15,8 +15,8 @@ use crate::combine::{join, merge, vote, Heard, Source};
 use crate::fallback::{
     block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
-use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, ROM};
-use crate::loaders::{recognise, speedlock, Loader, Loaders, Signature};
+use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ROM};
+use crate::loaders::{bleepload, recognise, speedlock, Loader, Loaders, Signature, BLEEPLOAD};
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
 use crate::readers::{read, Channel, Csw, ReadError, Recording, Sound};
@@ -1337,7 +1337,10 @@ pub fn decode_pulses_as(
 /// again by timings measured from them, the two readings weighed as a loader's and the ROM's
 /// are (`measured_reading`, `by_loader`): a turbo block no loader in front named, such as a
 /// tape's second side. SpeedLock's reader is no scheme, so while it is in force the same route
-/// reads a block whose lock and bytes come before any part's.
+/// reads a block whose lock and bytes come before any part's. While BleepLoad is in force, each
+/// sub-block is read at the length its loader's code asks, read off the blocks before it
+/// ([`bleepload::asks`]), by its scheme and by the ROM's alike, and a sub-block the loader
+/// asked for and read whole is its (`bleepload_reading`).
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1375,11 +1378,17 @@ fn decode_pulses_from(
         // pilot must not start among them.
         let mut search = bits_end.max(pos);
         let mut train = false;
+        // Whether the reading is a BleepLoad sub-block its loader asked for, inside its group.
+        let mut sub_block = false;
         // What the SpeedLock parts read so far say of the next: the table Block 1 carries, and the
         // count a clicking part's bursts hold.
         let ahead = speedlock::ahead(&out.blocks);
         let mut found = loop {
-            let rom = next_block(pulses, search, expected, &ROM, cancel);
+            // What BleepLoad's loader asks of the next sub-block, where it is in force and its walk
+            // goes on; else the length a ROM header asked for, if one did.
+            let ask = (loader == Loader::Bleepload).then(|| bleepload::asks(&out.blocks)).flatten();
+            let asked = ask.as_ref().map_or(expected, |a| Some(a.len()));
+            let rom = next_block(pulses, search, asked, &ROM, cancel);
             let found = match loader {
                 Loader::Rom => {
                     // A composite part's lead-in is a pilot the ROM locks on as well, so a part is
@@ -1389,9 +1398,7 @@ fn decode_pulses_from(
                     let part = (loaders == Loaders::Recognised)
                         .then(|| speedlock::part(pulses, search, until, true, cancel, &ahead))
                         .flatten()
-                        .filter(|p| {
-                            rom.as_ref().is_none_or(|r| p.lock < r.lock || !rom_over_part(r, expected))
-                        });
+                        .filter(|p| rom.as_ref().is_none_or(|r| p.lock < r.lock || !rom_over_part(r, asked)));
                     match part {
                         Some(part) => {
                             train = true;
@@ -1400,9 +1407,9 @@ fn decode_pulses_from(
                         None => {
                             let measured = rom
                                 .as_ref()
-                                .filter(|b| loaders == Loaders::Recognised && measurable(b, expected))
+                                .filter(|b| loaders == Loaders::Recognised && measurable(b, asked))
                                 .and_then(|b| measured_reading(pulses, b, search, cancel));
-                            by_loader(pulses, rom, measured, expected)
+                            by_loader(pulses, rom, measured, asked)
                         }
                     }
                 }
@@ -1413,12 +1420,40 @@ fn decode_pulses_from(
                     // measured from them where the ROM's lock and bytes come before any part's.
                     let measured = rom
                         .as_ref()
-                        .filter(|b| measurable(b, expected))
+                        .filter(|b| measurable(b, asked))
                         .filter(|b| part.as_ref().is_none_or(|p| bytes_from(b) <= p.lock))
                         .and_then(|b| measured_reading(pulses, b, search, cancel));
-                    by_loader(pulses, rom, measured.or(part), expected)
+                    by_loader(pulses, rom, measured.or(part), asked)
                 }
-                l => by_loader(pulses, rom, own_reading(pulses, search, l, cancel, &ahead), expected),
+                Loader::Bleepload => {
+                    let own = next_block(pulses, search, asked, &BLEEPLOAD, cancel);
+                    // A group looked for behind a group's end is there where the sub-block read at
+                    // the reader's length opens one; else nothing asked for the block, and both read
+                    // it again as a block of its own length.
+                    let opened = own.as_ref().is_some_and(|b| bleepload::opens_group(&b.data));
+                    let (rom, own, ask) = match ask {
+                        Some(a) if a.probe() && !opened => (
+                            next_block(pulses, search, None, &ROM, cancel),
+                            next_block(pulses, search, None, &BLEEPLOAD, cancel),
+                            None,
+                        ),
+                        ask => (rom, own, ask),
+                    };
+                    let asked = ask.as_ref().map(bleepload::Ask::len);
+                    sub_block = ask.is_some();
+                    // A sub-block the loader asked for, read whole at that length through its own
+                    // lock, is the loader's at that pilot whatever the ROM's reading of it proves.
+                    let whole = |b: &RawBlock| asked == Some(b.data.len()) && !b.short && b.used_bits == 8;
+                    match (rom, own) {
+                        (Some(r), Some(t)) if whole(&t) && !(r.lock < t.lock && bytes_from(&r) <= t.lock) => {
+                            Some(bleepload_reading(t, ask.as_ref()))
+                        }
+                        (rom, own) => {
+                            by_loader(pulses, rom, own.map(|b| bleepload_reading(b, ask.as_ref())), asked)
+                        }
+                    }
+                }
+                l => by_loader(pulses, rom, own_reading(pulses, search, l, cancel, &ahead), asked),
             };
             // A standard block holds at most `STANDARD_MOST` bytes, so a reading of more by the
             // ROM's loop, such as one through SpeedLock's mid-syncs, is no block: its signal
@@ -1455,6 +1490,13 @@ fn decode_pulses_from(
             }
             break;
         };
+        // A BleepLoad group its walk broke off inside ends where what follows is no sub-block of
+        // it, so that every group start has its end.
+        if !sub_block && bleepload::open_group(&out.blocks) {
+            out.blocks.push(Block::new(Body::GroupEnd));
+            let here = at(reading.start());
+            out.extents.push(Extent { start: here, end: here, signal_end: here });
+        }
 
         let index = out.blocks.len();
         for mut f in reading.findings {
@@ -1496,6 +1538,11 @@ fn decode_pulses_from(
         bits_end = reading.bits_end;
         let done = from + (to - from) * (pos as f32 / pulses.len() as f32);
         progress(Progress { pulses_read: pos, pulses: pulses.len(), blocks: out.blocks.len(), done });
+    }
+    if bleepload::open_group(&out.blocks) {
+        out.blocks.push(Block::new(Body::GroupEnd));
+        let here = at(pulses.len());
+        out.extents.push(Extent { start: here, end: here, signal_end: here });
     }
     speedlock::name_parts(&mut out.blocks);
     if out.blocks.is_empty() {
@@ -1665,6 +1712,33 @@ fn turbo_reading(b: RawBlock, loader: Loader, scheme: &Scheme) -> Reading {
     }
 }
 
+/// BleepLoad's reading `b` of a sub-block its loader asked for (`ask`), or of a block of its own
+/// length where nothing asked: a turbo block at the ROM's timings ([`turbo_reading`]), with its
+/// group's start in front where it is a group's first and its end behind where the group ends
+/// there ([`bleepload::Ask::closes`]). A sub-block short of the length asked stopped short
+/// ([`Loss::Rest`]).
+fn bleepload_reading(b: RawBlock, ask: Option<&bleepload::Ask>) -> Reading {
+    let Some(ask) = ask else { return turbo_reading(b, Loader::Bleepload, &BLEEPLOAD) };
+    let short = b.short;
+    let closes = short || b.used_bits < 8 || ask.closes(&b.data);
+    let (first, group) = (ask.first(), ask.group());
+    let mut r = turbo_reading(b, Loader::Bleepload, &BLEEPLOAD);
+    r.cut = short;
+    let (start, end) = (r.start(), r.end);
+    if first {
+        for f in &mut r.findings {
+            if let Some(k) = f.block_mut() {
+                *k += 1;
+            }
+        }
+        r.blocks.insert(0, (Body::GroupStart { name: format!("{}{group}", bleepload::GROUP) }, start..start));
+    }
+    if closes {
+        r.blocks.push((Body::GroupEnd, end..end));
+    }
+    r
+}
+
 /// The reading of the pulses from `search` by timings measured from `b`, the ROM's reading of a
 /// block behind a pilot its own lock took; `None` where `b`'s bits are not a loader's two
 /// classes the ROM reads as one ([`measure`]).
@@ -1773,7 +1847,10 @@ fn bit_pairs(pulses: &[Pulse], b: &RawBlock) -> ([f64; 2], [f64; 2]) {
 /// locked earlier: a tone that runs straight into the pilot, as a decryption stage can, is
 /// leader to the ROM's loop, whose window is wider than the pilot's own. A SpeedLock part whose
 /// check holds prevails at one pilot unless the ROM's reading answers or is a header it honours
-/// (`rom_over_part`). For any other reading at one pilot, where both read the same bytes because
+/// (`rom_over_part`). A loader whose own lock checks fewer leader pairs than the ROM's, as
+/// BleepLoad's does, prevails at one pilot where its lock was whole and the ROM's reading stands
+/// behind a short leader: the ROM's `LD-LEADER` would not have locked there, so the ROM is not what
+/// loads the block. For any other reading at one pilot, where both read the same bytes because
 /// the loader's bits are the ROM's own shape, as Paul Owens' are, the timing decides first
 /// (`saved_by`). Then the ROM's prevails where its bytes prove themselves
 /// past chance ([`Proof::Verified`]), which a turbo loader's never do; where they are a header the
@@ -1812,6 +1889,9 @@ fn by_loader(
         // A loader whose lock checks fewer leader pairs than the ROM's, as BleepLoad's does, prevails
         // where its lock was whole and the ROM's reading stands behind a short leader: the ROM's
         // `LD-LEADER` would not have locked there, so the ROM is not what loads the block.
+        (Some(r), Some(t)) if r.short_leader && t.scheme.leader_pairs < LEADER_PAIRS && whole_lock(&t) => {
+            Some(t)
+        }
         (Some(r), Some(t)) => {
             let proof = rom_proof(&r, expected);
             // The ROM reads a loader's bits as one value repeated, none of whose pairs times its
@@ -1891,6 +1971,12 @@ fn rom_proof(r: &RawBlock, expected: Option<usize>) -> Proof {
 fn rom_over_part(r: &RawBlock, expected: Option<usize>) -> bool {
     let honoured = r.used_bits == 8 && proof::asks(&r.data).is_some();
     rom_proof(r, expected) >= Proof::Answer || honoured
+}
+
+/// Whether the lock of `t`'s loader took its leader whole: no block of it stands on a short
+/// leader ([`Finding::ShortLeader`]).
+fn whole_lock(t: &Reading) -> bool {
+    !t.findings.iter().any(|f| matches!(f, Finding::ShortLeader { .. }))
 }
 
 /// Whether `t` is a SpeedLock part whose check holds: the check its reader asks of a part where

@@ -191,17 +191,29 @@ pub fn bound(lp: Loop, frame: &Frame, n: &Nominal, what: Quantity, from: f64, st
 }
 
 /// Each `(what, at, past)`: every phase loads the block with `what` at `at`, and some phase does
-/// not one step further from the nominal. And the pilot the lock needs: 2,126 half-waves, called
-/// with `B` at 0, for the second's wait and 256 pairs; two more where the caller's `B` leaves the
-/// wait its longest.
+/// not one step further from the nominal. And the pilot the ROM's lock needs: 2,126 half-waves,
+/// called with `B` at 0, for the second's wait and 256 pairs; two more where the caller's `B`
+/// leaves the wait its longest ([`holds_locking`]).
 pub fn holds(lp: Loop, frame: &Frame, n: &Nominal, bounds: &[(Quantity, f64, f64)]) {
+    holds_locking(lp, frame, n, bounds, (2126.0, 2128.0));
+}
+
+/// [`holds`] for a loop whose lock needs `lock` pilot half-waves: called with `B` at 0, and
+/// where the caller's `B` leaves its wait the longest.
+pub fn holds_locking(
+    lp: Loop,
+    frame: &Frame,
+    n: &Nominal,
+    bounds: &[(Quantity, f64, f64)],
+    lock: (f64, f64),
+) {
     for &(what, at, past) in bounds {
         assert!(every(lp, frame, n, what, at), "{what:?} at {at}: every phase loads");
         assert!(!every(lp, frame, n, what, past), "{what:?} at {past}: some phase does not");
     }
     let count = |entry, x| every_entered(lp, entry, frame, n, Quantity::PilotCount, x);
-    assert!(count(Some(0), 2126.0) && !count(Some(0), 2125.0), "the pilot's count, B at 0");
-    assert!(count(None, 2128.0) && !count(None, 2127.0), "the pilot's count, the longest wait");
+    assert!(count(Some(0), lock.0) && !count(Some(0), lock.0 - 1.0), "the pilot's count, B at 0");
+    assert!(count(None, lock.1) && !count(None, lock.1 - 1.0), "the pilot's count, the longest wait");
 }
 
 /// The short half of a bit, the other making up its pair, for both bits and both halves.

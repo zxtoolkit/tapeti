@@ -19,7 +19,7 @@ use tapeti_decode::pulses::Pulse;
 
 /// The loader's loops: the ROM's `LD-BYTES`, or another loader's copy of it with its own
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
-/// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`]).
+/// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -36,9 +36,12 @@ pub struct Loop {
     /// From the edge a restart sees to the first read of the unchecked pair, where the search
     /// left `B` at 0: the edge routine's exit, `LD HL,0415h`, 1,045 passes of `DJNZ` (256 turns,
     /// 3,349 T a pass with `DEC HL … JR NZ`) and the calls into the next search. The first pass
-    /// counts down from the `B` the search left, 13 T a turn fewer for each turn it is short of
-    /// 256 ([`Loader::load`]).
+    /// counts down from the `B` the search left, `wait_turn` T a turn fewer for each turn it is
+    /// short of 256 ([`Loader::load`]); a loader with no wait has only the instructions between.
     pub wait: f64,
+    /// What one turn of the wait's first `DJNZ` pass takes, 13 T for the ROM's; 0 where there is
+    /// no wait, so that `wait` is the same whatever `B` the search left.
+    pub wait_turn: f64,
     /// The first edge of the first leader pair checked, behind the unchecked one (`LD-LEADER`
     /// entered past its loop's own instructions).
     pub leader_first: f64,
@@ -54,6 +57,9 @@ pub struct Loop {
     pub leader_b: u8,
     /// A leader pair whose counter ends at this or lower is too short.
     pub leader_few: u8,
+    /// How many leader pairs in a row the loop checks behind the unchecked one before it looks
+    /// for the sync: the ROM's `INC H; JR NZ` from `H` at 0, 256.
+    pub leader_pairs: usize,
     /// The sync loop's counter, for the first sync pulse and the second together.
     pub sync_b: u8,
     /// A pulse whose counter ends at this or higher is pilot.
@@ -72,11 +78,14 @@ pub struct Loop {
     pub byte_b: u8,
     /// A pair whose counter ends above this is a 1.
     pub one: u8,
-    /// Whether a search that runs out in the unchecked pair or the sync loop starts the loader
-    /// again, as the ROM's `JR NC` behind each call does. Without it the loader carries on with
-    /// the counter at 0: the leader's next pair is then too short, and in the sync loop the pulse
-    /// is taken for the first sync pulse.
+    /// Whether a search that runs out in the sync loop starts the loader again, as the ROM's
+    /// `JR NC` behind each call does. Without it the loader carries on with the counter at 0,
+    /// and the pulse is taken for the first sync pulse.
     pub restarts: bool,
+    /// Whether a search that runs out in the unchecked pair starts the loader again (the ROM's
+    /// `JR NC,LD-BREAK` behind it). Without it the loader carries on into the leader loop, whose
+    /// next pair is then too short.
+    pub unchecked_restarts: bool,
     /// The pairs read for each byte: eight bits, and any behind them the loader throws away
     /// unlooked at, whatever they read and even where they run out.
     pub pairs: usize,
@@ -95,6 +104,7 @@ impl Loop {
         second: 468.0,
         start: 402.0,
         wait: 3_500_214.0,
+        wait_turn: 13.0,
         leader_first: 511.0,
         leader: 545.0,
         sync_from_leader: 523.0,
@@ -102,6 +112,7 @@ impl Loop {
         sync2: 505.0,
         leader_b: 0x9C,
         leader_few: 0xC6,
+        leader_pairs: 256,
         sync_b: 0xC9,
         sync_pilot: 0xD4,
         bit_flag: 550.0,
@@ -112,6 +123,7 @@ impl Loop {
         byte_b: 0xB2,
         one: 0xCB,
         restarts: true,
+        unchecked_restarts: true,
         pairs: 8,
         flag: true,
         parity: true,
@@ -222,6 +234,7 @@ impl Loop {
         byte_b: 0xCE,
         one: 0xDD,
         restarts: false,
+        unchecked_restarts: false,
         // A byte is nine pairs: behind the eighth bit, `CALL FF92` reads one more pair from the counter's
         // `CDh` with no `RET NC` behind it, and the byte's work comes after it.
         pairs: 9,
@@ -247,6 +260,36 @@ impl Loop {
         bit_byte: 571.0,
         bit: 475.0,
         ..Loop::INJECTALOAD
+    };
+
+    /// BleepLoad's: `LD-BYTES` copied with no second's wait and a leader of 100 timed pairs behind
+    /// the one it does not time (`LD H,64h; LD B,0`, then `DEC H; JR NZ` where the ROM counts `INC
+    /// H` from 0), read off a release's memory. Its sampling loop has a `NOP` where the ROM tests
+    /// BREAK, 58 T a read, and its edge routine writes the border by `XOR 24h` where the ROM's has
+    /// `CPL`, 3 T more on the way out. A leader pair or a sync search that runs out restarts at
+    /// `LD-START`; the untimed pair's does not (a `NOP` for `JR NC,LD-BREAK`). The counters are
+    /// the ROM's in every loop; the flag is not compared (`NOP` for `RET NZ`), and the parity kept
+    /// in `H` is never compared (`EI; POP IX; POP HL; POP DE; RET` for `LD A,H; CP 01h; RET`).
+    pub const BLEEPLOAD: Loop = Loop {
+        read: 58.0,
+        second: 470.0,
+        start: 402.0,
+        wait: 520.0,
+        wait_turn: 0.0,
+        leader_first: 510.0,
+        leader: 547.0,
+        sync_from_leader: 525.0,
+        sync: 519.0,
+        sync2: 507.0,
+        leader_pairs: 100,
+        bit_flag: 554.0,
+        bit_first_byte: 660.0,
+        bit_byte: 657.0,
+        bit: 542.0,
+        unchecked_restarts: false,
+        flag: false,
+        parity: false,
+        ..Loop::ROM
     };
 }
 
@@ -381,10 +424,10 @@ impl Loader {
             // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
             let turns = if b == 0 { 256.0 } else { f64::from(b) };
             self.b = Some(0);
-            if self.pair(lp.wait - 13.0 * (256.0 - turns), 0).is_none() && lp.restarts {
+            if self.pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none() && lp.unchecked_restarts {
                 continue;
             }
-            for n in 0..256 {
+            for n in 0..lp.leader_pairs {
                 let first = if n == 0 { lp.leader_first } else { lp.leader };
                 let pair = self.pair(first, lp.leader_b);
                 if pair.is_none_or(|b| b <= lp.leader_few) {

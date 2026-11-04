@@ -20,7 +20,8 @@ use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
 use tapeti_decode::framing::{Scheme, ROM};
 use tapeti_decode::loaders::{
-    recognise, Loader as By, Loaders, Signature, ALKATRAZ, EXCELERATOR, INJECTALOAD, PAUL_OWENS, POWER_LOAD,
+    recognise, Loader as By, Loaders, Signature, ALKATRAZ, BLEEPLOAD, EXCELERATOR, INJECTALOAD, PAUL_OWENS,
+    POWER_LOAD,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -75,11 +76,13 @@ fn every_scheme_is_its_loop() {
         ("Power-Load, fast", &POWER_LOAD[1], Loop::POWER_LOAD_FAST),
         ("Injectaload", &INJECTALOAD, Loop::INJECTALOAD),
         ("Excelerator", &EXCELERATOR, Loop::EXCELERATOR),
+        ("BleepLoad", &BLEEPLOAD, Loop::BLEEPLOAD),
     ] {
         assert_eq!(figures(scheme), figures_of(lp), "{name}");
         // The counters the scheme's lock is read by are the loop's.
         assert_eq!(scheme.leader_too_few, f64::from(lp.leader_few - lp.leader_b), "{name}");
         assert_eq!(scheme.leader_most, f64::from(255 - lp.leader_b), "{name}");
+        assert_eq!(scheme.leader_pairs, lp.leader_pairs, "{name}");
         assert_eq!(scheme.sync_most_reads, f64::from(lp.sync_pilot - lp.sync_b - 1), "{name}");
         assert_eq!(scheme.sync_timeout_reads, f64::from(255 - lp.sync_b), "{name}");
         // The threshold lies inside every position's band: above where each position's pair stops

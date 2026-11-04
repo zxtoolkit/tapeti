@@ -12,9 +12,10 @@
 //! ([`crate::proof::standard`]); a loader whose blocks end in the ROM's checksum, as Paul Owens'
 //! do, ranks by it as standard blocks do ([`Scheme::checksum`], `crate::combine`).
 
+pub mod bleepload;
 pub mod speedlock;
 
-use crate::framing::{Scheme, ROM};
+use crate::framing::{Scheme, LEADER_PAIRS, ROM};
 use tapeti_core::types::Body;
 
 /// A loader the decoder reads blocks by.
@@ -39,11 +40,14 @@ pub enum Loader {
     /// lead-in and its tones (4 to 7), a marker in place of a flag byte, and may chain sub-blocks
     /// behind mid-syncs; read by its own reader ([`speedlock`]).
     SpeedLock,
+    /// BleepLoad, Firebird's loader: ROM-timed sub-blocks behind a leader of 100 pairs, each at a
+    /// length its loader's code sets, in groups ([`bleepload`]).
+    Bleepload,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 8] = [
+    pub const ALL: [Loader; 9] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -52,6 +56,7 @@ impl Loader {
         Loader::Injectaload,
         Loader::Excelerator,
         Loader::SpeedLock,
+        Loader::Bleepload,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -66,6 +71,7 @@ impl Loader {
             Loader::Injectaload => std::slice::from_ref(&INJECTALOAD),
             Loader::Excelerator => std::slice::from_ref(&EXCELERATOR),
             Loader::SpeedLock => &speedlock::SCHEMES,
+            Loader::Bleepload => std::slice::from_ref(&BLEEPLOAD),
         }
     }
 
@@ -85,6 +91,7 @@ impl Loader {
             Loader::Injectaload => "injectaload",
             Loader::Excelerator => "excelerator",
             Loader::SpeedLock => "speedlock",
+            Loader::Bleepload => "bleepload",
         }
     }
 
@@ -104,6 +111,7 @@ impl Loader {
             Loader::Injectaload => "Injectaload loader",
             Loader::Excelerator => "The Excelerator Loader",
             Loader::SpeedLock => "SpeedLock",
+            Loader::Bleepload => "BleepLoad",
         }
     }
 
@@ -148,6 +156,12 @@ impl Loader {
                  each sub-block chained behind a mid-sync read with its loader's windows and checked as the loader \
                  checks it; written as Taper writes them, a group a block. Recognised by the text or code its BASIC \
                  loader carries, or by the train itself, which nothing else writes."
+            }
+            Loader::Bleepload => {
+                "BleepLoad's sub-blocks, at the ROM's timings behind a leader of 100 pairs, each read at the length \
+                 its loader's code sets, group 1 as the chain that code walks and each group behind it to its \
+                 end; written in groups. Recognised by the text its loader block prints. Its sub-blocks end in \
+                 the ROM's checksum."
             }
         }
     }
@@ -334,6 +348,7 @@ pub const INJECTALOAD: Scheme = Scheme {
     leader_first_c: 712.0,
     leader_too_few: 42.0,
     leader_most: 99.0,
+    leader_pairs: LEADER_PAIRS,
     sync_c: 380.0,
     sync_from_leader_c: 386.0,
     sync_most_reads: 10.0,
@@ -353,6 +368,7 @@ pub const INJECTALOAD: Scheme = Scheme {
     pairs_per_byte: 9,
     second_half_most: 1571.0,
     headers: false,
+    pilot_halves: ROM.pilot_halves,
     checksum: false,
     whole_bytes: false,
 };
@@ -376,6 +392,40 @@ pub const EXCELERATOR: Scheme = Scheme {
     bit_c_first_byte: 770.0,
     bit_c_flag: 776.0,
     ..INJECTALOAD
+};
+
+/// BleepLoad's scheme: the ROM's timings, read by a copy of the ROM's `LD-BYTES` whose leader
+/// loop counts 100 pairs and whose sampling loop takes 58 T.
+///
+/// The routine (`Loop::BLEEPLOAD` in `tests/common/rom.rs`) is read off a release's memory:
+/// `LD-BYTES` with no second's wait, the ROM's counters in every loop, the flag not compared and no
+/// parity verdict, though the saver writes the ROM's parity byte, whole bytes and nothing behind
+/// them. So every window is the ROM's less a T a read and 2 T an edge. No ROM headers: its blocks
+/// are the sub-blocks of a part, each read at the length the loader's own code sets ([`bleepload`]).
+pub const BLEEPLOAD: Scheme = Scheme {
+    // A `NOP` where the ROM's sampling loop tests BREAK.
+    read: 58.0,
+    // `XOR 24h` for `CPL` on the way out of an edge, 3 T more.
+    leader_c: 901.0,
+    leader_first_c: 864.0,
+    // `LD H,64h; DEC H` for the ROM's `INC H` from 0: the lock is a first edge, one pair it does not
+    // time and 100 timed pairs.
+    leader_pairs: 100,
+    sync_c: 461.0,
+    sync_from_leader_c: 467.0,
+    sync2_c: 507.0,
+    // A 0 pair reads to 2,461 T at a data byte's first bit and a 1 from 2,532 T at the flag's; the
+    // threshold lies inside every position's band, 2,474 to 2,520 T.
+    one_above: 2500.0,
+    bit_c: 896.0,
+    bit_c_byte: 895.0,
+    bit_c_first_byte: 898.0,
+    bit_c_flag: 908.0,
+    headers: false,
+    // The saver writes a pilot of about 250 half-waves (243 to 254 across releases), under 256; the
+    // tone it writes between groups, a pilot with no sync and a pause behind it, is no sub-block's.
+    pilot_halves: 256,
+    ..ROM
 };
 
 /// What in a block named the loader in force: one loader may be named more than one way, by the
@@ -404,6 +454,8 @@ pub enum Signature {
     /// tones, with a check that holds behind it: what the loader's saver alone writes, in front of
     /// blocks whose BASIC loader carries no text or code (`speedlock::part`).
     SpeedLockTrain,
+    /// The two texts BleepLoad's loader block prints, `Loading` and `Block ?`.
+    Bleepload,
 }
 
 impl Signature {
@@ -417,6 +469,7 @@ impl Signature {
             Signature::Injectaload => Loader::Injectaload,
             Signature::Excelerator => Loader::Excelerator,
             Signature::SpeedLock | Signature::SpeedLockTrain => Loader::SpeedLock,
+            Signature::Bleepload => Loader::Bleepload,
         }
     }
 
@@ -462,6 +515,12 @@ const SPEEDLOCK_TEXTS: (&[u8], &[u8], usize, usize) =
 /// SpeedLock 7's code in its BASIC loader, each piece at its offset from the flag.
 const SPEEDLOCK_7_CODE: [(usize, &[u8]); 2] = [(0x3C, &[0xF3]), (0x49, &[0xAF, 0xD3, 0xFE])];
 
+/// What BleepLoad's loader block carries, flag counted: the texts its routine prints, `Loading`
+/// starting within the first 0x190 bytes of its 514 (at 0x16B to 0x176 across releases) and
+/// `Block ?` 0x19 behind it. The block is machine code, so its window is its own, deeper than a
+/// BASIC program's.
+const BLEEPLOAD_TEXTS: (&[u8], &[u8], usize, usize) = (b"Loading", b"Block ?", 0x19, 0x190);
+
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
 ///
@@ -485,7 +544,8 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// long block, names nothing. A block two texts match is named by the first in the table.
 /// Alkatraz 2's loader prints none, and is named by the code its first line opens with
 /// (`ALKATRAZ_2_OPENING`), which nothing else carries; SpeedLock's by two texts a fixed distance
-/// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`). Timing cannot name a
+/// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`); BleepLoad's by two
+/// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`). Timing cannot name a
 /// loader: SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
@@ -495,15 +555,19 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     if let Some(&(_, _, signature)) = printed {
         return Some(signature);
     }
-    let (first, second, apart, within) = SPEEDLOCK_TEXTS;
-    let head = &data[..data.len().min(within + first.len())];
-    let speedlock = head
-        .windows(first.len())
-        .enumerate()
-        .any(|(i, w)| w == first && data.get(i + apart..).is_some_and(|d| d.starts_with(second)))
+    let paired = |(first, second, apart, within): (&[u8], &[u8], usize, usize)| {
+        let head = &data[..data.len().min(within + first.len())];
+        head.windows(first.len())
+            .enumerate()
+            .any(|(i, w)| w == first && data.get(i + apart..).is_some_and(|d| d.starts_with(second)))
+    };
+    let speedlock = paired(SPEEDLOCK_TEXTS)
         || SPEEDLOCK_7_CODE.iter().all(|(at, code)| data.get(*at..).is_some_and(|d| d.starts_with(code)));
     if speedlock {
         return Some(Signature::SpeedLock);
+    }
+    if paired(BLEEPLOAD_TEXTS) {
+        return Some(Signature::Bleepload);
     }
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
@@ -546,8 +610,9 @@ impl Loaders {
             Loaders::Recognised => {
                 "Standard blocks, read as the Spectrum's ROM reads them; from a block that names a custom \
                  loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
-                 Power-Load, the Search Loader, Injectaload, Excelerator and SpeedLock, whose clicking train or \
-                 composite lead-in names it where its BASIC loader does not; and a turbo block no loader names, \
+                 Power-Load, the Search Loader, Injectaload, Excelerator, SpeedLock, whose clicking train or \
+                 composite lead-in names it where its BASIC loader does not, and BleepLoad, each sub-block at the \
+                 length its loader's code asks; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

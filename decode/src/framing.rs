@@ -24,8 +24,8 @@ use crate::pulses::Pulse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tapeti_core::types::RomTimings;
 
-/// How many pairs in a row the leader loop checks before it looks for the sync, behind the one
-/// it takes unchecked.
+/// How many pairs in a row the ROM's leader loop checks before it looks for the sync, behind the
+/// one it takes unchecked ([`Scheme::leader_pairs`]).
 pub const LEADER_PAIRS: usize = 256;
 
 /// The fewest pairs a leader the ROM gives up on may hold and still be locked on.
@@ -127,6 +127,11 @@ pub struct Scheme {
     pub leader_too_few: f64,
     /// The leader loop's counter runs out after this many reads.
     pub leader_most: f64,
+    /// How many pairs in a row the leader loop checks before it looks for the sync, behind the one
+    /// it takes unchecked: the ROM's 256 ([`LEADER_PAIRS`]), or the rounds a loader's own counter
+    /// gives its copy of the loop. A leader that breaks short of them is the short-leader path's
+    /// ([`SHORT_LEADER_PAIRS`]).
+    pub leader_pairs: usize,
     /// The sync loop's other work behind a pulse it read itself. The loop reads one pulse at a
     /// time: a pulse of `sync_most_reads` reads or fewer is the first sync pulse, a longer one
     /// is more pilot, and at the read past `sync_timeout_reads` its counter runs out and the
@@ -168,6 +173,11 @@ pub struct Scheme {
     /// its 19 bytes, a 0x00 behind them is a tape copier's, and the pilot a header carries is
     /// the ROM's longer one (`tone_start`). A turbo loader's blocks are none of that.
     pub headers: bool,
+    /// The most half-waves the saver writes in a data block's pilot: the ROM's 3,223 (a header's
+    /// 8,063 where `headers` and the flag say so). A break in a pilot is reached back over no
+    /// further than that many (`tone_start`); a tone a saver writes in front of a shorter pilot,
+    /// with a pause between, lies beyond it and is no part of the block.
+    pub pilot_halves: u16,
     /// Whether the saver ends every block in the ROM's checksum, so that the bytes, flag
     /// included, XOR to zero: whole bytes that do prove where the block ends, and bits behind
     /// them are the boundary (`block_from`). A saver that writes none writes none over the bytes as
@@ -198,6 +208,7 @@ pub const ROM: Scheme = Scheme {
     leader_first_c: 861.0,
     leader_too_few: 42.0,
     leader_most: 99.0,
+    leader_pairs: LEADER_PAIRS,
     sync_c: 458.0,
     sync_from_leader_c: 464.0,
     sync_most_reads: 10.0,
@@ -213,6 +224,7 @@ pub const ROM: Scheme = Scheme {
     pairs_per_byte: 8,
     second_half_most: 2308.0,
     headers: true,
+    pilot_halves: RomTimings::PILOT_DATA,
     checksum: true,
     whole_bytes: true,
 };
@@ -457,8 +469,8 @@ pub struct RawBlock {
     /// and the second, each as `rom_pulse` measures it. The bits begin elsewhere where a merged
     /// form stands (`merged_sync`).
     pub sync: Option<(usize, usize)>,
-    /// Whether the leader in front held fewer pairs than the ROM's [`LEADER_PAIRS`], and the block
-    /// stands on its own proof ([`SHORT_LEADER_PAIRS`]).
+    /// Whether the leader in front held fewer pairs than the scheme's lock checks
+    /// ([`Scheme::leader_pairs`]), and the block stands on its own proof ([`SHORT_LEADER_PAIRS`]).
     pub short_leader: bool,
     /// How many of its bits were read from two half-waves that differ as no saver writes a bit's
     /// ([`Scheme::asymmetric_halves`]).
@@ -489,8 +501,8 @@ enum Lost {
 ///
 /// A lock the ROM gives up on, or one that reads no whole byte, is searched past from where it
 /// broke, as the ROM starts again: from the next edge, never from an earlier one. Where a leader
-/// breaks short of the ROM's 256 pairs but past [`SHORT_LEADER_PAIRS`], the sync and the bits
-/// behind it are read all the same, and the block stands where it proves itself beyond any
+/// breaks short of the scheme's pairs ([`Scheme::leader_pairs`]) but past [`SHORT_LEADER_PAIRS`],
+/// the sync and the bits behind it are read all the same, and the block stands where it proves itself beyond any
 /// misreading: a ROM header in every field, or the block a header in front asked for, as long
 /// and its checksum good ([`Proof::Answer`]); or a header that the next block answers, whatever
 /// its name, as a pair the ROM would load prove each other ([`proof::between`]). Behind
@@ -839,18 +851,19 @@ enum SyncLoop {
     LongSecond { at: usize, second: usize, bits: usize },
 }
 
-/// The leader and the sync from the unchecked pair at `start`, as the ROM finds them, or as a
-/// merged sync left them ([`merged`]). `expected` is the length a header in front asked for.
+/// The leader and the sync from the unchecked pair at `start`, as the scheme's loader finds them
+/// (its [`Scheme::leader_pairs`] pairs checked), or as a merged sync left them ([`merged`]).
+/// `expected` is the length a header in front asked for.
 fn lock(pulses: &[Pulse], start: usize, expected: Option<usize>, scheme: &Scheme) -> Result<Locked, Lost> {
     let len = |i: usize| pulses.get(i).map(|p| p.tstates).ok_or(Lost::End);
     let first_checked = start + 2;
-    for n in 0..LEADER_PAIRS {
+    for n in 0..scheme.leader_pairs {
         let i = first_checked + 2 * n;
         if !scheme.leader_pair(len(i)? + len(i + 1)?, n == 0) {
             return Err(Lost::Leader(i + 1, n));
         }
     }
-    sync_behind(pulses, first_checked, LEADER_PAIRS, expected, scheme)
+    sync_behind(pulses, first_checked, scheme.leader_pairs, expected, scheme)
 }
 
 /// The sync behind the `pairs` leader pairs from `first_checked`, as the ROM finds it or as a
@@ -868,8 +881,8 @@ fn sync_behind(
     // A pulse short enough for a first sync pulse with the pilot running on behind it is a glitch
     // inside the pilot, a click that split a half-wave: no block begins there ([`pilot_runs_on`]),
     // so the sync loop goes on from the pulse behind it. The ROM takes it for its sync and reads
-    // the pilot as 1 bits; it loads the block only from a leader whose 256 pairs all lie behind
-    // the glitch.
+    // the pilot as 1 bits; it loads the block only from a leader whose pairs all lie behind the
+    // glitch.
     let mut from = behind;
     let stop = loop {
         match sync_loop(pulses, from, scheme.speed(pilot_half), scheme)? {
@@ -1608,10 +1621,11 @@ fn bits_end(
 /// locked on does: back over every pulse before it that the sync loop would take as more pilot
 /// ([`Scheme::pilot_pulse`]), no further than `floor`.
 ///
-/// The ROM saves its pilot as one unbroken tone, as many half-waves as the `flag` asks for. So a
-/// dropout or a click that breaks the tone does not end it: pilot heard in front of the break, a
-/// run of it ([`pilot_run_at`] at the block's `pilot_half`), is the same pilot's front, as long
-/// as it lies inside that many half-waves, counted back from the bits at `bits` past the sync.
+/// The ROM saves its pilot as one unbroken tone, as many half-waves as the `flag` asks for, and
+/// a loader's saver as many as its own ([`Scheme::pilot_halves`]). So a dropout or a click that
+/// breaks the tone does not end it: pilot heard in front of the break, a run of it
+/// ([`pilot_run_at`] at the block's `pilot_half`), is the same pilot's front, as long as it lies
+/// inside that many half-waves, counted back from the bits at `bits` past the sync.
 /// Counted as pause, it would lengthen the pause in front by its own length, and be said to be a
 /// pilot the pause holds. Noise with no pilot run in it moves nothing, and neither does a pilot
 /// heard whole: it fills the count by itself.
@@ -1632,8 +1646,7 @@ fn tone_start(
     };
     let lock = back(first_checked);
     let mut tone = lock;
-    let halves =
-        if scheme.headers && flag < 0x80 { RomTimings::PILOT_HEADER } else { RomTimings::PILOT_DATA };
+    let halves = if scheme.headers && flag < 0x80 { RomTimings::PILOT_HEADER } else { scheme.pilot_halves };
     let speed = scheme.speed(pilot_half);
     let most = f64::from(halves) * pilot_half + speed.of(scheme.sync1 + scheme.sync2);
     let mut held: f64 = pulses[tone..bits].iter().map(|p| p.tstates).sum();
