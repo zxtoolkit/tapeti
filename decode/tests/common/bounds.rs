@@ -141,7 +141,8 @@ impl Frame {
     }
 }
 
-fn pulses(halves: &[f64]) -> Vec<Pulse> {
+/// Pulses of `halves`, each at no place on any grid.
+pub fn pulses(halves: &[f64]) -> Vec<Pulse> {
     halves.iter().map(|&t| Pulse { tstates: t, start: 0.0, quiet: false }).collect()
 }
 

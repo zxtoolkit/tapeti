@@ -90,7 +90,7 @@ fn the_loader_blocks_two_texts_name_it() {
     assert_eq!(By::by_name("bleepload"), Some(By::Bleepload));
     assert_eq!(By::Bleepload.scheme(), &BLEEPLOAD);
     assert!(By::Bleepload.checksum());
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Bleepload)));
+    assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Bleepload)), Some(9));
 }
 
 // ---- the reader -------------------------------------------------------------------------

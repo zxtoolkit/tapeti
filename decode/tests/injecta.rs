@@ -21,7 +21,7 @@ use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Fin
 use tapeti_decode::framing::{Scheme, ROM};
 use tapeti_decode::loaders::{
     recognise, Loader as By, Loaders, Signature, ALKATRAZ, BLEEPLOAD, EXCELERATOR, INJECTALOAD, PAUL_OWENS,
-    POWER_LOAD,
+    POWER_LOAD, ZETA_BODY,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -77,6 +77,7 @@ fn every_scheme_is_its_loop() {
         ("Injectaload", &INJECTALOAD, Loop::INJECTALOAD),
         ("Excelerator", &EXCELERATOR, Loop::EXCELERATOR),
         ("BleepLoad", &BLEEPLOAD, Loop::BLEEPLOAD),
+        ("ZetaLoad's body", &ZETA_BODY, Loop::ZETA_BODY),
     ] {
         assert_eq!(figures(scheme), figures_of(lp), "{name}");
         // The counters the scheme's lock is read by are the loop's.

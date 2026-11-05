@@ -19,7 +19,8 @@ use tapeti_decode::pulses::Pulse;
 
 /// The loader's loops: the ROM's `LD-BYTES`, or another loader's copy of it with its own
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
-/// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`]).
+/// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
+/// [`Loop::ZETA_BODY`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -86,6 +87,12 @@ pub struct Loop {
     /// `JR NC,LD-BREAK` behind it). Without it the loader carries on into the leader loop, whose
     /// next pair is then too short.
     pub unchecked_restarts: bool,
+    /// Whether the loader searches for a first edge and times a pair it does not check before
+    /// the leader pairs, as the ROM does behind its wait. Without them its first leader pair's
+    /// first edge is the first edge it sees, its first read `leader_first` behind the read of the
+    /// level at `LD-START`, and a pair that fails or a sync search that runs out counts the pairs
+    /// again from where it stands.
+    pub unchecked: bool,
     /// The pairs read for each byte: eight bits, and any behind them the loader throws away
     /// unlooked at, whatever they read and even where they run out.
     pub pairs: usize,
@@ -124,6 +131,7 @@ impl Loop {
         one: 0xCB,
         restarts: true,
         unchecked_restarts: true,
+        unchecked: true,
         pairs: 8,
         flag: true,
         parity: true,
@@ -291,6 +299,44 @@ impl Loop {
         parity: false,
         ..Loop::ROM
     };
+
+    /// The loader ZetaLoad's releases load their game's own turbo blocks with: `LD-BYTES` copied with no
+    /// wait, no untimed pair and no delay behind an edge, read off a release's memory. The flag is compared
+    /// with `A` and the parity in `H` is its verdict (`LD A,H; CP 01h; RET`), as the ROM's are.
+    pub const ZETA_BODY: Loop = Loop {
+        // The edge routine is `AND A; INC B; RET Z; LD A,7Fh; IN A,(FEh); RRA; NOP; XOR C; AND 20h; JR Z`: 58
+        // T a read, the first read 31 T behind the call and 77 T out of a read that saw an edge.
+        read: 58.0,
+        second: 113.0,
+        start: 0.0,
+        wait: 0.0,
+        wait_turn: 0.0,
+        leader_first: 190.0,
+        leader: 190.0,
+        sync_from_leader: 168.0,
+        sync: 162.0,
+        sync2: 150.0,
+        // The leader counts `LD H,00h` to 256 pairs from `LD B,90h`, too short at `CP BFh`; a failed pair or
+        // a sync search that runs out counts again from `LD H,00h` (no search).
+        leader_b: 0x90,
+        leader_few: 0xBF,
+        // The sync loop runs from `C3h` against `CP D4h`.
+        sync_b: 0xC3,
+        bit_flag: 200.0,
+        bit_first_byte: 302.0,
+        bit_byte: 298.0,
+        bit: 183.0,
+        // A bit pair counts from `C0h`, from `C2h` at a byte's first but the flag's, and is a 1 above `CP
+        // DBh`.
+        bit_b: 0xC0,
+        byte_b: 0xC2,
+        one: 0xDB,
+        unchecked_restarts: false,
+        // The first pair's first read comes 94 T behind `LD-START`'s read of the level, at no edge, which
+        // moves the phase alone: it is counted as every other pair's.
+        unchecked: false,
+        ..Loop::ROM
+    };
 }
 
 /// What one call of `LD-BYTES` did.
@@ -388,12 +434,17 @@ impl Loader {
         }
     }
 
+    /// Whether an edge is left past `now`.
+    fn more(&self) -> bool {
+        self.edges.last().is_some_and(|&e| e > self.now)
+    }
+
     /// The first edge after a restart, however long it takes, counted on from the `B` the last
     /// search left: `B` as it leaves the search, `None` at the end of the signal.
     fn any_edge(&mut self) -> Option<u8> {
         let mut first = self.lp.start;
         let mut b = self.b.unwrap_or(0);
-        while self.edges.last().is_some_and(|&e| e > self.now) {
+        while self.more() {
             if self.edge(first, &mut b) {
                 return Some(if self.b.is_some() { b } else { 0 });
             }
@@ -418,14 +469,18 @@ impl Loader {
         self.b = self.entry;
         'start: loop {
             let failed = |sync, bytes| Load { sync, bytes, loaded: false };
-            let Some(b) = self.any_edge() else {
+            if lp.unchecked {
+                let Some(b) = self.any_edge() else {
+                    return failed(None, Vec::new());
+                };
+                // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
+                let turns = if b == 0 { 256.0 } else { f64::from(b) };
+                self.b = Some(0);
+                if self.pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none() && lp.unchecked_restarts {
+                    continue;
+                }
+            } else if !self.more() {
                 return failed(None, Vec::new());
-            };
-            // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
-            let turns = if b == 0 { 256.0 } else { f64::from(b) };
-            self.b = Some(0);
-            if self.pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none() && lp.unchecked_restarts {
-                continue;
             }
             for n in 0..lp.leader_pairs {
                 let first = if n == 0 { lp.leader_first } else { lp.leader };

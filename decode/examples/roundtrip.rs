@@ -179,10 +179,16 @@ struct Stream {
 }
 
 /// The tape's streams of bytes ([`Stream`]): each block that carries bytes, with every pure data
-/// block behind it that follows with no pause, nothing that plays coming between.
+/// block behind it that follows with no pause, nothing that plays coming between, at the same
+/// bit timings: a flag at another speed in front of its bytes, as ZetaLoad's, is a block of its
+/// own to the loader and to the decoder.
 fn streams(tape: &[Block]) -> Vec<Stream> {
     let mut out: Vec<Stream> = Vec::new();
     let mut open = false;
+    let timings = |b: &Block| match &b.body {
+        Body::Turbo { zero, one, .. } | Body::PureData { zero, one, .. } => Some((*zero, *one)),
+        _ => None,
+    };
     for (i, b) in tape.iter().enumerate() {
         let Some((bytes, used)) = bytes_of(b) else {
             // A tone or a pulse sequence plays; groups, texts and the like do not.
@@ -193,7 +199,11 @@ fn streams(tape: &[Block]) -> Vec<Stream> {
             continue;
         };
         match out.last_mut() {
-            Some(s) if open && matches!(b.body, Body::PureData { .. }) => {
+            Some(s)
+                if open
+                    && matches!(b.body, Body::PureData { .. })
+                    && timings(b) == timings(&tape[s.last]) =>
+            {
                 let bits = s.bytes.iter().enumerate().flat_map(|(k, &v)| {
                     let n = if k + 1 == s.bytes.len() { s.used } else { 8 };
                     (0..n).map(move |j| v >> (7 - j) & 1 == 1)
@@ -289,13 +299,14 @@ fn describe(b: &Block) -> String {
     }
 }
 
-/// Lines the tape's streams of bytes `carrying` up with the decode's blocks and prints the
-/// result; the number of differences.
+/// Lines the tape's streams of bytes `carrying` up with the decode's, gathered the same way, and
+/// prints the result; the number of differences.
 fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
-    let read: Vec<usize> = (0..got.blocks.len()).filter(|&j| bytes_of(&got.blocks[j]).is_some()).collect();
-    let same = |s: &Stream, j: usize| {
-        let (b, bb) = bytes_of(&got.blocks[j]).unwrap();
-        s.bytes == b && (s.used == bb || s.bytes.is_empty())
+    let decoded = streams(&got.blocks);
+    let read: Vec<usize> = decoded.iter().map(|s| s.first).collect();
+    let same = |s: &Stream, k: usize| {
+        let d = &decoded[k];
+        s.bytes == d.bytes && (s.used == d.used || s.bytes.is_empty())
     };
     // The longest common run of blocks read back with their bytes, then the stretches between
     // one pair and the next paired off in order as readings of other bytes.
@@ -303,17 +314,14 @@ fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for a in (0..n).rev() {
         for b in (0..m).rev() {
-            lcs[a][b] = if same(&carrying[a], read[b]) {
-                lcs[a + 1][b + 1] + 1
-            } else {
-                lcs[a + 1][b].max(lcs[a][b + 1])
-            };
+            lcs[a][b] =
+                if same(&carrying[a], b) { lcs[a + 1][b + 1] + 1 } else { lcs[a + 1][b].max(lcs[a][b + 1]) };
         }
     }
     let mut pairs = Vec::new();
     let (mut a, mut b) = (0, 0);
     while a < n && b < m {
-        if same(&carrying[a], read[b]) {
+        if same(&carrying[a], b) {
             pairs.push((a, b));
             a += 1;
             b += 1;
@@ -337,8 +345,8 @@ fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
                 (Some(&x), Some(&y)) => {
                     let (i, j) = (carrying[x].first, read[y]);
                     let (p, pb) = (&carrying[x].bytes, carrying[x].used);
-                    let (q, qb) = bytes_of(&got.blocks[j]).unwrap();
-                    let where_ = match p.iter().zip(&q).position(|(c, d)| c != d) {
+                    let (q, qb) = (&decoded[y].bytes, decoded[y].used);
+                    let where_ = match p.iter().zip(q.iter()).position(|(c, d)| c != d) {
                         Some(k) => format!("byte {k} of {} ({:#04x} read {:#04x})", p.len(), p[k], q[k]),
                         None if p.len() != q.len() => format!("len {} read {}", p.len(), q.len()),
                         None => format!("bits {pb} read {qb}"),
@@ -352,7 +360,7 @@ fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
                     let after = if b == 0 { 0 } else { read[b - 1] + 1 };
                     let before = read.get(pb).copied().unwrap_or(got.blocks.len());
                     let there: Vec<String> = (after..before)
-                        .filter(|j| !read.contains(j))
+                        .filter(|&j| bytes_of(&got.blocks[j]).is_none())
                         .map(|j| describe(&got.blocks[j]))
                         .collect();
                     println!("miss {i} [{}]", there.join("; "));
@@ -399,8 +407,9 @@ fn report(tape: &[Block], carrying: &[Stream], got: &Decoded) -> usize {
                     _ => {}
                 }
             }
-            let mut have = u32::from(pause_of(&got.blocks[j]).unwrap_or(0));
-            for b in &got.blocks[j + 1..] {
+            let read_last = decoded[pb].last;
+            let mut have = u32::from(pause_of(&got.blocks[read_last]).unwrap_or(0));
+            for b in &got.blocks[read_last + 1..] {
                 match &b.body {
                     Body::Pause { pause } => have += u32::from(*pause),
                     _ => break,

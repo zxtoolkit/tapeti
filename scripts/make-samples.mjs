@@ -22,6 +22,9 @@
 //                                  loader's nominals, with no BASIC loader in front to name the loader
 //   Tapeti demo (BleepLoad).tzx    a BleepLoad tape: a loader block carrying the texts and the length
 //                                  code, group 1 as a chain of sub-blocks, a tone, group 2
+//   Tapeti demo (ZetaLoad).tzx     a ZetaLoad tape: a BASIC block carrying the text, Block 1 with the
+//                                  call and the table, Block 2 with two stretches and its check byte,
+//                                  then a block of the game's own behind the ROM's pilot
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -515,6 +518,87 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a ZetaLoad tape ------------------------------------------------------------------
+  //
+  // The BASIC loader prints "Zeta Load -" at 0x40 of its block, which names the loader. A block is a
+  // pilot of 32 pairs or more, a sync pair at 2,450 Hz, a five-bit flag at the ROM's speed and the
+  // bytes at 3,100 / 1,550 Hz.
+  const zetaEncrypt = (plain, key) => {
+    const out = new Uint8Array(plain.length);
+    for (let i = 0; i < plain.length; i++) { out[i] = (plain[i] ^ 0xff) ^ key.value; key.value = (key.value + 0x35) & 0xff; }
+    return out;
+  };
+  const zetaBasic = program([
+    line(10, T.REM, ...latin1(' '.repeat(58) + 'Zeta Load - Tapeti demo')),
+    line(20, T.BORDER, num(0), 0x3a, T.PAPER, num(0), 0x3a, T.INK, num(7), 0x3a, T.CLS),
+    line(30, T.PRINT, T.AT, num(10), 0x2c, num(9), 0x3b, str('Loading...')),
+    line(40, T.RANDOMIZE, T.USR, num(65269)),
+  ]);
+  const zetaBlock2Len = 96;
+  const zetaStretches = [{ len: 32, page: 0x10, addr: 0x8000 }, { len: 16, page: 0x10, addr: 0x5b00 }];
+  const zetaBlock1 = () => {
+    const plain = filler(175, 51);
+    const de = zetaBlock2Len - 1;
+    // Block 1's code calls the routine again for Block 2, DE + 1 bytes: LD IX,4000h / LD DE,nn /
+    // CALL FD8Ah, at 0x19 of Block 1 once decrypted.
+    plain.set([0xdd, 0x21, 0x00, 0x40, 0x11, de & 0xff, de >> 8, 0xcd, 0x8a, 0xfd], 0x19);
+    // The table at 0x2F: the 128K page, DE and IX an entry, a page of 0 the end; each entry is a stretch
+    // of DE + 1 bytes behind a seven-bit flag.
+    let at = 0x2f;
+    for (const s of zetaStretches) { plain.set([s.page, (s.len - 1) & 0xff, (s.len - 1) >> 8, s.addr & 0xff, s.addr >> 8], at); at += 5; }
+    plain.set([0, 0, 0, 0, 0], at);
+    const tape = zetaEncrypt(plain, { value: 0x5a });
+    // 176 bytes: 175 stored and a check byte that brings their XOR to 0.
+    const d = new Uint8Array(176);
+    d.set(tape);
+    d[175] = checksum(tape, 0, 175);
+    return d;
+  };
+  const zetaKey = { value: 0x5a };
+  const zetaBlock2 = zetaEncrypt(filler(zetaBlock2Len, 52), zetaKey);
+  const zetaStretchBytes = zetaStretches.map((s, i) => zetaEncrypt(filler(s.len, 53 + i), zetaKey));
+  // One check byte behind the stretches brings the XOR of Block 2, the stretches and itself to 0.
+  const zetaTail = zetaBlock2.reduce((x, b) => x ^ b, 0) ^ zetaStretchBytes.reduce((x, s) => x ^ s.reduce((y, b) => y ^ b, 0), 0);
+  const zetaTone = (count) => block(0x12, { pulseLen: 2165, count });
+  const zetaFlag = (value, bits) => block(0x14, { zero: 856, one: 1712, usedBits: bits, pause: 0, data: Uint8Array.of(value) });
+  const zetaData = (data, pause) => pureData(564, 1129, data, pause);
+  const zetaload = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (ZetaLoad)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'ZetaLoad: a BASIC block, Block 1 with the call and the table, Block 2 with two stretches' },
+        { type: 0xff, text: 'Synthetic tape in the form ZetaLoad releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: zetaBasic.length, param1: 10, param2: zetaBasic.length }),
+    block(0x10, { pause: 2000, data: romData(0xff, zetaBasic) }),
+    groupStart('ZetaLoad Block 1'),
+    zetaTone(1612),
+    pulses(714, 714),
+    zetaFlag(0xd0, 5),
+    zetaData(zetaBlock1(), 1000),
+    groupEnd(),
+    groupStart('ZetaLoad Block 2'),
+    zetaTone(1604),
+    pulses(714, 714),
+    zetaFlag(0xd0, 5),
+    zetaData(zetaBlock2, 0),
+    zetaFlag(0xb4, 7),
+    zetaData(zetaStretchBytes[0], 0),
+    zetaFlag(0xb4, 7),
+    zetaData(zetaStretchBytes[1], 0),
+    zetaData(Uint8Array.of(zetaTail), 2000),
+    groupEnd(),
+    // Behind the part the game's own loader reads turbo blocks at the same speed behind the ROM's pilot and
+    // sync, each the 128K page byte for a flag, the bytes and the ROM's parity byte.
+    block(0x11, { pilot: 2168, sync1: 667, sync2: 735, zero: 564, one: 1129, pilotLen: 4346, usedBits: 8, pause: 1000, data: romData(0x11, filler(256, 55)) }),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -538,6 +622,7 @@ try {
   write('Tapeti demo (SpeedLock 7).tzx', verify('SpeedLock 7', speedlock7));
   write('Tapeti demo (second side).tzx', verify('second side', secondSide));
   write('Tapeti demo (BleepLoad).tzx', verify('BleepLoad', bleepload));
+  write('Tapeti demo (ZetaLoad).tzx', verify('ZetaLoad', zetaload));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

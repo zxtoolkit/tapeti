@@ -14,6 +14,7 @@
 
 pub mod bleepload;
 pub mod speedlock;
+pub mod zeta;
 
 use crate::framing::{Scheme, LEADER_PAIRS, ROM};
 use tapeti_core::types::Body;
@@ -43,11 +44,16 @@ pub enum Loader {
     /// BleepLoad, Firebird's loader: ROM-timed sub-blocks behind a leader of 100 pairs, each at a
     /// length its loader's code sets, in groups ([`bleepload`]).
     Bleepload,
+    /// ZetaLoad, Ramsoft's loader: two blocks behind a leader of 32 pairs, each a five-bit flag at
+    /// the ROM's speed and bytes at twice it, the second walking a table of stretches behind
+    /// seven-bit flags to a check byte, read by its own reader ([`zeta`]); then the game's own
+    /// turbo blocks at the same speed behind the ROM's pilot ([`ZETA_BODY`]).
+    Zeta,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 9] = [
+    pub const ALL: [Loader; 10] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -57,6 +63,7 @@ impl Loader {
         Loader::Excelerator,
         Loader::SpeedLock,
         Loader::Bleepload,
+        Loader::Zeta,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -72,6 +79,7 @@ impl Loader {
             Loader::Excelerator => std::slice::from_ref(&EXCELERATOR),
             Loader::SpeedLock => &speedlock::SCHEMES,
             Loader::Bleepload => std::slice::from_ref(&BLEEPLOAD),
+            Loader::Zeta => std::slice::from_ref(&ZETA_BODY),
         }
     }
 
@@ -92,6 +100,7 @@ impl Loader {
             Loader::Excelerator => "excelerator",
             Loader::SpeedLock => "speedlock",
             Loader::Bleepload => "bleepload",
+            Loader::Zeta => "zeta",
         }
     }
 
@@ -112,6 +121,7 @@ impl Loader {
             Loader::Excelerator => "The Excelerator Loader",
             Loader::SpeedLock => "SpeedLock",
             Loader::Bleepload => "BleepLoad",
+            Loader::Zeta => "ZetaLoad",
         }
     }
 
@@ -162,6 +172,14 @@ impl Loader {
                  its loader's code sets, group 1 as the chain that code walks and each group behind it to its \
                  end; written in groups. Recognised by the text its loader block prints. Its sub-blocks end in \
                  the ROM's checksum."
+            }
+            Loader::Zeta => {
+                "ZetaLoad's two blocks, each behind a leader of 32 pairs and a sync pair at 2,450 Hz: a flag of \
+                 five bits at the ROM's speed, then bytes at 3,100 and 1,550 Hz, the second block going on through \
+                 the stretches its table names, each behind a seven-bit flag, to a check byte; read with its \
+                 loader's windows at the lengths its code asks and checked as the loader checks them; written in \
+                 two groups. Behind them the game's own turbo blocks at the same speed behind the ROM's pilot and \
+                 sync, each ending in the ROM's checksum. Recognised by the text its BASIC loader prints."
             }
         }
     }
@@ -428,6 +446,51 @@ pub const BLEEPLOAD: Scheme = Scheme {
     ..ROM
 };
 
+/// The scheme of the turbo blocks a ZetaLoad release's game loads behind its two blocks.
+///
+/// The ROM's pilot and sync, bits at 3,100 and 1,550 Hz, read by a copy of the ROM's `LD-BYTES` with
+/// no wait, no untimed pair and no delay behind an edge. The routine (`Loop::ZETA_BODY` in
+/// `tests/common/rom.rs`) is read off a release's memory once its game has run. The flag is compared
+/// with the page byte the caller passes and the parity in `H` is the verdict, as the ROM's. No pair
+/// is unchecked. Its saver writes the ROM's parity byte and whole bytes, and no ROM headers.
+pub const ZETA_BODY: Scheme = Scheme {
+    zero: 564.5,
+    one: 1129.0,
+    // The edge routine is `AND A; INC B; RET Z; LD A,7Fh; IN A,(FEh); RRA; NOP; XOR C; AND 20h; JR Z`:
+    // 58 T a read, 31 T into its first read and 77 T out of a read that saw an edge.
+    read: 58.0,
+    // A leader of 256 pairs counted from `90h` with a pair too short at `CP BFh`; a failed pair or a
+    // sync search that runs out counts again at once. A pilot half reads from 1,486 to 3,312 T.
+    leader_c: 187.0,
+    // The first pair's first read follows `LD-START`'s read of the level at no edge, so this is every
+    // other pair's, and the lock takes 511 to 514 half-waves by where that read fell against the
+    // pilot's first edge.
+    leader_first_c: 187.0,
+    leader_too_few: 47.0,
+    leader_most: 111.0,
+    // The sync loop counts from `C3h` against `D4h`; a first sync pulse reads to 1,032 T.
+    sync_c: 104.0,
+    sync_from_leader_c: 110.0,
+    sync_most_reads: 16.0,
+    sync_timeout_reads: 60.0,
+    sync2_c: 150.0,
+    sync2_share: 59.0,
+    // A bit pair counts from `C0h`, from `C2h` at a byte's first but the flag's, a 1 above `CP DBh`: a 0
+    // pair reads to 1,745 T at a byte's first bit and a 1 from 1,821 T at the flag's; the threshold lies
+    // inside every position's band, 1,763 to 1,803 T.
+    one_above: 1783.0,
+    bit_most: 63.0,
+    bit_c: 180.0,
+    bit_c_byte: 179.0,
+    bit_c_first_byte: 183.0,
+    bit_c_flag: 197.0,
+    second_half_most: 1524.0,
+    headers: false,
+    // The saver writes a pilot of about 4,350 half-waves.
+    pilot_halves: 4350,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +519,8 @@ pub enum Signature {
     SpeedLockTrain,
     /// The two texts BleepLoad's loader block prints, `Loading` and `Block ?`.
     Bleepload,
+    /// The text ZetaLoad's BASIC loader prints.
+    Zeta,
 }
 
 impl Signature {
@@ -470,6 +535,7 @@ impl Signature {
             Signature::Excelerator => Loader::Excelerator,
             Signature::SpeedLock | Signature::SpeedLockTrain => Loader::SpeedLock,
             Signature::Bleepload => Loader::Bleepload,
+            Signature::Zeta => Loader::Zeta,
         }
     }
 
@@ -490,10 +556,11 @@ impl Signature {
 /// Where each sits: Alkatraz's at 0x13 from 1986 on and at 0x1B in its first year, inside the
 /// first BASIC line; Paul Owens' at 0x527 of a 3,872-byte program, the space between its words the
 /// block graphic `0x80`; Power-Load's two at 0xF and 0x3F; Injectaload's at 0x10, and
-/// Excelerator's at 0x82 in its first program and 0x7A in the second, each in a REM. The Search
+/// Excelerator's at 0x82 in its first program and 0x7A in the second, each in a REM; ZetaLoad's
+/// at 0x40 of its 771-byte program. The Search
 /// Loader's text is at no one place, so its entries are the code that prints it, copying the ROM's
 /// character set from `3D00` in one of two forms, 91 to 179 bytes into the program.
-const TEXTS: [(&[u8], usize, Signature); 9] = [
+const TEXTS: [(&[u8], usize, Signature); 10] = [
     (b"ALKATRAZ PROTECTION SYSTEM", 0x40, Signature::Alkatraz),
     (b"PAUL OWENS\x80PROTECTION SYSTEM", 0x540, Signature::PaulOwens),
     (b"(HEY! LOOK BILL, ANOTHER PIRATE)", 0x40, Signature::PowerLoad),
@@ -503,6 +570,7 @@ const TEXTS: [(&[u8], usize, Signature); 9] = [
     (b"Injectaload Loading System", 0x40, Signature::Injectaload),
     (b"The Excelerator Loader", 0x90, Signature::Excelerator),
     (b"The Excelerator System", 0x90, Signature::Excelerator),
+    (b"Zeta Load -", 0x50, Signature::Zeta),
 ];
 
 /// What SpeedLock's BASIC loaders carry, flag counted: the text SpeedLock 1's and 2's print, with
@@ -611,8 +679,9 @@ impl Loaders {
                 "Standard blocks, read as the Spectrum's ROM reads them; from a block that names a custom \
                  loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
                  Power-Load, the Search Loader, Injectaload, Excelerator, SpeedLock, whose clicking train or \
-                 composite lead-in names it where its BASIC loader does not, and BleepLoad, each sub-block at the \
-                 length its loader's code asks; and a turbo block no loader names, \
+                 composite lead-in names it where its BASIC loader does not, BleepLoad, each sub-block at the \
+                 length its loader's code asks, and ZetaLoad, its two blocks as its routine asks for them and \
+                 the game's own blocks behind; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

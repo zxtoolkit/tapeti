@@ -569,6 +569,46 @@ fn next_block_behind(
     }
 }
 
+/// A leader and sync found by a scheme's loader, with no byte read behind them: for a reader
+/// whose bytes are its own ([`next_lock`]).
+pub(crate) struct Lock {
+    /// The first pulse of the pilot tone ([`RawBlock::tone`]).
+    pub tone: usize,
+    /// The first pulse of the run the leader locked on ([`RawBlock::lock`]).
+    pub lock: usize,
+    /// Half a pilot pair, the mean of those the leader loop checked.
+    pub pilot_half: f64,
+    /// How many pulses the pilot held from `tone` to the sync, each with an edge of its own.
+    pub pilot_pulses: usize,
+    /// The first pulse of the bits behind the sync.
+    pub bits: usize,
+}
+
+/// The next lock in `pulses` from `from` on by `scheme`: the leader of the scheme's pairs and
+/// the sync, searched past from where one breaks as [`next_block`] searches, `None` where there
+/// is none or `cancel` is set.
+///
+/// A leader that breaks short of the scheme's pairs is passed over: the readers that lock here
+/// read savers whose pilots run far past their lock, and the block behind is theirs to judge.
+pub(crate) fn next_lock(pulses: &[Pulse], from: usize, scheme: &Scheme, cancel: &AtomicBool) -> Option<Lock> {
+    let mut start = from;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match lock(pulses, start, None, scheme) {
+            Ok(Locked { first_checked, bits, pilot_half, .. }) => {
+                let bits = bits.pulse();
+                let (tone, lock) = tone_start(pulses, from, first_checked, bits, pilot_half, 0xFF, scheme);
+                let pilot_pulses = bits.saturating_sub(2).saturating_sub(tone);
+                return Some(Lock { tone, lock, pilot_half, pilot_pulses, bits });
+            }
+            Err(Lost::Leader(i, _) | Lost::At(i)) => start = i.max(start + 1),
+            Err(Lost::End) => return None,
+        }
+    }
+}
+
 /// How far `b` proves itself, read where a header in front asked for `expected` bytes: its last
 /// byte filled out with 0s proves nothing ([`proof::filled_out`]), nor do a gap's bits.
 fn raw_proof(b: &RawBlock, expected: Option<usize>) -> Proof {
@@ -1348,7 +1388,7 @@ pub(crate) struct Read {
     /// The pulse after the last whole byte.
     pub(crate) end: usize,
     /// Whether the bits ran out before the bytes asked for were read.
-    short: bool,
+    pub(crate) short: bool,
     /// Whether the bits stopped at the end of a byte.
     whole: bool,
     /// The length the read stopped at, if any: `expected`, or a header's 19.
@@ -1400,6 +1440,19 @@ pub(crate) fn read_from(
 ) -> Read {
     let pulses = until.map_or(pulses, |u| &pulses[..u.min(pulses.len())]);
     read_bytes(pulses, Start::At(at), None, pilot_half, scheme)
+}
+
+/// `expected` bytes from pulse `at` on by `scheme`, at the speed `pilot_half` measures, or fewer
+/// where the bit loop stops first ([`Read::short`]): for a reader whose lock is its own and whose
+/// loader's code says how many bytes it loads.
+pub(crate) fn read_asked(
+    pulses: &[Pulse],
+    at: usize,
+    expected: usize,
+    pilot_half: f64,
+    scheme: &Scheme,
+) -> Read {
+    read_bytes(pulses, Start::At(at), Some(expected), pilot_half, scheme)
 }
 
 /// `n` bits from pulse `at` on, each a pair read by `scheme`'s bit loop as a bit inside a byte

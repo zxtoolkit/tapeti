@@ -14,6 +14,7 @@ pub mod bounds;
 pub mod degrade;
 pub mod rom;
 pub mod speedlock;
+pub mod zeta;
 
 use std::ops::{Range, RangeInclusive};
 use tapeti_core::types::{Block, Body};

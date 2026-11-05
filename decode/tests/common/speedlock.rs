@@ -153,9 +153,23 @@ impl Edges {
         Edges { edges, now, seen: 1 }
     }
 
+    /// `halves` with edge 0 still to come, `lag` T-states after the read `now`: for a loop whose
+    /// first edge is the first it counts, behind a read of the level at no edge.
+    pub fn before(halves: &[f64], lag: f64) -> Self {
+        let mut e = Self::at(halves, 0.0);
+        e.now = e.edges[0] - lag;
+        e.seen = 0;
+        e
+    }
+
     /// The edge the last call saw, by its index.
     pub fn last(&self) -> usize {
         self.seen - 1
+    }
+
+    /// Whether an edge is left past `now`.
+    pub fn left(&self) -> bool {
+        self.more()
     }
 
     fn passed(&self, t: f64) -> usize {
