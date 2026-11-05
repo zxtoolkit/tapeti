@@ -20,8 +20,8 @@ use tapeti_decode::pulses::Pulse;
 /// The loader's loops: the ROM's `LD-BYTES`, or another loader's copy of it with its own
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
 /// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
-/// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`] and
-/// [`Loop::SOFTLOCK_CYCLING`]).
+/// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`], [`Loop::SOFTLOCK_CYCLING`],
+/// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`] and [`Loop::BITURBO_III`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -35,6 +35,10 @@ pub struct Loop {
     /// The second edge of the unchecked pair and of each leader pair, where the lock calls another
     /// edge routine than the bit loop does; `None` where it is `second`.
     pub leader_second: Option<f64>,
+    /// The sampling loop's period in the lock (the searches, the unchecked pair, the leader pairs
+    /// and the sync loop), where the lock reads through another edge routine than the bit loop;
+    /// `None` where it is `read`.
+    pub leader_read: Option<f64>,
     /// The edge searched for after a restart: `CALL LD-EDGE-1`, its delay and the first read.
     /// Where a restart comes from moves this by a few dozen T-states, which only moves the phase.
     pub start: f64,
@@ -104,7 +108,23 @@ pub struct Loop {
     pub flag: bool,
     /// Whether the bytes, flag included, must XOR to zero: the ROM's checksum.
     pub parity: bool,
+    /// Whether the bit loop draws a count between a byte's bits, as BITURBO II does: a bit inside a
+    /// byte comes [`DRAWING`]'s T-states on from [`Loop::bit`] by where the drawing stands.
+    pub drawing: bool,
+    /// Whether a border routine behind every edge writes its own first instruction over by what
+    /// `H` holds, as BITURBO II's does: 2 T less on the way out of an edge while `H` is `FFh`, and
+    /// 1 T more out of the edge behind one that was.
+    pub rewrites: bool,
 }
+
+/// What BITURBO II's drawing adds to a bit inside a byte against [`Loop::bit`], by the step it
+/// takes in front of the bit: the first step behind a byte's first bit counts the byte, and the
+/// next six draw, one of twelve steps a turn. Counting takes the figure's own time, and 7 T more
+/// on the 64th byte, when it counts down the number drawn and starts the drawing again; the drawing
+/// steps take 6 T more, the same, 2 T less or 4 T less.
+pub const DRAWING: [f64; 12] = [6.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, -4.0];
+/// What counting down the number drawn adds, every 64th byte.
+pub const DRAWING_COUNT: f64 = 7.0;
 
 impl Loop {
     /// The ROM's: 59 T a read; a leader pair of 43 to 99 reads (the counter from `0x9C`, too
@@ -114,6 +134,7 @@ impl Loop {
         read: 59.0,
         second: 468.0,
         leader_second: None,
+        leader_read: None,
         start: 402.0,
         wait: 3_500_214.0,
         wait_turn: 13.0,
@@ -140,6 +161,8 @@ impl Loop {
         pairs: 8,
         flag: true,
         parity: true,
+        drawing: false,
+        rewrites: false,
     };
 
     /// Alkatraz's: the ROM's leader and sync, and the ROM's bit loop with the counter from `0xD7`, 40 reads
@@ -393,6 +416,132 @@ impl Loop {
     /// sees.
     pub const SOFTLOCK_CYCLING: Loop =
         Loop { second: 402.0, bit_first_byte: 591.0, bit_byte: 587.0, bit: 472.0, ..Loop::SOFTLOCK_ROM_LOCK };
+
+    /// Biturbo's first routine, the one a part header of types 1 and 2 copies to `FF4B`: `LD-BYTES`
+    /// with its edge routine (`FFC9`, `FFCD`) delaying by `LD A,0Dh` where the ROM's has `16h`, 144 T
+    /// less, and no BREAK test in its sampling loop, 54 T a read and 5 T less on the way out: 149 T
+    /// less behind every edge. Its border written by `AND n; OR 08h` on the way out, as the ROM's
+    /// `AND 07h`. The second's wait, the leader's and the sync loop's counters are the ROM's; a bit
+    /// pair counts from `D0h`, from `D2h` at a byte's first but the flag's, a 1 above `CP DCh`: 12
+    /// reads a 0, 47 to the wrap. The flag is compared with the routine's own `LD A,n`, and the
+    /// store has no `JR NC` to a verify, 7 T less at a byte's first bit; the parity is kept in `H`
+    /// and acted on by nothing, the routine returning by `LD A,D; OR E; JR NZ; RET`.
+    pub const BITURBO: Loop = Loop {
+        read: 54.0,
+        second: 319.0,
+        start: 258.0,
+        wait: 3_500_065.0,
+        leader_first: 362.0,
+        leader: 396.0,
+        sync_from_leader: 374.0,
+        sync: 368.0,
+        sync2: 356.0,
+        bit_flag: 401.0,
+        bit_first_byte: 508.0,
+        bit_byte: 497.0,
+        bit: 389.0,
+        bit_b: 0xD0,
+        byte_b: 0xD2,
+        one: 0xDC,
+        parity: false,
+        ..Loop::ROM
+    };
+
+    /// [`Loop::BITURBO`] whose edge routine takes the border colour from `B` (`LD A,B; AND 07h`),
+    /// 4 T more behind every edge.
+    pub const BITURBO_B: Loop = Loop::biturbo_by(4.0);
+
+    /// [`Loop::BITURBO`] with `LD A,B; NOP; AND 07h`, 8 T more behind every edge.
+    pub const BITURBO_B_NOP: Loop = Loop::biturbo_by(8.0);
+
+    /// [`Loop::BITURBO`] with `LD A,R; AND 07h`, 9 T more behind every edge.
+    pub const BITURBO_R: Loop = Loop::biturbo_by(9.0);
+
+    /// [`Loop::BITURBO`] with `more` T-states more on the way out of every edge.
+    const fn biturbo_by(more: f64) -> Loop {
+        let b = Loop::BITURBO;
+        Loop {
+            second: b.second + more,
+            wait: b.wait + more,
+            leader_first: b.leader_first + more,
+            leader: b.leader + more,
+            sync_from_leader: b.sync_from_leader + more,
+            sync: b.sync + more,
+            sync2: b.sync2 + more,
+            bit_flag: b.bit_flag + more,
+            bit_first_byte: b.bit_first_byte + more,
+            bit_byte: b.bit_byte + more,
+            bit: b.bit + more,
+            ..b
+        }
+    }
+
+    /// Biturbo's second routine, BITURBO II, which a part header of type 3 copies to `FE00`: two edge
+    /// routines and a border routine at `FF00` called behind every edge. The flag is compared with the
+    /// routine's own `LD A,FFh` and the parity is the verdict, `LD A,H; CP 01h; JP NC` to the header's error
+    /// routine.
+    pub const BITURBO_II: Loop = Loop {
+        // The bit loop's (`FEC8`, `FED1`) has no BREAK test, 54 T a read, and no delay before a pair's first
+        // edge, `LD A,10h` before its second.
+        read: 54.0,
+        second: 466.0,
+        // The lock's edge routine (`FEE6`, `FEEA`) is the ROM's, 59 T a read with the ROM's delay, the
+        // second's wait and the ROM's counters.
+        leader_second: Some(536.0),
+        leader_read: Some(59.0),
+        start: 402.0,
+        wait: 3_500_282.0,
+        leader_first: 579.0,
+        leader: 613.0,
+        sync_from_leader: 591.0,
+        sync: 585.0,
+        sync2: 573.0,
+        bit_flag: 368.0,
+        bit_first_byte: 397.0,
+        bit_byte: 397.0,
+        bit: 397.0,
+        // A bit pair counts from `B0h` at every position, a 1 above `CP C9h`: 25 reads a 0, 79 to the wrap.
+        bit_b: 0xB0,
+        byte_b: 0xB0,
+        one: 0xC9,
+        // Between a byte's bits the loop draws a count of the blocks of 64 bytes still to load (`DRAWING`),
+        // one step behind each bit: a bit inside a byte lies 392 to 404 T behind the last one's second edge,
+        // and that edge 464 to 467 T behind the first, for the state most bits run in.
+        drawing: true,
+        // The border routine writes the border from `B` and, while `H` is `FFh`, writes its own first
+        // instruction over with `LD A,R` (back to `LD A,B; NOP` once it is not): 68 T more behind every edge
+        // than the ROM's way out.
+        rewrites: true,
+        ..Loop::ROM
+    };
+
+    /// BITURBO II whose border routine writes the border from `R` and then black, and writes
+    /// nothing over itself (the routine that prints `BITURBO III`): 41 T less behind every edge, 82 T
+    /// a pair, the drawing as BITURBO II's.
+    pub const BITURBO_III: Loop = Loop {
+        second: 425.0,
+        leader_second: Some(495.0),
+        wait: 3_500_241.0,
+        leader_first: 538.0,
+        leader: 572.0,
+        sync_from_leader: 550.0,
+        sync: 544.0,
+        sync2: 532.0,
+        bit_flag: 327.0,
+        bit_first_byte: 356.0,
+        bit_byte: 356.0,
+        bit: 356.0,
+        rewrites: false,
+        ..Loop::BITURBO_II
+    };
+
+    /// The sampling loop's period in the lock ([`Loop::leader_read`]).
+    pub const fn lock_read(&self) -> f64 {
+        match self.leader_read {
+            Some(read) => read,
+            None => self.read,
+        }
+    }
 }
 
 /// What one call of `LD-BYTES` did.
@@ -424,6 +573,13 @@ pub struct Loader {
     b: Option<u8>,
     /// The `B` each call starts with, as [`Loader::entered`] gave it.
     entry: Option<u8>,
+    /// `H` as the loop holds it, where a border routine reads it ([`Loop::rewrites`]): the leader's
+    /// count of pairs, then the parity of the bytes read.
+    h: u8,
+    /// Whether the border routine holds its rewritten first instruction.
+    rewritten: bool,
+    /// What the way out of the last edge seen adds to the next delay.
+    late: f64,
 }
 
 impl Loader {
@@ -443,7 +599,17 @@ impl Loader {
             })
             .collect();
         edges.pop();
-        Loader { lp, edges, now: phase - lp.start, seen: 0, b: None, entry: None }
+        Loader {
+            lp,
+            edges,
+            now: phase - lp.start,
+            seen: 0,
+            b: None,
+            entry: None,
+            h: 0,
+            rewritten: false,
+            late: 0.0,
+        }
     }
 
     /// [`Loader::with`], called with `B` at `b`: the first search counts on from it, and the wait
@@ -458,11 +624,11 @@ impl Loader {
         self.seen + self.edges[self.seen..].partition_point(|&e| e <= t)
     }
 
-    /// One edge, its first read `first` T-states after `now` and one every [`Loop::read`] after it, each
+    /// One edge, its first read `first` T-states after `now` and one every `read` after it, each
     /// counted in `b`: whether one was seen before `b` ran out. A level that changed and changed
     /// back between two reads is no edge.
-    fn edge(&mut self, first: f64, b: &mut u8) -> bool {
-        let mut t = self.now + first;
+    fn edge(&mut self, first: f64, read: f64, b: &mut u8) -> bool {
+        let mut t = self.now + first + std::mem::take(&mut self.late);
         loop {
             // `INC B; RET Z` comes before each read.
             if *b == 255 {
@@ -475,18 +641,23 @@ impl Loader {
             if (seen - self.seen) % 2 == 1 {
                 self.seen = seen;
                 self.now = t;
+                if self.lp.rewrites {
+                    let ff = self.h == 0xFF;
+                    self.late = f64::from(u8::from(self.rewritten)) - if ff { 2.0 } else { 0.0 };
+                    self.rewritten = ff;
+                }
                 return true;
             }
             // Nothing changes before the next edge: on to the first read at or after it.
-            let reads = self.edges.get(seen).map_or(f64::INFINITY, |&e| ((e - t) / self.lp.read).ceil());
+            let reads = self.edges.get(seen).map_or(f64::INFINITY, |&e| ((e - t) / read).ceil());
             let left = f64::from(255 - *b);
             if reads > left {
                 *b = 0;
-                self.now = t + self.lp.read * (left + 1.0);
+                self.now = t + read * (left + 1.0);
                 return false;
             }
             *b += (reads - 1.0) as u8;
-            t += self.lp.read * reads;
+            t += read * reads;
         }
     }
 
@@ -501,10 +672,10 @@ impl Loader {
         let mut first = self.lp.start;
         let mut b = self.b.unwrap_or(0);
         while self.more() {
-            if self.edge(first, &mut b) {
+            if self.edge(first, self.lp.lock_read(), &mut b) {
                 return Some(if self.b.is_some() { b } else { 0 });
             }
-            first = self.lp.read;
+            first = self.lp.lock_read();
         }
         None
     }
@@ -512,17 +683,18 @@ impl Loader {
     /// A pair of edges, the first `first` T-states after `now`, counted in `b` from `start`: the
     /// counter at the end, or `None` where it ran out.
     fn pair(&mut self, first: f64, start: u8) -> Option<u8> {
-        self.pair_by(first, self.lp.second, start)
+        self.pair_by(first, self.lp.second, self.lp.read, start)
     }
 
-    /// A pair of the lock, the unchecked one or a leader pair ([`Loop::leader_second`]).
+    /// A pair of the lock, the unchecked one or a leader pair ([`Loop::leader_second`],
+    /// [`Loop::leader_read`]).
     fn leader_pair(&mut self, first: f64, start: u8) -> Option<u8> {
-        self.pair_by(first, self.lp.leader_second.unwrap_or(self.lp.second), start)
+        self.pair_by(first, self.lp.leader_second.unwrap_or(self.lp.second), self.lp.lock_read(), start)
     }
 
-    fn pair_by(&mut self, first: f64, second: f64, start: u8) -> Option<u8> {
+    fn pair_by(&mut self, first: f64, second: f64, read: f64, start: u8) -> Option<u8> {
         let mut b = start;
-        (self.edge(first, &mut b) && self.edge(second, &mut b)).then_some(b)
+        (self.edge(first, read, &mut b) && self.edge(second, read, &mut b)).then_some(b)
     }
 
     /// One call of `LD-BYTES` for a block of flag `flag` and `len` bytes behind it, checksum aside,
@@ -541,6 +713,7 @@ impl Loader {
                 // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
                 let turns = if b == 0 { 256.0 } else { f64::from(b) };
                 self.b = Some(0);
+                self.h = 0;
                 if self.leader_pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none()
                     && lp.unchecked_restarts
                 {
@@ -550,6 +723,7 @@ impl Loader {
                 return failed(None, Vec::new());
             }
             for n in 0..lp.leader_pairs {
+                self.h = n as u8;
                 let first = if n == 0 { lp.leader_first } else { lp.leader };
                 let pair = self.leader_pair(first, lp.leader_b);
                 if pair.is_none_or(|b| b <= lp.leader_few) {
@@ -558,15 +732,16 @@ impl Loader {
                 }
             }
             let mut first = lp.sync_from_leader;
+            self.h = 0;
             let sync = loop {
                 let mut b = lp.sync_b;
-                if !self.edge(first, &mut b) && lp.restarts {
+                if !self.edge(first, lp.lock_read(), &mut b) && lp.restarts {
                     self.b = Some(0);
                     continue 'start;
                 }
                 if b < lp.sync_pilot {
                     let sync = self.seen - 1;
-                    if !self.edge(lp.sync2, &mut b) {
+                    if !self.edge(lp.sync2, lp.lock_read(), &mut b) {
                         return failed(Some(sync), Vec::new());
                     }
                     break Some(sync);
@@ -574,13 +749,33 @@ impl Loader {
                 first = lp.sync;
             };
             let (mut bytes, mut parity) = (Vec::with_capacity(len + 2), 0u8);
+            // The drawing's counters: the bytes to the next count down, a byte's steps, the step.
+            let (mut bytes_left, mut steps, mut step) = (0x40u8, 1u8, 0usize);
             for k in 0..len + 2 {
                 let mut byte = 0u8;
+                self.h = parity;
                 for bit in 0..lp.pairs {
                     let (first, start) = match (k, bit) {
                         (0, 0) => (lp.bit_flag, lp.bit_b),
                         (1, 0) => (lp.bit_first_byte, lp.byte_b),
                         (_, 0) => (lp.bit_byte, lp.byte_b),
+                        _ if lp.drawing => {
+                            steps -= 1;
+                            let more = if steps == 0 {
+                                steps = 7;
+                                bytes_left -= 1;
+                                if bytes_left == 0 {
+                                    (bytes_left, step) = (0x40, 0);
+                                    DRAWING_COUNT
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                step = (step + 1) % 12;
+                                DRAWING[(step + 11) % 12]
+                            };
+                            (lp.bit + more, lp.bit_b)
+                        }
                         _ => (lp.bit, lp.bit_b),
                     };
                     let read = self.pair(first, start);

@@ -151,7 +151,7 @@ pub fn pulses(halves: &[f64]) -> Vec<Pulse> {
 /// every phase at a lag of its own against the block.
 pub fn phases(lp: Loop, entry: Option<u8>, frame: &Frame, halves: &[f64]) -> usize {
     let p = pulses(halves);
-    (0..lp.read as u32)
+    (0..lp.lock_read() as u32)
         .filter(|&phase| {
             let mut loader = match entry {
                 Some(b) => Loader::entered(lp, &p, f64::from(phase), b),
@@ -177,7 +177,7 @@ pub fn every_entered(
     what: Quantity,
     x: f64,
 ) -> bool {
-    phases(lp, entry, frame, &frame.build(n, what, x)) == lp.read as usize
+    phases(lp, entry, frame, &frame.build(n, what, x)) == lp.lock_read() as usize
 }
 
 /// The bound of `what` walked from `from` by `step` (1 or -1, in the quantity's units): the last

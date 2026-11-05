@@ -12,6 +12,7 @@
 //! ([`crate::proof::standard`]); a loader whose blocks end in the ROM's checksum, as Paul Owens'
 //! do, ranks by it as standard blocks do ([`Scheme::checksum`], `crate::combine`).
 
+pub mod biturbo;
 pub mod bleepload;
 pub mod softlock;
 pub mod speedlock;
@@ -54,11 +55,14 @@ pub enum Loader {
     /// bytes that say where it goes and how long it is, as a walk the first block carries reads
     /// them ([`softlock::Walk`]), the bits least significant first ([`SOFTLOCK`]).
     Softlock,
+    /// Biturbo, G.B. Max's loader of the Italian tape magazines: each program a part header whose
+    /// code calls one of two routines for each block of the part ([`BITURBO`]).
+    Biturbo,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 11] = [
+    pub const ALL: [Loader; 12] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -70,6 +74,7 @@ impl Loader {
         Loader::Bleepload,
         Loader::Zeta,
         Loader::Softlock,
+        Loader::Biturbo,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -87,11 +92,12 @@ impl Loader {
             Loader::Bleepload => std::slice::from_ref(&BLEEPLOAD),
             Loader::Zeta => std::slice::from_ref(&ZETA_BODY),
             Loader::Softlock => &SOFTLOCK,
+            Loader::Biturbo => &BITURBO,
         }
     }
 
-    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's, SpeedLock's and
-    /// Softlock's.
+    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's, SpeedLock's,
+    /// Softlock's and Biturbo's.
     pub fn scheme(self) -> &'static Scheme {
         &self.schemes()[0]
     }
@@ -110,6 +116,7 @@ impl Loader {
             Loader::Bleepload => "bleepload",
             Loader::Zeta => "zeta",
             Loader::Softlock => "softlock",
+            Loader::Biturbo => "biturbo",
         }
     }
 
@@ -132,6 +139,7 @@ impl Loader {
             Loader::Bleepload => "BleepLoad",
             Loader::Zeta => "ZetaLoad",
             Loader::Softlock => "Softlock",
+            Loader::Biturbo => "Biturbo",
         }
     }
 
@@ -198,6 +206,14 @@ impl Loader {
                  code the first block carries loads them, to the title's own code; read with its loader's \
                  windows and checked as its saver folds each block to 0, written in one group. Recognised by the \
                  text its BASIC loader prints and the numbers behind it."
+            }
+            Loader::Biturbo => {
+                "Biturbo's blocks, G.B. Max's loader of the Italian tape magazines: each program a part header \
+                 whose code loads the blocks behind it, read as the calls that code makes, each at the length it \
+                 asks through the routine it calls, at 3,600 and 2,100 Hz or 2,500 and 1,355 Hz behind the ROM's \
+                 pilot and sync, with its loader's windows; each ends in the ROM's check byte. Behind a part's \
+                 blocks the ROM reads again, so a menu's blocks between the parts are the ROM's or measured. \
+                 Recognised by the texts its part headers carry."
             }
         }
     }
@@ -571,6 +587,102 @@ const SOFTLOCK_OWN: Scheme = Scheme {
     ..ROM
 };
 
+/// Biturbo's schemes: the routine a part header of types 1 and 2 copies to `FF4B`, and BITURBO II at
+/// `FE00`, which a header of type 3 copies, in its two forms.
+///
+/// The routines (`Loop::BITURBO`, `Loop::BITURBO_II` and `Loop::BITURBO_III` in
+/// `tests/common/rom.rs`) are read off releases' memory, each as its part header's code leaves it.
+/// Every block is a flag, the bytes and the ROM's check byte, which both routines keep in `H` (the
+/// first acts on nothing, BITURBO II on its parity), whole bytes and nothing behind them. No ROM
+/// headers: a part's blocks are the calls its header's code makes.
+pub const BITURBO: [Scheme; 3] = [
+    Scheme {
+        pilot: 2165.0,
+        sync1: 714.0,
+        sync2: 714.0,
+        zero: 486.0,
+        one: 833.0,
+        // The first routine is `LD-BYTES` with an edge routine 149 T quicker behind every edge, `LD A,0Dh`
+        // for the ROM's delay and no BREAK test.
+        read: 54.0,
+        // The second's wait and the ROM's counters in the lock; a first sync pulse reads to 854 T.
+        leader_c: 607.0,
+        leader_first_c: 573.0,
+        sync_c: 314.0,
+        sync_from_leader_c: 320.0,
+        sync2_c: 356.0,
+        // Its releases write the border three other ways on the way out of an edge, up to 9 T more, 18 T a
+        // pair, within a read: the threshold lies inside every position's band in each, 1,278 to 1,302 T.
+        one_above: 1290.0,
+        // A bit pair counts from `D0h`, from `D2h` at a byte's first but the flag's, a 1 above `CP DCh`: a 0
+        // pair reads to 1,248 T inside a byte and a 1 from 1,314 T at the first data byte's first bit, the
+        // loop runs out past 3,138 T.
+        bit_most: 47.0,
+        bit_c: 600.0,
+        bit_c_byte: 600.0,
+        bit_c_first_byte: 611.0,
+        bit_c_flag: 612.0,
+        second_half_most: 1124.0,
+        headers: false,
+        // The saver writes about 8,350 pilot half-waves on the earliest releases and 3,050 to 3,370
+        // later.
+        pilot_halves: 8400,
+        ..ROM
+    },
+    BITURBO_II,
+    // The routine that prints `BITURBO III` has a border routine 41 T shorter behind every edge, 82 T a
+    // pair, over a read: a scheme of its own, every figure 41 T an edge less and the threshold 2,039 T,
+    // inside 2,030 to 2,048 T.
+    Scheme {
+        leader_c: 949.0,
+        leader_first_c: 915.0,
+        sync_c: 485.0,
+        sync_from_leader_c: 491.0,
+        sync2_c: 532.0,
+        one_above: 2039.0,
+        bit_c: 673.0,
+        bit_c_byte: 673.0,
+        bit_c_first_byte: 673.0,
+        bit_c_flag: 644.0,
+        ..BITURBO_II
+    },
+];
+
+/// BITURBO II's scheme ([`BITURBO`]).
+///
+/// It locks through an edge routine of the ROM's delay and sampling loop, its bits through one of 54 T
+/// a read with no delay before a pair's first edge and `LD A,10h` before its second, a pair from
+/// `B0h` against `CP C9h`; behind every edge it calls a border routine, 68 T more than the ROM's way
+/// out, and between a byte's bits it draws a count of what is left to load, which moves a bit by up
+/// to 12 T (`tests/biturbo.rs`). So a first sync pulse reads to 1,116 T, a 0 pair to 2,101 T and a 1
+/// from 2,166 T, the loop run out past 4,992 T; the threshold, 2,122 T, lies inside every position's
+/// band in every state of the drawing, 2,113 to 2,130 T.
+const BITURBO_II: Scheme = Scheme {
+    pilot: 2165.0,
+    sync1: 714.0,
+    sync2: 714.0,
+    zero: 700.0,
+    one: 1291.0,
+    leader_c: 1031.0,
+    leader_first_c: 997.0,
+    sync_c: 526.0,
+    sync_from_leader_c: 532.0,
+    sync2_c: 573.0,
+    one_above: 2122.0,
+    // The bit loop's 79 reads are given in the lock's reads they last, the scheme counting every window
+    // in one period.
+    bit_most: 79.0 * 54.0 / 59.0,
+    bit_c: 755.0,
+    bit_c_byte: 755.0,
+    bit_c_first_byte: 755.0,
+    bit_c_flag: 726.0,
+    second_half_most: 1742.0,
+    headers: false,
+    // The saver writes 3,230 to 3,320 pilot half-waves for this routine's blocks.
+    pilot_halves: 3400,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,6 +715,8 @@ pub enum Signature {
     Zeta,
     /// The text Softlock's BASIC loader prints and the numbers its next statement hides.
     Softlock,
+    /// The texts Biturbo's part headers carry.
+    Biturbo,
 }
 
 impl Signature {
@@ -619,6 +733,7 @@ impl Signature {
             Signature::Bleepload => Loader::Bleepload,
             Signature::Zeta => Loader::Zeta,
             Signature::Softlock => Loader::Softlock,
+            Signature::Biturbo => Loader::Biturbo,
         }
     }
 
@@ -680,6 +795,14 @@ const SOFTLOCK_CODE: [(usize, &[u8]); 2] = [
     (0x55, &[b'2', b'3', b'6', b'1', b'3', 0x0E, 0x00, 0x00, 0x8B, 0x4E, 0x00, b',', b'0', 0x0E]),
 ];
 
+/// What Biturbo's part headers carry, flag counted: `G.B. MAX` starting within the first 0x60 bytes
+/// of a block longer than 0x122 (at 0x49 of a 300- or 330-byte header, 0x58 of the earliest
+/// ones), in the text behind the line's `RANDOMIZE USR`, which the interpreter never reaches; or,
+/// on the headers that copy BITURBO II, the texts it prints, `BITURBO II` (or `BITURBO III`) at
+/// 0x130 and `BITURBO ` at 0x160.
+const BITURBO_TEXT: (&[u8], usize, usize) = (b"G.B. MAX", 0x60, 0x122);
+const BITURBO_II_TEXTS: [(usize, &[u8]); 2] = [(0x130, b"BITURBO II"), (0x160, b"BITURBO ")];
+
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
 ///
@@ -705,8 +828,10 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// (`ALKATRAZ_2_OPENING`), which nothing else carries; SpeedLock's by two texts a fixed distance
 /// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`); BleepLoad's by two
 /// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`); Softlock's by a text and
-/// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`). Timing cannot name a
-/// loader: SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
+/// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`); Biturbo's by a text near the
+/// start of a block too long for anything but a part header, or two texts at their offsets
+/// (`BITURBO_TEXT`, `BITURBO_II_TEXTS`). Timing cannot name a loader: SpeedLock 1 and 2 load
+/// Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
         let head = &data[..data.len().min(within + text.len())];
@@ -733,6 +858,11 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     }
     if placed(&SOFTLOCK_CODE) {
         return Some(Signature::Softlock);
+    }
+    let (text, within, longer) = BITURBO_TEXT;
+    let head = &data[..data.len().min(within + text.len())];
+    if (data.len() > longer && head.windows(text.len()).any(|w| w == text)) || placed(&BITURBO_II_TEXTS) {
+        return Some(Signature::Biturbo);
     }
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
@@ -778,8 +908,9 @@ impl Loaders {
                  Power-Load, the Search Loader, Injectaload, Excelerator, SpeedLock, whose clicking train or \
                  composite lead-in names it where its BASIC loader does not, BleepLoad, each sub-block at the \
                  length its loader's code asks, ZetaLoad, its two blocks as its routine asks for them and \
-                 the game's own blocks behind, and Softlock, one stream of sub-blocks as the code its first \
-                 block carries loads them; and a turbo block no loader names, \
+                 the game's own blocks behind, Softlock, one stream of sub-blocks as the code its first \
+                 block carries loads them, and Biturbo, each part's blocks as the calls its header's code \
+                 makes; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

@@ -17,7 +17,7 @@ use crate::fallback::{
 };
 use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ROM};
 use crate::loaders::{
-    bleepload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature, BLEEPLOAD,
+    biturbo, bleepload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature, BLEEPLOAD,
 };
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
@@ -1350,7 +1350,13 @@ pub fn decode_pulses_as(
 /// the stream its loader's code asks for ([`softlock::asks`], [`softlock::part`]): the first block
 /// at the copy's length and the sub-blocks the walk it carries loads, a stream the code asked for
 /// and read whole being its as a ZetaLoad part is; a pilot whose first block carries no walk is
-/// read by its row, as the pilots behind a part are.
+/// read by its row, as the pilots behind a part are. While Biturbo is in force, each pilot is
+/// read as the call its part header's code makes next ([`biturbo::asks`]), by the routine that
+/// call goes through at the length it asks, and is the loader's whatever the ROM's reading
+/// proves, unless that is a standard block in a call's place by its timing (`saved_by`); once
+/// every call has its block the ROM is in force again by this arm (`rom_in_force`), the
+/// loader variable unchanged: the menu's blocks between parts are the ROM's or measured, and
+/// the next part header names the loader again.
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1399,29 +1405,12 @@ fn decode_pulses_from(
             let ask = (loader == Loader::Bleepload).then(|| bleepload::asks(&out.blocks)).flatten();
             let asked = ask.as_ref().map_or(expected, |a| Some(a.len()));
             let rom = next_block(pulses, search, asked, &ROM, cancel);
+            let recognised = loaders == Loaders::Recognised;
             let found = match loader {
                 Loader::Rom => {
-                    // A composite part's lead-in is a pilot the ROM locks on as well, so a part is
-                    // looked for up to where the ROM's bytes begin, and one whose lock lies inside
-                    // the ROM's leader is the same pilot (`rom_over_part`).
-                    let until = rom.as_ref().map_or(pulses.len(), bytes_from);
-                    let part = (loaders == Loaders::Recognised)
-                        .then(|| speedlock::part(pulses, search, until, true, cancel, &ahead))
-                        .flatten()
-                        .filter(|p| rom.as_ref().is_none_or(|r| p.lock < r.lock || !rom_over_part(r, asked)));
-                    match part {
-                        Some(part) => {
-                            train = true;
-                            Some(part)
-                        }
-                        None => {
-                            let measured = rom
-                                .as_ref()
-                                .filter(|b| loaders == Loaders::Recognised && measurable(b, asked))
-                                .and_then(|b| measured_reading(pulses, b, search, cancel));
-                            by_loader(pulses, rom, measured, asked)
-                        }
-                    }
+                    let (found, part) = rom_in_force(pulses, search, rom, asked, recognised, cancel, &ahead);
+                    train = part;
+                    found
                 }
                 Loader::SpeedLock => {
                     let part = own_reading(pulses, search, Loader::SpeedLock, cancel, &ahead);
@@ -1500,6 +1489,44 @@ fn decode_pulses_from(
                         (rom, own) => by_loader(pulses, rom, own, asked),
                     }
                 }
+                Loader::Biturbo => match biturbo::asks(&out.blocks) {
+                    // Behind a part the menu's blocks are the ROM's or measured, as the ROM in
+                    // force reads them, and the next part header names the loader again; under
+                    // the forced pick the rows read them.
+                    None if recognised => {
+                        let (found, part) = rom_in_force(pulses, search, rom, asked, true, cancel, &ahead);
+                        train = part;
+                        found
+                    }
+                    None => {
+                        let own = own_reading(pulses, search, Loader::Biturbo, cancel, &ahead);
+                        by_loader(pulses, rom, own, asked)
+                    }
+                    Some(call) => {
+                        let own = next_block(pulses, search, Some(call.len()), call.scheme(), cancel);
+                        match (rom, own) {
+                            (None, None) => None,
+                            (Some(r), None) => Some(rom_reading(r, asked)),
+                            (None, Some(t)) => Some(biturbo_reading(t, &call)),
+                            (Some(r), Some(t)) if t.lock < r.lock => Some(biturbo_reading(t, &call)),
+                            (Some(r), Some(t)) if r.lock < t.lock && bytes_from(&r) <= t.lock => {
+                                Some(rom_reading(r, asked))
+                            }
+                            // One pilot: the loader's code asked for the block and loads it, so it
+                            // is the loader's whatever the ROM's reading proves, whole or cut; BITURBO
+                            // II's bits lie just past the ROM's threshold, so the ROM reads a clean
+                            // block of its byte for byte and proves it. Unless the block is the ROM's
+                            // by its timing: the ROM's reading proves itself and its bits lie nearer
+                            // the ROM's saver's lengths than the routine's, a standard block in a
+                            // call's place, which ends the part.
+                            (Some(r), Some(t)) => {
+                                let roms = rom_proof(&r, asked) >= Proof::Checksum
+                                    && !saved_by(pulses, &r, call.scheme());
+                                Some(if roms { rom_reading(r, asked) } else { biturbo_reading(t, &call) })
+                            }
+                        }
+                    }
+                },
                 l => by_loader(pulses, rom, own_reading(pulses, search, l, cancel, &ahead), asked),
             };
             // A standard block holds at most `STANDARD_MOST` bytes, so a reading of more by the
@@ -1782,6 +1809,55 @@ fn bleepload_reading(b: RawBlock, ask: Option<&bleepload::Ask>) -> Reading {
     }
     if closes {
         r.blocks.push((Body::GroupEnd, end..end));
+    }
+    r
+}
+
+/// What the ROM in force reads from `search`, `rom` being its own reading of the pulses there,
+/// read where a header in front asked for `asked` bytes; and whether it is a SpeedLock part,
+/// which puts SpeedLock in force.
+///
+/// While the tape names its loaders (`recognised`), what the ROM leaves in front of its bytes
+/// is tried for a SpeedLock part, and a block its own lock read whose bits are a loader's two
+/// classes is read again by timings measured from them (`measured_reading`); the two readings
+/// of one pilot go through `by_loader`. A composite part's lead-in is a pilot the ROM locks on
+/// as well, so a part is looked for up to where the ROM's bytes begin, and one whose lock lies
+/// inside the ROM's leader is the same pilot (`rom_over_part`).
+fn rom_in_force(
+    pulses: &[Pulse],
+    search: usize,
+    rom: Option<RawBlock>,
+    asked: Option<usize>,
+    recognised: bool,
+    cancel: &AtomicBool,
+    ahead: &speedlock::Ahead,
+) -> (Option<Reading>, bool) {
+    let until = rom.as_ref().map_or(pulses.len(), bytes_from);
+    let part = recognised
+        .then(|| speedlock::part(pulses, search, until, true, cancel, ahead))
+        .flatten()
+        .filter(|p| rom.as_ref().is_none_or(|r| p.lock < r.lock || !rom_over_part(r, asked)));
+    if part.is_some() {
+        return (part, true);
+    }
+    let measured = rom
+        .as_ref()
+        .filter(|b| recognised && measurable(b, asked))
+        .and_then(|b| measured_reading(pulses, b, search, cancel));
+    (by_loader(pulses, rom, measured, asked), false)
+}
+
+/// Biturbo's reading `b` of the block a part header's code asked for (`ask`): a turbo block at
+/// its routine's saver's timings with the check byte's verdict ([`turbo_reading`]). A block
+/// short of the length asked is the tape's shorter block, written as read, and stopped short
+/// ([`Loss::Rest`]): the part ends with it.
+fn biturbo_reading(b: RawBlock, ask: &biturbo::Ask) -> Reading {
+    let short = b.short || b.used_bits < 8;
+    let read = b.data.len();
+    let mut r = turbo_reading(b, Loader::Biturbo, ask.scheme());
+    if short {
+        r.findings.push(Finding::Short { block: 0, expected: ask.len(), read });
+        r.cut = true;
     }
     r
 }

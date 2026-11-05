@@ -293,7 +293,7 @@ fn the_text_its_basic_loader_prints_and_the_numbers_behind_it_name_it() {
     assert_eq!(By::by_name("softlock"), Some(By::Softlock));
     assert_eq!(By::Softlock.schemes(), &SOFTLOCK);
     assert!(!By::Softlock.checksum());
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Softlock)));
+    assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Softlock)), Some(11));
     const { assert!(!SOFTLOCK[0].headers && !SOFTLOCK[0].whole_bytes && !SOFTLOCK[1].checksum) };
 }
 

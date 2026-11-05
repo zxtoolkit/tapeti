@@ -20,8 +20,8 @@ use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
 use tapeti_decode::framing::{Scheme, ROM};
 use tapeti_decode::loaders::{
-    recognise, Loader as By, Loaders, Signature, ALKATRAZ, BLEEPLOAD, EXCELERATOR, INJECTALOAD, PAUL_OWENS,
-    POWER_LOAD, SOFTLOCK, ZETA_BODY,
+    recognise, Loader as By, Loaders, Signature, ALKATRAZ, BITURBO, BLEEPLOAD, EXCELERATOR, INJECTALOAD,
+    PAUL_OWENS, POWER_LOAD, SOFTLOCK, ZETA_BODY,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -29,22 +29,25 @@ use tapeti_decode::waveform::filter::Filter;
 /// The scheme a loop gives, in `framing`'s terms: a window's other work is the two delays of a pair
 /// less a read each, or the one delay of a pulse less a read; a counter that starts higher than
 /// the bit loop's mid-byte start has the reads it skips folded into its position's other work.
+/// The scheme counts in the lock's reads; a bit loop that reads by another period has its reads
+/// to the wrap given in the lock's they last.
 fn figures_of(lp: Loop) -> [f64; 12] {
+    let read = lp.lock_read();
     let pair = |first: f64| first + lp.second - 2.0 * lp.read;
-    let leader_pair = |first: f64| first + lp.leader_second.unwrap_or(lp.second) - 2.0 * lp.read;
+    let leader_pair = |first: f64| first + lp.leader_second.unwrap_or(lp.second) - 2.0 * read;
     let fold = |c: f64, b: u8| c - lp.read * f64::from(b - lp.bit_b);
     [
-        lp.read,
+        read,
         leader_pair(lp.leader),
         leader_pair(lp.leader_first),
-        lp.sync - lp.read,
-        lp.sync_from_leader - lp.read,
+        lp.sync - read,
+        lp.sync_from_leader - read,
         lp.sync2,
         pair(lp.bit),
         fold(pair(lp.bit_byte), lp.byte_b),
         fold(pair(lp.bit_first_byte), lp.byte_b),
         pair(lp.bit_flag),
-        f64::from(255 - lp.bit_b),
+        f64::from(255 - lp.bit_b) * lp.read / read,
         lp.pairs as f64,
     ]
 }
@@ -81,6 +84,9 @@ fn every_scheme_is_its_loop() {
         ("ZetaLoad's body", &ZETA_BODY, Loop::ZETA_BODY),
         ("Softlock", &SOFTLOCK[0], Loop::SOFTLOCK),
         ("Softlock, the ROM's edges in its lock", &SOFTLOCK[1], Loop::SOFTLOCK_ROM_LOCK),
+        ("Biturbo", &BITURBO[0], Loop::BITURBO),
+        ("BITURBO II", &BITURBO[1], Loop::BITURBO_II),
+        ("BITURBO III", &BITURBO[2], Loop::BITURBO_III),
     ] {
         assert_eq!(figures(scheme), figures_of(lp), "{name}");
         // The counters the scheme's lock is read by are the loop's.
@@ -93,11 +99,11 @@ fn every_scheme_is_its_loop() {
         // reading as a 0 at some phase, and no later than where each reads as a 1 at every one.
         let tops: Vec<f64> = [scheme.bit_c, scheme.bit_c_byte, scheme.bit_c_first_byte, scheme.bit_c_flag]
             .iter()
-            .map(|c| c + scheme.read * f64::from(lp.one - lp.bit_b))
+            .map(|c| c + lp.read * f64::from(lp.one - lp.bit_b))
             .collect();
         let (lo, hi) =
             (tops.iter().copied().fold(0.0, f64::max), tops.iter().copied().fold(f64::MAX, f64::min));
-        assert!(lo < scheme.one_above && scheme.one_above <= hi + scheme.read, "{name}: {lo} to {hi}");
+        assert!(lo < scheme.one_above && scheme.one_above <= hi + lp.read, "{name}: {lo} to {hi}");
     }
     // Injectaload's threshold, 1,712 to 1,732 T, and its timeouts by position.
     assert_eq!(INJECTALOAD.one_above, 1722.0);
