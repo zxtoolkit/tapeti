@@ -25,6 +25,9 @@
 //   Tapeti demo (ZetaLoad).tzx     a ZetaLoad tape: a BASIC block carrying the text, Block 1 with the
 //                                  call and the table, Block 2 with two stretches and its check byte,
 //                                  then a block of the game's own behind the ROM's pilot
+//   Tapeti demo (Softlock).tzx     a Softlock tape: a BASIC block carrying the text and the numbers,
+//                                  then one stream behind one pilot: the first block with the walk,
+//                                  and sub-blocks through each tail to the title's load
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -65,7 +68,7 @@ try {
   const T = {
     BORDER: 0xe7, PAPER: 0xda, INK: 0xd9, CLS: 0xfb, PRINT: 0xf5, LOAD: 0xef, SCREEN$: 0xaa, CODE: 0xaf,
     RANDOMIZE: 0xf9, USR: 0xc0, REM: 0xea, PAUSE: 0xf2, AT: 0xac, LET: 0xf1, FOR: 0xeb, TO: 0xcc, NEXT: 0xf3,
-    BEEP: 0xd7, GOTO: 0xec,
+    BEEP: 0xd7, GOTO: 0xec, POKE: 0xf4,
   };
   /** A number as it appears in a program: its digits, then 0x0E and the 5-byte binary form. */
   const num = (n) => [...latin1(String(n)), 0x0e, 0, 0, n & 0xff, (n >> 8) & 0xff, 0];
@@ -599,6 +602,86 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a Softlock tape -------------------------------------------------------------------
+  //
+  // The BASIC loader prints "*LOADING*" and POKEs 23613,0 with other numbers hidden behind the listed
+  // ones; the text at 0x42 and the POKE's bytes at 0x55 of its block name the loader. The pilot is
+  // 2,165 T, the sync 714 / 714, the bits 673 / 1,346.
+  const mirror = (b) => { let m = 0; for (let i = 0; i < 8; i++) m |= ((b >> i) & 1) << (7 - i); return m; };
+  const mirrored = (bytes) => Uint8Array.from(bytes, mirror);
+  const softBasic = (() => {
+    const line20 = line(20, T.PRINT, T.AT, num(21), 0x2c, num(11), 0x3b, 0x22, ...latin1('*LOADING*'), 0x11, 0x00, 0x10, 0x07, 0x22);
+    const poke = [...latin1('23613'), 0x0e, 0x00, 0x00, 0x8b, 0x4e, 0x00, 0x2c, 0x30, 0x0e, 0x00, 0x00, 0xff, 0x00, 0x00];
+    const line30 = line(30, T.POKE, ...poke);
+    const line40 = line(40, T.RANDOMIZE, T.USR, num(65280));
+    // Line 10's REM pads the program so that LOADING lands at 0x42 of the block, flag counted; the
+    // POKE's bytes then lie 19 behind it, at 0x55.
+    const atL = line20.length - 14;
+    const text = ' Tapeti demo (Softlock)'.padEnd(0x42 - 1 - 6 - atL);
+    return program([line(10, T.REM, ...latin1(text)), line20, line30, line40]);
+  })();
+  const softBlock = romData(0xff, softBasic);
+  if (String.fromCharCode(...softBlock.subarray(0x42, 0x49)) !== 'LOADING' || softBlock[0x55] !== 0x32 || softBlock[0x5e] !== 0x4e) {
+    throw new Error('the Softlock signature is not at its offsets');
+  }
+  const SOFT_HEAD = [0x3b, 0x3b, 0xcd, 0x70, 0xff, 0x7d, 0xdd, 0x6f, 0xcd, 0x70, 0xff, 0x7d, 0xdd, 0x67, 0xdd, 0xe5, 0xcd, 0x70, 0xff, 0x7d, 0xdd, 0x6f, 0xcd, 0x70, 0xff, 0x7d, 0xdd, 0x67];
+  const SOFT_TAIL_E = [0xdd, 0x7d, 0xdd, 0xb4, 0xc8, 0xd1, 0xc3, 0x70, 0xff];
+  const softWalk = [...SOFT_HEAD, ...SOFT_TAIL_E];
+  // The first block: a flag, 0x1C00 bytes stored from 4000h and a check byte that folds the block to 0.
+  // It writes the walk at 5B00, and the loader's copy of LD-BYTES at FF00 returns into it.
+  const softFirst = () => {
+    const stored = filler(0x1c00, 61);
+    stored.set(softWalk, 0x1b00);
+    const d = new Uint8Array(0x1c02);
+    d[0] = 0xff;
+    d.set(mirrored(stored), 1);
+    d[0x1c01] = checksum(d, 0, 0x1c01);
+    return d;
+  };
+  // Each step calls the copy for four bytes, a count and an address (each byte stored mirrored, least
+  // significant bit first), runs the tail at 5B1C and loads count + 1 bytes at the address, the last
+  // a check byte that folds the step to 0, with no pilot and no sync between.
+  /** A step's four bytes and its sub-block, `stored` first and filler behind, the pair folding to 0. */
+  const softStep = (count, address, stored, seed) => {
+    const desc = mirrored([count & 0xff, count >> 8, address & 0xff, address >> 8]);
+    const body = filler(count, seed);
+    body.set(stored, 0);
+    const sub = new Uint8Array(count + 1);
+    sub.set(mirrored(body));
+    sub[count] = checksum(desc, 0, 4) ^ checksum(sub, 0, count);
+    return [pureData(673, 1346, desc, 0), pureData(673, 1346, sub, 0)];
+  };
+  const softlock = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (Softlock)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'Softlock: a BASIC block, then one stream: the first block with the walk and sub-blocks through each tail' },
+        { type: 0xff, text: 'Synthetic tape in the form Softlock releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'softlock', length: softBasic.length, param1: 10, param2: softBasic.length }),
+    block(0x10, { pause: 2000, data: softBlock }),
+    groupStart('Softlock group 1'),
+    block(0x11, { pilot: 2165, sync1: 714, sync2: 714, zero: 673, one: 1346, pilotLen: 8300, usedBits: 8, pause: 0, data: softFirst() }),
+    // A load at 5B1C writes a new tail (INC IXH, LD IY,nn, DEC IXH); one at 5B00 is the head back or the
+    // title's code, which ends the walk.
+    ...softStep(0x20, 0x8000, [], 62),
+    ...softStep(2, 0x5b1c, [0xdd, 0x24], 63),
+    ...softStep(0x10, 0x9b00, [], 64),
+    ...softStep(5, 0x5a1c, [0xfd, 0x21, 0xd4, 0x23, 0x00], 65),
+    ...softStep(0x64, 0x5b00, softWalk, 66),
+    ...softStep(2, 0x5b1c, [0xdd, 0x25], 67),
+    ...softStep(0x30, 0x5c00, [0xaf, 0xd3, 0xfe, 0x21, 0x00, 0xac], 68),
+    // One byte that nothing reads.
+    pureData(673, 1346, Uint8Array.of(0x00), 2000),
+    groupEnd(),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -623,6 +706,7 @@ try {
   write('Tapeti demo (second side).tzx', verify('second side', secondSide));
   write('Tapeti demo (BleepLoad).tzx', verify('BleepLoad', bleepload));
   write('Tapeti demo (ZetaLoad).tzx', verify('ZetaLoad', zetaload));
+  write('Tapeti demo (Softlock).tzx', verify('Softlock', softlock));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

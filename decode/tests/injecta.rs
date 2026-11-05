@@ -21,7 +21,7 @@ use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Fin
 use tapeti_decode::framing::{Scheme, ROM};
 use tapeti_decode::loaders::{
     recognise, Loader as By, Loaders, Signature, ALKATRAZ, BLEEPLOAD, EXCELERATOR, INJECTALOAD, PAUL_OWENS,
-    POWER_LOAD, ZETA_BODY,
+    POWER_LOAD, SOFTLOCK, ZETA_BODY,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -31,11 +31,12 @@ use tapeti_decode::waveform::filter::Filter;
 /// the bit loop's mid-byte start has the reads it skips folded into its position's other work.
 fn figures_of(lp: Loop) -> [f64; 12] {
     let pair = |first: f64| first + lp.second - 2.0 * lp.read;
+    let leader_pair = |first: f64| first + lp.leader_second.unwrap_or(lp.second) - 2.0 * lp.read;
     let fold = |c: f64, b: u8| c - lp.read * f64::from(b - lp.bit_b);
     [
         lp.read,
-        pair(lp.leader),
-        pair(lp.leader_first),
+        leader_pair(lp.leader),
+        leader_pair(lp.leader_first),
         lp.sync - lp.read,
         lp.sync_from_leader - lp.read,
         lp.sync2,
@@ -78,6 +79,8 @@ fn every_scheme_is_its_loop() {
         ("Excelerator", &EXCELERATOR, Loop::EXCELERATOR),
         ("BleepLoad", &BLEEPLOAD, Loop::BLEEPLOAD),
         ("ZetaLoad's body", &ZETA_BODY, Loop::ZETA_BODY),
+        ("Softlock", &SOFTLOCK[0], Loop::SOFTLOCK),
+        ("Softlock, the ROM's edges in its lock", &SOFTLOCK[1], Loop::SOFTLOCK_ROM_LOCK),
     ] {
         assert_eq!(figures(scheme), figures_of(lp), "{name}");
         // The counters the scheme's lock is read by are the loop's.

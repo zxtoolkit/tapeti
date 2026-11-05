@@ -13,6 +13,7 @@
 pub mod bounds;
 pub mod degrade;
 pub mod rom;
+pub mod softlock;
 pub mod speedlock;
 pub mod zeta;
 

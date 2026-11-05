@@ -13,6 +13,7 @@
 //! do, ranks by it as standard blocks do ([`Scheme::checksum`], `crate::combine`).
 
 pub mod bleepload;
+pub mod softlock;
 pub mod speedlock;
 pub mod zeta;
 
@@ -49,11 +50,15 @@ pub enum Loader {
     /// seven-bit flags to a check byte, read by its own reader ([`zeta`]); then the game's own
     /// turbo blocks at the same speed behind the ROM's pilot ([`ZETA_BODY`]).
     Zeta,
+    /// Softlock: one stream behind one pilot, a first block and then sub-blocks each behind four
+    /// bytes that say where it goes and how long it is, as a walk the first block carries reads
+    /// them ([`softlock::Walk`]), the bits least significant first ([`SOFTLOCK`]).
+    Softlock,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 10] = [
+    pub const ALL: [Loader; 11] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -64,6 +69,7 @@ impl Loader {
         Loader::SpeedLock,
         Loader::Bleepload,
         Loader::Zeta,
+        Loader::Softlock,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -80,10 +86,12 @@ impl Loader {
             Loader::SpeedLock => &speedlock::SCHEMES,
             Loader::Bleepload => std::slice::from_ref(&BLEEPLOAD),
             Loader::Zeta => std::slice::from_ref(&ZETA_BODY),
+            Loader::Softlock => &SOFTLOCK,
         }
     }
 
-    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's and SpeedLock's.
+    /// Its first scheme ([`Loader::schemes`]), the only one but for Power-Load's, SpeedLock's and
+    /// Softlock's.
     pub fn scheme(self) -> &'static Scheme {
         &self.schemes()[0]
     }
@@ -101,6 +109,7 @@ impl Loader {
             Loader::SpeedLock => "speedlock",
             Loader::Bleepload => "bleepload",
             Loader::Zeta => "zeta",
+            Loader::Softlock => "softlock",
         }
     }
 
@@ -122,6 +131,7 @@ impl Loader {
             Loader::SpeedLock => "SpeedLock",
             Loader::Bleepload => "BleepLoad",
             Loader::Zeta => "ZetaLoad",
+            Loader::Softlock => "Softlock",
         }
     }
 
@@ -180,6 +190,14 @@ impl Loader {
                  loader's windows at the lengths its code asks and checked as the loader checks them; written in \
                  two groups. Behind them the game's own turbo blocks at the same speed behind the ROM's pilot and \
                  sync, each ending in the ROM's checksum. Recognised by the text its BASIC loader prints."
+            }
+            Loader::Softlock => {
+                "Softlock's stream, one behind the ROM's pilot and a sync pair at 2,450 Hz, its bits at 2,600 and \
+                 1,300 Hz: a first block at the length its loader's code gives, then sub-blocks each behind four \
+                 bytes saying where it loads and how long it is, with no pilot or sync between, followed as the \
+                 code the first block carries loads them, to the title's own code; read with its loader's \
+                 windows and checked as its saver folds each block to 0, written in one group. Recognised by the \
+                 text its BASIC loader prints and the numbers behind it."
             }
         }
     }
@@ -491,6 +509,68 @@ pub const ZETA_BODY: Scheme = Scheme {
     ..ROM
 };
 
+/// Softlock's schemes: its copy of the ROM's `LD-BYTES` at `FF00`, whose own edge routine has a
+/// shorter delay, and the same copy where its leader and sync loops call the ROM's edge routine.
+///
+/// The routine (`Loop::SOFTLOCK` and `Loop::SOFTLOCK_ROM_LOCK` in `tests/common/rom.rs`) is read
+/// off releases' memory once the BASIC loader's code has put it there: `LD-BYTES` with the ROM's
+/// second's wait, counters and sampling loop, 59 T a read. Behind the first block the walk calls the
+/// copy at `FF70`, past its lock, so the stream runs on with no pilot. The bytes are read here as
+/// they play, the ROM's way.
+pub const SOFTLOCK: [Scheme; 2] = [
+    SOFTLOCK_OWN,
+    // In this form the lock is the ROM's to the T-state. A third, whose own edge routine cycles the border
+    // colour, has that lock and reads its bits 28 T a pair later, within a read of it, and is read by it.
+    Scheme {
+        leader_c: ROM.leader_c,
+        leader_first_c: ROM.leader_first_c,
+        sync_c: ROM.sync_c,
+        sync_from_leader_c: ROM.sync_from_leader_c,
+        sync2_c: ROM.sync2_c,
+        ..SOFTLOCK_OWN
+    },
+];
+
+/// Softlock's copy with its own edge routine throughout ([`SOFTLOCK`]).
+const SOFTLOCK_OWN: Scheme = Scheme {
+    pilot: 2165.0,
+    sync1: 714.0,
+    sync2: 714.0,
+    zero: 673.0,
+    one: 1346.0,
+    // The edge routine (`FF91`) delays by `LD A,11h` where the ROM's has `16h`, 80 T less behind every
+    // edge.
+    leader_c: 735.0,
+    leader_first_c: 701.0,
+    // A pilot half reads to 3,274 T and a first sync pulse to 968 T.
+    sync_c: 378.0,
+    sync_from_leader_c: 384.0,
+    sync2_c: 425.0,
+    // A 0 pair reads to 1,964 T at a byte's first bit and a 1 from 2,038 T at the flag's. The threshold
+    // lies inside every position's band and inside each band the walk's work in front of a byte's first
+    // bit puts the stream in (`tests/softlock.rs`), in every form: 1,996 to 1,999 T.
+    one_above: 1998.0,
+    // The loop runs out past 7,982 T.
+    bit_most: 123.0,
+    // A bit pair counts from `84h`, from `86h` at a byte's first but the flag's, a 1 above `CP 99h`,
+    // shifted into `L` from `80h` with `RR L`, so that the first bit read is the byte's lowest and the
+    // byte stored the mirror of the byte as it plays.
+    bit_c: 728.0,
+    bit_c_byte: 725.0,
+    bit_c_first_byte: 729.0,
+    bit_c_flag: 740.0,
+    second_half_most: 1817.0,
+    // No ROM headers, and the saver writes bits behind the last byte the loader reads.
+    headers: false,
+    // The saver writes about 8,300 pilot half-waves (7,944 to 8,300 across releases).
+    pilot_halves: 8300,
+    // The flag is compared, and the parity kept in `H` is acted on by nothing, since every way out returns
+    // to the walk at `5B00` the routine pushes in place of `SA/LD-RET`.
+    checksum: false,
+    whole_bytes: false,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,6 +601,8 @@ pub enum Signature {
     Bleepload,
     /// The text ZetaLoad's BASIC loader prints.
     Zeta,
+    /// The text Softlock's BASIC loader prints and the numbers its next statement hides.
+    Softlock,
 }
 
 impl Signature {
@@ -536,6 +618,7 @@ impl Signature {
             Signature::SpeedLock | Signature::SpeedLockTrain => Loader::SpeedLock,
             Signature::Bleepload => Loader::Bleepload,
             Signature::Zeta => Loader::Zeta,
+            Signature::Softlock => Loader::Softlock,
         }
     }
 
@@ -589,6 +672,14 @@ const SPEEDLOCK_7_CODE: [(usize, &[u8]); 2] = [(0x3C, &[0xF3]), (0x49, &[0xAF, 0
 /// BASIC program's.
 const BLEEPLOAD_TEXTS: (&[u8], &[u8], usize, usize) = (b"Loading", b"Block ?", 0x19, 0x190);
 
+/// What Softlock's BASIC loader carries, each piece at its offset from the flag: `LOADING` inside
+/// the text its first statement prints, and the `POKE` behind it, its first operand listed as
+/// 23613 with 20107 stored and its second `,0` up to the marker of the number it hides.
+const SOFTLOCK_CODE: [(usize, &[u8]); 2] = [
+    (0x42, b"LOADING"),
+    (0x55, &[b'2', b'3', b'6', b'1', b'3', 0x0E, 0x00, 0x00, 0x8B, 0x4E, 0x00, b',', b'0', 0x0E]),
+];
+
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
 ///
@@ -613,7 +704,8 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// Alkatraz 2's loader prints none, and is named by the code its first line opens with
 /// (`ALKATRAZ_2_OPENING`), which nothing else carries; SpeedLock's by two texts a fixed distance
 /// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`); BleepLoad's by two
-/// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`). Timing cannot name a
+/// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`); Softlock's by a text and
+/// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`). Timing cannot name a
 /// loader: SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
@@ -629,13 +721,18 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
             .enumerate()
             .any(|(i, w)| w == first && data.get(i + apart..).is_some_and(|d| d.starts_with(second)))
     };
-    let speedlock = paired(SPEEDLOCK_TEXTS)
-        || SPEEDLOCK_7_CODE.iter().all(|(at, code)| data.get(*at..).is_some_and(|d| d.starts_with(code)));
+    let placed = |pieces: &[(usize, &[u8])]| {
+        pieces.iter().all(|(at, code)| data.get(*at..).is_some_and(|d| d.starts_with(code)))
+    };
+    let speedlock = paired(SPEEDLOCK_TEXTS) || placed(&SPEEDLOCK_7_CODE);
     if speedlock {
         return Some(Signature::SpeedLock);
     }
     if paired(BLEEPLOAD_TEXTS) {
         return Some(Signature::Bleepload);
+    }
+    if placed(&SOFTLOCK_CODE) {
+        return Some(Signature::Softlock);
     }
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
@@ -680,8 +777,9 @@ impl Loaders {
                  loader, that loader's blocks by its own timings, until a ROM header: Alkatraz, Paul Owens, \
                  Power-Load, the Search Loader, Injectaload, Excelerator, SpeedLock, whose clicking train or \
                  composite lead-in names it where its BASIC loader does not, BleepLoad, each sub-block at the \
-                 length its loader's code asks, and ZetaLoad, its two blocks as its routine asks for them and \
-                 the game's own blocks behind; and a turbo block no loader names, \
+                 length its loader's code asks, ZetaLoad, its two blocks as its routine asks for them and \
+                 the game's own blocks behind, and Softlock, one stream of sub-blocks as the code its first \
+                 block carries loads them; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

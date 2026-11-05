@@ -680,7 +680,7 @@ fn the_text_its_basic_loader_prints_names_it() {
     assert_eq!(By::by_name("zeta"), Some(By::Zeta));
     assert_eq!(By::Zeta.schemes(), std::slice::from_ref(&ZETA_BODY));
     assert!(By::Zeta.checksum());
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Zeta)));
+    assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Zeta)), Some(10));
 }
 
 // ---- the reader -------------------------------------------------------------------------

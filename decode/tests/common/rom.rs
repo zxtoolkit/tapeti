@@ -20,7 +20,8 @@ use tapeti_decode::pulses::Pulse;
 /// The loader's loops: the ROM's `LD-BYTES`, or another loader's copy of it with its own
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
 /// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
-/// [`Loop::ZETA_BODY`]).
+/// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`] and
+/// [`Loop::SOFTLOCK_CYCLING`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -31,6 +32,9 @@ pub struct Loop {
     pub read: f64,
     /// The second edge of a pair, `LD-EDGE-2` calling `LD-EDGE-1` again.
     pub second: f64,
+    /// The second edge of the unchecked pair and of each leader pair, where the lock calls another
+    /// edge routine than the bit loop does; `None` where it is `second`.
+    pub leader_second: Option<f64>,
     /// The edge searched for after a restart: `CALL LD-EDGE-1`, its delay and the first read.
     /// Where a restart comes from moves this by a few dozen T-states, which only moves the phase.
     pub start: f64,
@@ -109,6 +113,7 @@ impl Loop {
     pub const ROM: Loop = Loop {
         read: 59.0,
         second: 468.0,
+        leader_second: None,
         start: 402.0,
         wait: 3_500_214.0,
         wait_turn: 13.0,
@@ -337,6 +342,57 @@ impl Loop {
         unchecked: false,
         ..Loop::ROM
     };
+
+    /// Softlock's: `LD-BYTES` copied to `FF00`, read off releases' memory, with its own edge
+    /// routine (`FF8D`, `FF91`) delaying by `LD A,11h` where the ROM's has `16h`, 80 T less behind
+    /// every edge, and every other instruction of the lock the ROM's, the second's wait and its 256
+    /// pairs included. The bit loop counts a pair from `84h`, from `86h` at a byte's first but the
+    /// flag's (`LD B,86h` at `FF70`, where the walk calls it for a byte), a 1 above `CP 99h`,
+    /// shifted in with `RR L` from `80h` in the T-states of the ROM's `RL L` from `01h`: 21 reads a
+    /// 0, 123 to the wrap. The flag is compared with the caller's `A` as the loop stores it,
+    /// mirrored, and the parity in `H` is acted on by nothing: the routine returns to the walk at
+    /// `5B00`, which it pushes in place of `SA/LD-RET`, whatever it holds.
+    pub const SOFTLOCK: Loop = Loop {
+        second: 388.0,
+        start: 322.0,
+        wait: 3_500_134.0,
+        leader_first: 431.0,
+        leader: 465.0,
+        sync_from_leader: 443.0,
+        sync: 437.0,
+        sync2: 425.0,
+        bit_flag: 470.0,
+        bit_first_byte: 577.0,
+        bit_byte: 573.0,
+        bit: 458.0,
+        bit_b: 0x84,
+        byte_b: 0x86,
+        one: 0x99,
+        parity: false,
+        ..Loop::ROM
+    };
+
+    /// Softlock's copy whose leader and sync loops call the ROM's `LD-EDGE-1` and `LD-EDGE-2`
+    /// (`05E7`, `05E3`) and whose bit loop calls its own: the ROM's lock to the T-state, the bits
+    /// [`Loop::SOFTLOCK`]'s. The ROM's routine reads the second sync pulse and leaves as the copy's
+    /// does, so the flag's first bit is read as there.
+    pub const SOFTLOCK_ROM_LOCK: Loop = Loop {
+        leader_second: Some(468.0),
+        start: 402.0,
+        wait: 3_500_214.0,
+        leader_first: 511.0,
+        leader: 545.0,
+        sync_from_leader: 523.0,
+        sync: 517.0,
+        sync2: 505.0,
+        ..Loop::SOFTLOCK
+    };
+
+    /// [`Loop::SOFTLOCK_ROM_LOCK`] where the copy's own edge routine cycles the border colour on
+    /// the way out (`INC A; XOR 20h; AND 27h` for `CPL`), 14 T more behind every edge the bit loop
+    /// sees.
+    pub const SOFTLOCK_CYCLING: Loop =
+        Loop { second: 402.0, bit_first_byte: 591.0, bit_byte: 587.0, bit: 472.0, ..Loop::SOFTLOCK_ROM_LOCK };
 }
 
 /// What one call of `LD-BYTES` did.
@@ -456,8 +512,17 @@ impl Loader {
     /// A pair of edges, the first `first` T-states after `now`, counted in `b` from `start`: the
     /// counter at the end, or `None` where it ran out.
     fn pair(&mut self, first: f64, start: u8) -> Option<u8> {
+        self.pair_by(first, self.lp.second, start)
+    }
+
+    /// A pair of the lock, the unchecked one or a leader pair ([`Loop::leader_second`]).
+    fn leader_pair(&mut self, first: f64, start: u8) -> Option<u8> {
+        self.pair_by(first, self.lp.leader_second.unwrap_or(self.lp.second), start)
+    }
+
+    fn pair_by(&mut self, first: f64, second: f64, start: u8) -> Option<u8> {
         let mut b = start;
-        (self.edge(first, &mut b) && self.edge(self.lp.second, &mut b)).then_some(b)
+        (self.edge(first, &mut b) && self.edge(second, &mut b)).then_some(b)
     }
 
     /// One call of `LD-BYTES` for a block of flag `flag` and `len` bytes behind it, checksum aside,
@@ -476,7 +541,9 @@ impl Loader {
                 // The unchecked pair, behind the second's wait, with `B` as the wait left it: 0.
                 let turns = if b == 0 { 256.0 } else { f64::from(b) };
                 self.b = Some(0);
-                if self.pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none() && lp.unchecked_restarts {
+                if self.leader_pair(lp.wait - lp.wait_turn * (256.0 - turns), 0).is_none()
+                    && lp.unchecked_restarts
+                {
                     continue;
                 }
             } else if !self.more() {
@@ -484,7 +551,7 @@ impl Loader {
             }
             for n in 0..lp.leader_pairs {
                 let first = if n == 0 { lp.leader_first } else { lp.leader };
-                let pair = self.pair(first, lp.leader_b);
+                let pair = self.leader_pair(first, lp.leader_b);
                 if pair.is_none_or(|b| b <= lp.leader_few) {
                     self.b = Some(pair.unwrap_or(0));
                     continue 'start;
@@ -533,6 +600,21 @@ impl Loader {
             }
             return Load { sync, bytes, loaded: !lp.parity || parity == 0 };
         }
+    }
+
+    /// One byte read on from where the last call left the loader, as a loader's own code reads one
+    /// through its copy of the bit loop entered past the lock: the first bit's first edge `first`
+    /// T-states behind the read that saw the last edge, its counter from [`Loop::byte_b`], the rest
+    /// as bits inside a byte. The byte as it plays, or `None` where a pair ran the counter out.
+    pub fn byte_on(&mut self, first: f64) -> Option<u8> {
+        let mut byte = 0u8;
+        for bit in 0..8 {
+            let (first, start) =
+                if bit == 0 { (first, self.lp.byte_b) } else { (self.lp.bit, self.lp.bit_b) };
+            let b = self.pair(first, start)?;
+            byte = byte << 1 | u8::from(b > self.lp.one);
+        }
+        Some(byte)
     }
 }
 

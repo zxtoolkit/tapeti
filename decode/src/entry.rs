@@ -16,7 +16,9 @@ use crate::fallback::{
     block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
 use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ROM};
-use crate::loaders::{bleepload, recognise, speedlock, zeta, Loader, Loaders, Signature, BLEEPLOAD};
+use crate::loaders::{
+    bleepload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature, BLEEPLOAD,
+};
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
 use crate::readers::{read, Channel, Csw, ReadError, Recording, Sound};
@@ -1344,7 +1346,11 @@ pub fn decode_pulses_as(
 /// is read as the part its routine's code asks for ([`zeta::asks`], [`zeta::part`]), Block 1
 /// and then Block 2 with the stretches Block 1's table names, a part the routine asked for and
 /// read whole being its as a BleepLoad sub-block is; behind the part the game's own blocks are
-/// read by its scheme as any turbo row's.
+/// read by its scheme as any turbo row's. While Softlock is in force, the next pilot is read as
+/// the stream its loader's code asks for ([`softlock::asks`], [`softlock::part`]): the first block
+/// at the copy's length and the sub-blocks the walk it carries loads, a stream the code asked for
+/// and read whole being its as a ZetaLoad part is; a pilot whose first block carries no walk is
+/// read by its row, as the pilots behind a part are.
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1468,6 +1474,25 @@ fn decode_pulses_from(
                     // A part the routine's code asked for and read whole is the routine's at that
                     // pilot whatever the ROM's reading of it proves, as a BleepLoad sub-block is;
                     // behind the part the game's own blocks are read by its scheme.
+                    match (rom, own) {
+                        (Some(r), Some(t)) if whole && !(r.lock < t.lock && bytes_from(&r) <= t.lock) => {
+                            Some(t)
+                        }
+                        (rom, own) => by_loader(pulses, rom, own, asked),
+                    }
+                }
+                Loader::Softlock => {
+                    let ask = softlock::asks(&out.blocks, loaders == Loaders::Only(Loader::Softlock));
+                    let part = ask.as_ref().and_then(|a| softlock::part(pulses, search, a, cancel));
+                    // Where the copy loads no stream at the pilot (its first block's bytes at 5B00
+                    // are not the walk) the pilot is read by the row, as the pilots behind a part are.
+                    let (own, whole) = match part {
+                        Some((r, w)) => (Some(r), w),
+                        None => (own_reading(pulses, search, Loader::Softlock, cancel, &ahead), false),
+                    };
+                    // A stream the loader's code asked for and read whole is the loader's whatever the
+                    // ROM's reading proves: the ROM reads the same bits as one block, and the saver's
+                    // check bytes fold the whole stream to 0, so that block proves itself when clean.
                     match (rom, own) {
                         (Some(r), Some(t)) if whole && !(r.lock < t.lock && bytes_from(&r) <= t.lock) => {
                             Some(t)
@@ -1864,28 +1889,13 @@ fn bit_pairs(pulses: &[Pulse], b: &RawBlock) -> ([f64; 2], [f64; 2]) {
 /// Of the ROM's reading `rom`, read where a header in front asked for `expected` bytes, and the
 /// loader in force's reading `own` of the pulses from one place, the one that prevails.
 ///
-/// At different pilots the earlier prevails: the other read nothing there. A loader's lock that
-/// lies inside the ROM's leader, before the ROM's bytes begin, is the same pilot, though the ROM
-/// locked earlier: a tone that runs straight into the pilot, as a decryption stage can, is
-/// leader to the ROM's loop, whose window is wider than the pilot's own. A SpeedLock part whose
-/// check holds prevails at one pilot unless the ROM's reading answers or is a header it honours
-/// (`rom_over_part`); so does a ZetaLoad part. A loader whose own lock checks fewer leader pairs than the ROM's, as
-/// BleepLoad's does, prevails at one pilot where its lock was whole and the ROM's reading stands
-/// behind a short leader: the ROM's `LD-LEADER` would not have locked there, so the ROM is not what
-/// loads the block. For any other reading at one pilot, where both read the same bytes because
-/// the loader's bits are the ROM's own shape, as Paul Owens' are, the timing decides first
-/// (`saved_by`). Then the ROM's prevails where its bytes prove themselves
-/// past chance ([`Proof::Verified`]), which a turbo loader's never do; where they are a header the
-/// ROM honours ([`proof::asks`]), as Alkatraz's and Excelerator's program headers named with control
-/// codes are; where the loader read its very bytes, more than one value under a checksum that
-/// holds, as Injectaload's windows, which hold the ROM's pairs, do; or where its bits read on past
-/// where the loader's ran out, as Alkatraz's run out at a ROM block's first 1 bit, and are not
-/// one value repeated, which is how the ROM reads a loader's bits, none of whose pairs times its
-/// loop out. A loader's reading that ran out at the next block's pilot ended with its block, and
-/// the ROM's byte read into that pilot counts for nothing. Otherwise the loader's prevails, since it
-/// is what is loading the tape. A reading by measured timings (`measured_reading`) stands in a
-/// loader's place: the ROM's reading of its pilot is one value repeated, which proves nothing,
-/// is no header the ROM honours and reads on past nothing, so the measured reading prevails.
+/// At different pilots the earlier prevails: the other read nothing there. At one pilot a checked
+/// part and a loader's whole lock behind the ROM's short leader prevail as the arms below say; for
+/// any other reading the timing decides first where both read the same bytes (`saved_by`), then
+/// the ROM's prevails where its bytes prove themselves past chance ([`Proof::Verified`]), which a
+/// turbo loader's never do, are a header the ROM honours ([`proof::asks`]), are the loader's very
+/// bytes under a checksum that holds, or read on past where the loader's bits ran out. Otherwise
+/// the loader's prevails, since it is what is loading the tape.
 fn by_loader(
     pulses: &[Pulse],
     rom: Option<RawBlock>,
@@ -2001,14 +2011,15 @@ fn whole_lock(t: &Reading) -> bool {
     !t.findings.iter().any(|f| matches!(f, Finding::ShortLeader { .. }))
 }
 
-/// Whether `t` is a SpeedLock or ZetaLoad part, a group its reader read as one, whose check
-/// holds: the check its reader asks of a part where nothing named the loader, on its first block
-/// of data. A block ZetaLoad's row read behind its parts is no part, whatever the ROM's parity
+/// Whether `t` is a SpeedLock part, a ZetaLoad part or a Softlock stream, a group its reader read
+/// as one, whose check holds: the check its reader asks of a part where nothing named the loader,
+/// on its first block of data (a Softlock stream's first block, which folds to 0 on its own). A
+/// block ZetaLoad's or Softlock's row read behind its parts is no part, whatever the ROM's parity
 /// says of it.
 fn checked_part(t: &Reading) -> bool {
     let part = t.blocks.first().is_some_and(|(body, _)| matches!(body, Body::GroupStart { .. }));
     part && t.findings.iter().find_map(|f| match f {
-        Finding::ReadBy { loader: Loader::SpeedLock | Loader::Zeta, checked, .. } => {
+        Finding::ReadBy { loader: Loader::SpeedLock | Loader::Zeta | Loader::Softlock, checked, .. } => {
             Some(*checked == Some(true))
         }
         _ => None,
