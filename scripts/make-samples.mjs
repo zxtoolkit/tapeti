@@ -31,6 +31,9 @@
 //   Tapeti demo (Biturbo).tzx      a Biturbo tape: two parts, each a ROM header, a part header whose code
 //                                  loads the blocks behind it (type 2, then type 3 in the counter form),
 //                                  and a block of the menu's at 760 / 1,516 T behind them
+//   Tapeti demo (Dinaload).tzx     a Dinaload tape: a BASIC block, a loader block carrying the routine and
+//                                  the getter that name it, two groups of a dozen 131-byte sub-blocks, then
+//                                  a Poliload loader block and a group of a dozen 36-byte sub-blocks
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -847,6 +850,60 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a Dinaload tape -------------------------------------------------------------------
+  //
+  // Dinaload's loader block (a CODE block, "cargador") carries the routine that loads every sub-block and
+  // the getter that hands the buffer out a byte at a time. The releases encrypt Dinaload's block in
+  // layers; this one is plain, as Poliload's are.
+  const dinaLoader = (len, at, mask, buffer, count) => {
+    const body = filler(len, 51);
+    // The getter: LD C,A; INC A; AND 7Fh; LD (nn),A; LD HL,buffer; LD B,0; ADD HL,BC; LD A,(HL); XOR C.
+    // Its mask and the copy filling its buffer name the loader, Dinaload's by AND 7Fh and Poliload's
+    // by AND 1Fh.
+    body.set([0x4f, 0x3c, 0xe6, mask, 0x32, 0x28, 0x63, 0x21, buffer & 0xff, buffer >> 8, 0x06, 0x00, 0x09, 0x7e, 0xa9, 0xc9], at);
+    // The copy: LD IX,buffer; LD DE,count; LD A,FFh; SCF; INC D; EX AF,AF'; DEC D. The count says how long
+    // a sub-block is on tape: a flag, the count, the parity byte; 131 bytes for Dinaload's 128 and a
+    // sequence byte, 36 for Poliload's 32 and two.
+    body.set([0xdd, 0x21, buffer & 0xff, buffer >> 8, 0x11, count & 0xff, count >> 8, 0x3e, 0xff, 0x37, 0x14, 0x08, 0x15, 0x3a, 0xd8, 0xfc], at + 0x100);
+    return body;
+  };
+  const dinaBlock = (data, pilotLen, pause) => block(0x11, { pilot: 2168, sync1: 667, sync2: 735, zero: 855, one: 1710, pilotLen, usedBits: 8, pause, data });
+  // A group's first sub-block plays behind a data block's pilot (Poliload's behind a tone of its own), since
+  // the loader loads a group in one call and the saver marks each call's first.
+  /** A group of `count` sub-blocks of `len` bytes each between flag and parity byte, the first
+   *  behind `tone` half-waves and the rest behind 13, `pause` ms behind each and `last` behind the last. */
+  const dinaGroup = (name, count, len, tone, pause, last, seed) => {
+    const blocks = [groupStart(name)];
+    for (let i = 0; i < count; i++) {
+      blocks.push(dinaBlock(romData(0xff, filler(len, seed + i)), i === 0 ? tone : 13, i + 1 === count ? last : pause));
+    }
+    blocks.push(groupEnd());
+    return blocks;
+  };
+  const dinaload = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (Dinaload)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'Dinaload: a BASIC block, a loader block, two groups of sub-blocks; then a Poliload loader block and its group' },
+        { type: 0xff, text: 'Synthetic tape in the form Dinaload and Poliload releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'CARGADOR', length: demoBasic.length, param1: 1, param2: demoBasic.length }),
+    block(0x10, { pause: 1000, data: romData(0xff, demoBasic) }),
+    headerBlock({ type: 3, typeName: '', name: 'cargador', length: 852, param1: 0xf100, param2: 32768 }),
+    block(0x10, { pause: 1000, data: romData(0xff, dinaLoader(852, 0x80, 0x7f, 0xfb91, 0x81)) }),
+    ...dinaGroup('Dinaload group 1', 12, 129, 3220, 8, 1000, 61),
+    ...dinaGroup('Dinaload group 2', 12, 129, 3220, 8, 1000, 81),
+    headerBlock({ type: 3, typeName: '', name: 'AMC1LD', length: 2048, param1: 0xf800, param2: 32768 }),
+    block(0x10, { pause: 1000, data: romData(0xff, dinaLoader(2048, 0x400, 0x1f, 0x6306, 0x22)) }),
+    ...dinaGroup('Poliload group 3', 12, 34, 138, 8, 3000, 101),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -873,6 +930,7 @@ try {
   write('Tapeti demo (ZetaLoad).tzx', verify('ZetaLoad', zetaload));
   write('Tapeti demo (Softlock).tzx', verify('Softlock', softlock));
   write('Tapeti demo (Biturbo).tzx', verify('Biturbo', biturbo));
+  write('Tapeti demo (Dinaload).tzx', verify('Dinaload', dinaload));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

@@ -4,15 +4,12 @@
 //! Biturbo's part headers read as the code they are: which blocks a part loads, and through which
 //! of the loader's routines ([`calls`]).
 //!
-//! A part header is a standard block holding a BASIC program of one line, `RANDOMIZE USR (PEEK
-//! 23635+256*PEEK 23636+n)` (`PRINT USR` on some releases), which runs the code `n` bytes into the
-//! program. That code is a stub
-//! that copies the rest of the program high and jumps to it, and what it copies is a list of
-//! loads, each `LD IX,address; LD DE,count` and a `CALL` or `JP` into one of the loader's routines,
-//! which the copy carries behind the list ([`Routine`]): one call, one block of the part. The
-//! reader steps through that code without running it, keeping only what the loads and the one
-//! branch the lists take on state depend on (`State`). What the code asks of the next pilot, by
-//! the blocks read since the header, is [`asks`].
+//! A part header is a standard block holding a BASIC program of one line that runs code `n` bytes into
+//! the program. What a part loads is said by that code, not by a field: each `LD IX,address; LD
+//! DE,count` and `CALL` or `JP` into one of the loader's routines ([`Routine`]) is one block of the
+//! part. The reader steps through the code without running it, keeping only what the loads and the
+//! one branch the lists take on state depend on (`State`). `asks` gives what the code asks of the
+//! next pilot, by the blocks read since the header, and [`calls`] reads the code.
 
 use super::{recognise, Signature, BITURBO};
 use crate::framing::Scheme;

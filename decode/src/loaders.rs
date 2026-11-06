@@ -14,6 +14,7 @@
 
 pub mod biturbo;
 pub mod bleepload;
+pub mod dinaload;
 pub mod softlock;
 pub mod speedlock;
 pub mod zeta;
@@ -58,11 +59,14 @@ pub enum Loader {
     /// Biturbo, G.B. Max's loader of the Italian tape magazines: each program a part header whose
     /// code calls one of two routines for each block of the part ([`BITURBO`]).
     Biturbo,
+    /// Dinaload, and Poliload, the same routine: Dinamic's loaders, ROM-timed sub-blocks behind a
+    /// leader of one pair, each at the length the loader's code asks ([`DINALOAD`], [`dinaload`]).
+    Dinaload,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 12] = [
+    pub const ALL: [Loader; 13] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -75,6 +79,7 @@ impl Loader {
         Loader::Zeta,
         Loader::Softlock,
         Loader::Biturbo,
+        Loader::Dinaload,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -93,6 +98,7 @@ impl Loader {
             Loader::Zeta => std::slice::from_ref(&ZETA_BODY),
             Loader::Softlock => &SOFTLOCK,
             Loader::Biturbo => &BITURBO,
+            Loader::Dinaload => std::slice::from_ref(&DINALOAD),
         }
     }
 
@@ -117,6 +123,7 @@ impl Loader {
             Loader::Zeta => "zeta",
             Loader::Softlock => "softlock",
             Loader::Biturbo => "biturbo",
+            Loader::Dinaload => "dinaload",
         }
     }
 
@@ -140,6 +147,7 @@ impl Loader {
             Loader::Zeta => "ZetaLoad",
             Loader::Softlock => "Softlock",
             Loader::Biturbo => "Biturbo",
+            Loader::Dinaload => "Dinaload",
         }
     }
 
@@ -214,6 +222,13 @@ impl Loader {
                  pilot and sync, with its loader's windows; each ends in the ROM's check byte. Behind a part's \
                  blocks the ROM reads again, so a menu's blocks between the parts are the ROM's or measured. \
                  Recognised by the texts its part headers carry."
+            }
+            Loader::Dinaload => {
+                "Dinaload's and Poliload's sub-blocks, Dinamic's loaders: the ROM's timings behind a leader of one \
+                 pair, a few hundred of 131 bytes or a few thousand of 36 or 37, each read at the length the \
+                 loader's code asks, in groups where the saver's tone puts a group's first; each ends in the \
+                 ROM's checksum. Recognised by the code its loader block carries, Dinaload's once that block has \
+                 decrypted itself."
             }
         }
     }
@@ -683,6 +698,29 @@ const BITURBO_II: Scheme = Scheme {
     ..ROM
 };
 
+/// Dinaload's scheme, which Poliload's releases share: the ROM's timings, read by a copy of the
+/// ROM's `LD-BYTES` whose wait is one `DJNZ` pass and whose leader is one pair.
+///
+/// The routine (`Loop::DINALOAD` in `tests/common/rom.rs`) is read off releases' memory once their
+/// loader block has decrypted itself ([`dinaload::plain`]), and is the same on every Dinaload and
+/// Poliload release but for its addresses: `LD-BYTES` with every other instruction the ROM's or of
+/// its T-states, the edge routine, the counters, the flag compared with `FFh` and the parity the
+/// verdict. So every window is the ROM's: a first sync pulse to 1,048 T, a 0 pair to 2,478 T, a 1
+/// from 2,552 T. No ROM headers: its blocks are the sub-blocks of a stream, each at the length the
+/// loader's code asks ([`dinaload::stream`]), whole bytes and the ROM's parity byte behind them.
+pub const DINALOAD: Scheme = Scheme {
+    // The leader pair's own work is 10 T more.
+    leader_first_c: 871.0,
+    // `LD HL,0001h` for the second's `0415h`, and `LD HL,FF00h` in front of `LD-LEADER`, so `INC H` ends
+    // the leader after one pair behind the unchecked one: the lock takes four pilot half-waves at every
+    // phase, the edge the search finds and the pair and a half the wait and the unchecked pair cover.
+    leader_pairs: 1,
+    // Its saver writes 11 to 23 pilot half-waves in front of a sub-block and a data block's pilot in
+    // front of each group's first.
+    headers: false,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -717,6 +755,12 @@ pub enum Signature {
     Softlock,
     /// The texts Biturbo's part headers carry.
     Biturbo,
+    /// Dinaload's loader block: the routine and the getter of a 128-byte buffer it carries, once
+    /// decrypted ([`dinaload::stream`]).
+    Dinaload,
+    /// Poliload's loader block: the same routine, the getter's buffer 32 bytes. Its blocks are
+    /// read by Dinaload's scheme.
+    Poliload,
 }
 
 impl Signature {
@@ -734,6 +778,7 @@ impl Signature {
             Signature::Zeta => Loader::Zeta,
             Signature::Softlock => Loader::Softlock,
             Signature::Biturbo => Loader::Biturbo,
+            Signature::Dinaload | Signature::Poliload => Loader::Dinaload,
         }
     }
 
@@ -743,6 +788,7 @@ impl Signature {
             Signature::Alkatraz2 => "Alkatraz 2 loader",
             Signature::SpeedLock => "SpeedLock loader",
             Signature::SpeedLockTrain => "SpeedLock train",
+            Signature::Poliload => "Poliload",
             other => other.loader().title(),
         }
     }
@@ -830,8 +876,9 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`); Softlock's by a text and
 /// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`); Biturbo's by a text near the
 /// start of a block too long for anything but a part header, or two texts at their offsets
-/// (`BITURBO_TEXT`, `BITURBO_II_TEXTS`). Timing cannot name a loader: SpeedLock 1 and 2 load
-/// Alkatraz's bit timings through another loop.
+/// (`BITURBO_TEXT`, `BITURBO_II_TEXTS`); Dinaload's and Poliload's by the code their loader block
+/// carries, which Dinaload's decrypts first ([`dinaload::stream`]). Timing cannot name a loader:
+/// SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
         let head = &data[..data.len().min(within + text.len())];
@@ -867,7 +914,10 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     let (before, after) = ALKATRAZ_2_OPENING;
     let opens =
         data.starts_with(before) && data.get(before.len() + 1..).is_some_and(|d| d.starts_with(after));
-    opens.then_some(Signature::Alkatraz2)
+    if opens {
+        return Some(Signature::Alkatraz2);
+    }
+    dinaload::stream(data).map(|s| s.signature)
 }
 
 /// Which loader a decode reads with.
@@ -909,8 +959,9 @@ impl Loaders {
                  composite lead-in names it where its BASIC loader does not, BleepLoad, each sub-block at the \
                  length its loader's code asks, ZetaLoad, its two blocks as its routine asks for them and \
                  the game's own blocks behind, Softlock, one stream of sub-blocks as the code its first \
-                 block carries loads them, and Biturbo, each part's blocks as the calls its header's code \
-                 makes; and a turbo block no loader names, \
+                 block carries loads them, Biturbo, each part's blocks as the calls its header's code \
+                 makes, and Dinaload, with Poliload, each sub-block at the length its loader block asks behind \
+                 a leader of one pair; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

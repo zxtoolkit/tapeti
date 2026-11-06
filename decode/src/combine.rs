@@ -15,6 +15,7 @@
 //! bytes read by a turbo loader, which weigh as a standard block's where its own check holds (`checked`).
 
 use crate::entry::{Decoded, Extent, Finding, Loss, PilotHeard};
+use crate::loaders::Loader;
 use crate::proof::{self, asks, header_shaped, image, standard, Proof};
 use crate::readers::Channel;
 use crate::waveform::edges::Baseline;
@@ -93,21 +94,26 @@ fn read_at<'a>(blocks: &'a [Block], checks: &[Option<Proof>], i: usize) -> Optio
 /// no more than [`Proof::Trivial`] where its bits stopped inside a byte ([`proof::filled_out`]), as
 /// a standard block's last byte filled out proves nothing, and [`Proof::None`] where it fails.
 /// `None` for a standard block, and for a turbo block of a loader whose blocks carry no check,
-/// whose bytes are never asked for a proof.
+/// whose bytes are never asked for a proof. A Dinaload sub-block is the standard block its bytes
+/// are, flag included ([`proof::of`]): its routine compares the flag with the ROM's `FFh` and
+/// takes the ROM's parity as its verdict, so a sub-block of 36 bytes whose check holds is past
+/// chance as a ROM block of 36 is, not the `OTHER_FLAG_LEAST` a loader whose first byte is
+/// anything needs.
 fn checked(d: &Decoded, i: usize) -> Option<Proof> {
     let (data, used_bits) = match &d.blocks[i].body {
         Body::Turbo { data, used_bits, .. } | Body::PureData { data, used_bits, .. } => (data, *used_bits),
         _ => return None,
     };
-    let holds = d.findings.iter().find_map(|f| match f {
-        Finding::ReadBy { block, checked, .. } if *block == i => Some(*checked),
+    let (loader, holds) = d.findings.iter().find_map(|f| match f {
+        Finding::ReadBy { block, loader, checked } if *block == i => Some((*loader, *checked)),
         _ => None,
-    })??;
-    if !holds {
+    })?;
+    if !holds? {
         return Some(Proof::None);
     }
     let partial = used_bits < 8;
-    let proof = proof::of_checked(&data[..data.len() - usize::from(partial)]);
+    let whole = &data[..data.len() - usize::from(partial)];
+    let proof = if loader == Loader::Dinaload { proof::of(whole) } else { proof::of_checked(whole) };
     Some(if partial { proof::filled_out(proof) } else { proof })
 }
 
@@ -311,12 +317,12 @@ fn witnessed<'a, 'b>(
             continue;
         }
         let span = d.extents[i];
+        // The place first: every block of every other reading is asked, and a tape of thousands
+        // of sub-blocks pays for each proof taken before it.
         let against = others.clone().find_map(|r| {
-            (0..r.blocks.len()).find_map(|k| {
+            (0..r.blocks.len()).filter(|&k| overlap(&r.extents[k], &span)).find_map(|k| {
                 image(&r.blocks[k]).filter(|failed| {
-                    r.proof_of(k, proof::of(failed)) < Proof::Checksum
-                        && overlap(&r.extents[k], &span)
-                        && !told_apart(failed, &data)
+                    r.proof_of(k, proof::of(failed)) < Proof::Checksum && !told_apart(failed, &data)
                 })
             })
         });

@@ -190,7 +190,7 @@ fn the_signature_is_the_texts_its_part_headers_carry() {
     assert_eq!(By::by_name("biturbo"), Some(By::Biturbo));
     assert_eq!(By::Biturbo.schemes(), &BITURBO);
     assert!(By::Biturbo.checksum());
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Biturbo)));
+    assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Biturbo)), Some(12));
     const { assert!(!BITURBO[0].headers && BITURBO[1].whole_bytes && BITURBO[2].checksum) };
 }
 

@@ -27,10 +27,11 @@ const LONGEST_SIGNAL_PULSE: f64 = 65535.0;
 /// A burst is block-shaped when it holds a tone of this many pulses with as many faster ones
 /// somewhere behind it.
 ///
-/// From above, the shortest pilot any known loader writes in front of a
-/// block is 65 half-waves, so every block they load qualifies. From below, a dropout can break a
+/// From above, every loader but Dinaload writes 65 half-waves or more in front of a block;
+/// Dinaload's sub-blocks lie behind 11 to 23 (`crate::loaders::dinaload::opens_group`). From
+/// below, a dropout can break a
 /// pilot the tape held whole, and the run behind the break must still be a tone; a fragment of
-/// a dozen, which no known loader loads, is not. 32 is chosen between.
+/// a dozen is not. 32 is chosen between.
 pub const TONE_RUN: usize = 32;
 
 /// The pulses of a tone lie within ±10% of some mean: the longest at most 1.1 / 0.9 of the

@@ -17,7 +17,8 @@ use crate::fallback::{
 };
 use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ROM};
 use crate::loaders::{
-    biturbo, bleepload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature, BLEEPLOAD,
+    biturbo, bleepload, dinaload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature,
+    BLEEPLOAD, DINALOAD,
 };
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
@@ -1356,7 +1357,13 @@ pub fn decode_pulses_as(
 /// proves, unless that is a standard block in a call's place by its timing (`saved_by`); once
 /// every call has its block the ROM is in force again by this arm (`rom_in_force`), the
 /// loader variable unchanged: the menu's blocks between parts are the ROM's or measured, and
-/// the next part header names the loader again.
+/// the next part header names the loader again. While Dinaload is in force, each sub-block is
+/// read at the length the loader's code asks, read off its loader block ([`dinaload::asks`]),
+/// through the loader's own lock of one pair ([`dinaload::next_sub_block`]), and a sub-block read
+/// whole at that length is the loader's at that pilot whatever the ROM's reading proves, unless
+/// that is a standard block the game loads between groups, longer than the ask and proving
+/// itself, or a header the ROM honours (`dinaload_reading`); the groups are the saver's tones
+/// ([`dinaload::opens_group`]).
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1394,7 +1401,7 @@ fn decode_pulses_from(
         // pilot must not start among them.
         let mut search = bits_end.max(pos);
         let mut train = false;
-        // Whether the reading is a BleepLoad sub-block its loader asked for, inside its group.
+        // Whether the reading is a BleepLoad or Dinaload sub-block inside its group.
         let mut sub_block = false;
         // What the SpeedLock parts read so far say of the next: the table Block 1 carries, and the
         // count a clicking part's bursts hold.
@@ -1527,6 +1534,45 @@ fn decode_pulses_from(
                         }
                     }
                 },
+                Loader::Dinaload => {
+                    let stream = dinaload::in_force(&out.blocks);
+                    // The sub-block at the length the loader block asks; with no loader block in
+                    // the recording (a second side under the forced pick) each pilot read to where
+                    // its bits stop, as the row reads it, grouped all the same.
+                    let own = match stream {
+                        Some(s) => dinaload::next_sub_block(pulses, search, s.len, cancel)
+                            .map(|(b, whole)| (dinaload_reading(b, s, whole, &out.blocks), whole)),
+                        None => own_reading(pulses, search, Loader::Dinaload, cancel, &ahead)
+                            .map(|r| (grouped(r, dinaload::GROUPS[0], &out.blocks), false)),
+                    };
+                    let found = match (rom, own) {
+                        (None, None) => None,
+                        (Some(r), None) => Some(rom_reading(r, asked)),
+                        (None, Some((t, _))) => Some(t),
+                        (Some(r), Some((t, _))) if t.lock < r.lock => Some(t),
+                        (Some(r), Some((t, _))) if r.lock < t.lock && bytes_from(&r) <= t.lock => {
+                            Some(rom_reading(r, asked))
+                        }
+                        // A sub-block read whole at the length asked is the loader's whatever the ROM's
+                        // reading proves (it reads a group's first to the same bytes), unless that is a
+                        // header the ROM honours or a longer standard block proving itself.
+                        (Some(r), Some((t, true))) => {
+                            // A standard block the game loads between groups, of which the loader's
+                            // lock read the start.
+                            let longer = stream.is_some_and(|s| r.data.len() > s.len);
+                            let honoured = r.used_bits == 8 && proof::asks(&r.data).is_some();
+                            let roms = rom_proof(&r, asked) >= Proof::Checksum && longer || honoured;
+                            Some(if roms { rom_reading(r, asked) } else { t })
+                        }
+                        (rom, Some((t, false))) => by_loader(pulses, rom, Some(t), asked),
+                    };
+                    sub_block = found.as_ref().is_some_and(|r| {
+                        r.findings
+                            .iter()
+                            .any(|f| matches!(f, Finding::ReadBy { loader: Loader::Dinaload, .. }))
+                    });
+                    found
+                }
                 l => by_loader(pulses, rom, own_reading(pulses, search, l, cancel, &ahead), asked),
             };
             // A standard block holds at most `STANDARD_MOST` bytes, so a reading of more by the
@@ -1564,9 +1610,9 @@ fn decode_pulses_from(
             }
             break;
         };
-        // A BleepLoad group its walk broke off inside ends where what follows is no sub-block of
-        // it, so that every group start has its end.
-        if !sub_block && bleepload::open_group(&out.blocks) {
+        // A BleepLoad group its walk broke off inside, or a Dinaload group, ends where what follows
+        // is no sub-block of it, so that every group start has its end.
+        if !sub_block && (bleepload::open_group(&out.blocks) || dinaload::open_group(&out.blocks)) {
             out.blocks.push(Block::new(Body::GroupEnd));
             let here = at(reading.start());
             out.extents.push(Extent { start: here, end: here, signal_end: here });
@@ -1613,7 +1659,7 @@ fn decode_pulses_from(
         let done = from + (to - from) * (pos as f32 / pulses.len() as f32);
         progress(Progress { pulses_read: pos, pulses: pulses.len(), blocks: out.blocks.len(), done });
     }
-    if bleepload::open_group(&out.blocks) {
+    if bleepload::open_group(&out.blocks) || dinaload::open_group(&out.blocks) {
         out.blocks.push(Block::new(Body::GroupEnd));
         let here = at(pulses.len());
         out.extents.push(Extent { start: here, end: here, signal_end: here });
@@ -1847,6 +1893,59 @@ fn rom_in_force(
     (by_loader(pulses, rom, measured, asked), false)
 }
 
+/// Dinaload's reading `b` of a sub-block its loader block asked for (`stream`), `whole` at the
+/// length asked or cut by the recording's end: a turbo block at the ROM's timings
+/// ([`turbo_reading`]) with the parity's verdict, in its group ([`grouped`]). Over a gap the
+/// block was read on behind ([`RawBlock::lost`]) the parity cannot hold: its bits are 0s never
+/// read. A sub-block cut by the recording's end stopped short ([`Loss::Rest`]).
+fn dinaload_reading(b: RawBlock, stream: dinaload::Stream, whole: bool, blocks: &[Block]) -> Reading {
+    let (read, lost) = (b.data.len(), b.lost.clone());
+    let mut r = turbo_reading(b, Loader::Dinaload, &DINALOAD);
+    if let Some(gap) = lost {
+        for f in &mut r.findings {
+            if let Finding::ReadBy { checked, .. } = f {
+                *checked = Some(false);
+            }
+        }
+        if !r.findings.contains(&Finding::BadChecksum { block: 0 }) {
+            r.findings.push(Finding::BadChecksum { block: 0 });
+        }
+        r.findings.push(Finding::Dropout { block: 0, from: gap.start, bits: gap.len() });
+    }
+    if !whole {
+        r.findings.push(Finding::Short { block: 0, expected: stream.len, read });
+        r.cut = true;
+    }
+    grouped(r, dinaload::group_stem(stream.signature), blocks)
+}
+
+/// `r`, a Dinaload sub-block's reading, with its group's start in front where it opens one
+/// ([`dinaload::opens_group`]), named `stem` and the next number across the tape, behind the end
+/// of a group still open; as it is otherwise.
+fn grouped(mut r: Reading, stem: &str, blocks: &[Block]) -> Reading {
+    let pilot = r.blocks.iter().find_map(|(body, _)| match body {
+        Body::Turbo { pilot_len, .. } => Some(usize::from(*pilot_len)),
+        _ => None,
+    });
+    if !pilot.is_some_and(|p| dinaload::opens_group(p, blocks)) {
+        return r;
+    }
+    let start = r.start();
+    let mut front = Vec::new();
+    if dinaload::open_group(blocks) {
+        front.push((Body::GroupEnd, start..start));
+    }
+    front.push((Body::GroupStart { name: format!("{stem}{}", dinaload::groups(blocks) + 1) }, start..start));
+    for f in &mut r.findings {
+        if let Some(k) = f.block_mut() {
+            *k += front.len();
+        }
+    }
+    front.extend(r.blocks);
+    r.blocks = front;
+    r
+}
+
 /// Biturbo's reading `b` of the block a part header's code asked for (`ask`): a turbo block at
 /// its routine's saver's timings with the check byte's verdict ([`turbo_reading`]). A block
 /// short of the length asked is the tape's shorter block, written as read, and stopped short
@@ -2047,7 +2146,7 @@ fn oversize(body: &Body) -> bool {
 
 /// Where the ROM's bytes begin in its reading `r`: behind its sync pair, or a merged form's as
 /// many pulses before its end as its bytes take.
-fn bytes_from(r: &RawBlock) -> usize {
+pub(crate) fn bytes_from(r: &RawBlock) -> usize {
     r.sync.map_or(r.end.saturating_sub(16 * r.data.len()), |(_, second)| second + 1)
 }
 

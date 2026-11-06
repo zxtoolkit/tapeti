@@ -21,7 +21,8 @@ use tapeti_decode::pulses::Pulse;
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
 /// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
 /// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`], [`Loop::SOFTLOCK_CYCLING`],
-/// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`] and [`Loop::BITURBO_III`]).
+/// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`], [`Loop::BITURBO_III`] and
+/// [`Loop::DINALOAD`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -534,6 +535,16 @@ impl Loop {
         rewrites: false,
         ..Loop::BITURBO_II
     };
+
+    /// Dinaload's, which Poliload's releases share: `LD-BYTES` copied with a wait of one `DJNZ`
+    /// pass (`LD HL,0001h` where the ROM's has `0415h`) and a leader of one pair behind the one it
+    /// does not check (`LD HL,FF00h` in front of `LD-LEADER`, so `INC H` ends it), read off
+    /// releases' memory once their loader block has decrypted itself. Every other instruction is
+    /// the ROM's or takes its T-states: the edge routine's delay and sampling loop, the border
+    /// written from a variable on the way out (`LD A,n`, for `AND 07h`), the counters, the flag
+    /// compared and the parity the verdict. So the wait is the ROM's 514 T of other work and its
+    /// last pass, 3,344 T with `B` at 0 from the search, and the leader pair 10 T later.
+    pub const DINALOAD: Loop = Loop { wait: 3_858.0, leader_first: 521.0, leader_pairs: 1, ..Loop::ROM };
 
     /// The sampling loop's period in the lock ([`Loop::leader_read`]).
     pub const fn lock_read(&self) -> f64 {

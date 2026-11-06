@@ -20,8 +20,8 @@ use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
 use tapeti_decode::framing::{Scheme, ROM};
 use tapeti_decode::loaders::{
-    recognise, Loader as By, Loaders, Signature, ALKATRAZ, BITURBO, BLEEPLOAD, EXCELERATOR, INJECTALOAD,
-    PAUL_OWENS, POWER_LOAD, SOFTLOCK, ZETA_BODY,
+    recognise, Loader as By, Loaders, Signature, ALKATRAZ, BITURBO, BLEEPLOAD, DINALOAD, EXCELERATOR,
+    INJECTALOAD, PAUL_OWENS, POWER_LOAD, SOFTLOCK, ZETA_BODY,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -87,6 +87,7 @@ fn every_scheme_is_its_loop() {
         ("Biturbo", &BITURBO[0], Loop::BITURBO),
         ("BITURBO II", &BITURBO[1], Loop::BITURBO_II),
         ("BITURBO III", &BITURBO[2], Loop::BITURBO_III),
+        ("Dinaload", &DINALOAD, Loop::DINALOAD),
     ] {
         assert_eq!(figures(scheme), figures_of(lp), "{name}");
         // The counters the scheme's lock is read by are the loop's.

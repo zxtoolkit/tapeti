@@ -34,9 +34,10 @@ pub const LEADER_PAIRS: usize = 256;
 /// count is a tone of `TONE_RUN` pulses, the run that makes a burst block-shaped. The ROM's 256
 /// pairs, and the second it waits before them, are its guard against reading noise as a block;
 /// a recording that starts inside a pilot, or a dropout that breaks one, leaves fewer pairs in
-/// front of the sync, and the ROM loads nothing there. From above, the shortest pilot any known
-/// loader writes is 65 half-waves. From below, a fragment of a dozen, which no loader loads, is
-/// no tone.
+/// front of the sync, and the ROM loads nothing there. Where a scheme's lock checks more pairs than
+/// the floor ([`Scheme::leader_pairs`]: the ROM's 256, BleepLoad's 100, ZetaLoad's 32), its saver's
+/// pilots, 65 half-waves and more, lock whole and one that breaks between the two is cut short.
+/// From below, a fragment of a dozen, which no loader above the floor loads, is no tone.
 pub const SHORT_LEADER_PAIRS: usize = TONE_RUN / 2;
 
 /// The fewest leader pairs behind which a block no ROM header asks for may stand on its checksum
@@ -129,8 +130,9 @@ pub struct Scheme {
     pub leader_most: f64,
     /// How many pairs in a row the leader loop checks before it looks for the sync, behind the one
     /// it takes unchecked: the ROM's 256 ([`LEADER_PAIRS`]), or the rounds a loader's own counter
-    /// gives its copy of the loop. A leader that breaks short of them is the short-leader path's
-    /// ([`SHORT_LEADER_PAIRS`]).
+    /// gives its copy of the loop, down to Dinaload's one. A leader that breaks short of them but
+    /// past [`SHORT_LEADER_PAIRS`] is the short-leader path's; a count at or under that floor
+    /// has no such path.
     pub leader_pairs: usize,
     /// The sync loop's other work behind a pulse it read itself. The loop reads one pulse at a
     /// time: a pulse of `sync_most_reads` reads or fewer is the first sync pulse, a longer one
@@ -502,15 +504,10 @@ enum Lost {
 /// A lock the ROM gives up on, or one that reads no whole byte, is searched past from where it
 /// broke, as the ROM starts again: from the next edge, never from an earlier one. Where a leader
 /// breaks short of the scheme's pairs ([`Scheme::leader_pairs`]) but past [`SHORT_LEADER_PAIRS`],
-/// the sync and the bits behind it are read all the same, and the block stands where it proves itself beyond any
-/// misreading: a ROM header in every field, or the block a header in front asked for, as long
-/// and its checksum good ([`Proof::Answer`]); or a header that the next block answers, whatever
-/// its name, as a pair the ROM would load prove each other ([`proof::between`]). Behind
-/// [`LOADER_LEADER_PAIRS`] or more, a game loader's leader, a checksum past chance is enough
-/// ([`Proof::Verified`]), since such a loader's blocks answer no ROM header. Under a scheme whose
-/// saver writes no ROM blocks ([`Scheme::headers`] unset) there is no such proof to ask, and the
-/// block stands as read: the loader was named by a signature in front, and its own lock is the
-/// ROM's code, which some of its blocks' leaders are far shorter than.
+/// the sync and the bits behind it are read all the same, and the block stands where it proves
+/// itself beyond any misreading: a ROM header in every field, or the block a header in front asked
+/// for, as long and its checksum good ([`Proof::Answer`]); or a header that the next block answers,
+/// whatever its name ([`proof::between`]).
 pub fn next_block(
     pulses: &[Pulse],
     from: usize,
