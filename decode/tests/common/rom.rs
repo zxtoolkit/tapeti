@@ -21,8 +21,8 @@ use tapeti_decode::pulses::Pulse;
 /// constants ([`Loop::ROM`], [`Loop::ALKATRAZ`], [`Loop::PAUL_OWENS`], [`Loop::POWER_LOAD`] and
 /// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
 /// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`], [`Loop::SOFTLOCK_CYCLING`],
-/// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`], [`Loop::BITURBO_III`] and
-/// [`Loop::DINALOAD`]).
+/// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`], [`Loop::BITURBO_III`],
+/// [`Loop::DINALOAD`] and [`Loop::EDGE`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -545,6 +545,27 @@ impl Loop {
     /// compared and the parity the verdict. So the wait is the ROM's 514 T of other work and its
     /// last pass, 3,344 T with `B` at 0 from the search, and the leader pair 10 T later.
     pub const DINALOAD: Loop = Loop { wait: 3_858.0, leader_first: 521.0, leader_pairs: 1, ..Loop::ROM };
+
+    /// Edge's: `LD-BYTES` copied to `FF00` by its BASIC loader, calling the ROM's own edge
+    /// routines, read off its releases' BASIC blocks. The wait is `LD L,18h` round a `DJNZ`, 24
+    /// passes of 3,339 T where the ROM's are 1,045 of 3,349, so 80,642 T with `B` at 0 from the
+    /// search; `LD H,C4h; LD L,00h` in front of the first leader pair, 14 T, and `INC H` from `C4h`,
+    /// 60 pairs; a `JR NC` where the ROM's `RET NC` follows the second sync pulse and every bit's
+    /// pair, 2 T more; a byte stored behind the check for the last (`LD A,D; OR E; JR NZ`), with no
+    /// flag and no `EX AF,AF'` between bytes, 32 T less at a byte's first bit from the second on; a
+    /// 1 above `CP BDh`. The parity in `H` over every byte read is the verdict (`LD A,H; OR A`).
+    pub const EDGE: Loop = Loop {
+        wait: 80_642.0,
+        leader_first: 525.0,
+        leader_pairs: 60,
+        bit_flag: 552.0,
+        bit_first_byte: 621.0,
+        bit_byte: 621.0,
+        bit: 540.0,
+        one: 0xBD,
+        flag: false,
+        ..Loop::ROM
+    };
 
     /// The sampling loop's period in the lock ([`Loop::leader_read`]).
     pub const fn lock_read(&self) -> f64 {

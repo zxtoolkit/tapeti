@@ -111,7 +111,7 @@ fn the_signature_is_the_stream_its_loader_block_carries() {
     assert_eq!(By::by_name("dinaload"), Some(By::Dinaload));
     assert_eq!(By::Dinaload.schemes(), std::slice::from_ref(&DINALOAD));
     assert!(By::Dinaload.checksum());
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Dinaload)));
+    assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Dinaload)), Some(13));
     const { assert!(!DINALOAD.headers && DINALOAD.whole_bytes) };
     assert_eq!(asks(&[]), None);
 }

@@ -15,6 +15,7 @@
 pub mod biturbo;
 pub mod bleepload;
 pub mod dinaload;
+pub mod edge;
 pub mod softlock;
 pub mod speedlock;
 pub mod zeta;
@@ -62,11 +63,14 @@ pub enum Loader {
     /// Dinaload, and Poliload, the same routine: Dinamic's loaders, ROM-timed sub-blocks behind a
     /// leader of one pair, each at the length the loader's code asks ([`DINALOAD`], [`dinaload`]).
     Dinaload,
+    /// Edge, The Edge's loader: two blocks behind a leader of 60 pairs, at the lengths its
+    /// routine's table gives, no flag and the parity byte last ([`EDGE`], [`edge`]).
+    Edge,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 13] = [
+    pub const ALL: [Loader; 14] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -80,6 +84,7 @@ impl Loader {
         Loader::Softlock,
         Loader::Biturbo,
         Loader::Dinaload,
+        Loader::Edge,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -99,6 +104,7 @@ impl Loader {
             Loader::Softlock => &SOFTLOCK,
             Loader::Biturbo => &BITURBO,
             Loader::Dinaload => std::slice::from_ref(&DINALOAD),
+            Loader::Edge => std::slice::from_ref(&EDGE),
         }
     }
 
@@ -124,6 +130,7 @@ impl Loader {
             Loader::Softlock => "softlock",
             Loader::Biturbo => "biturbo",
             Loader::Dinaload => "dinaload",
+            Loader::Edge => "edge",
         }
     }
 
@@ -148,6 +155,7 @@ impl Loader {
             Loader::Softlock => "Softlock",
             Loader::Biturbo => "Biturbo",
             Loader::Dinaload => "Dinaload",
+            Loader::Edge => "Edge",
         }
     }
 
@@ -229,6 +237,12 @@ impl Loader {
                  loader's code asks, in groups where the saver's tone puts a group's first; each ends in the \
                  ROM's checksum. Recognised by the code its loader block carries, Dinaload's once that block has \
                  decrypted itself."
+            }
+            Loader::Edge => {
+                "Edge's blocks, The Edge's loader: 550 / 1,100 T behind a leader of 60 pairs and no flag, each at \
+                 the length the loader's table asks, read with its loader's windows and ending in the parity byte \
+                 the loader checks; behind them the game's own blocks are the ROM's. Recognised by the code its \
+                 BASIC loader carries."
             }
         }
     }
@@ -721,6 +735,38 @@ pub const DINALOAD: Scheme = Scheme {
     ..ROM
 };
 
+/// Edge's scheme: the ROM's pilot and sync, bits at 3,182 and 1,591 Hz, read by a copy of the
+/// ROM's `LD-BYTES` whose leader is 60 pairs and whose bit loop has no flag.
+///
+/// The routine (`Loop::EDGE` in `tests/common/rom.rs`) is the code its BASIC loader copies to
+/// `FF00`, the same on every release but for its table and its last jump ([`edge`]), calling the
+/// ROM's own edge routines: every read the ROM's 59 T, the search, the unchecked pair and the
+/// counters of the leader and sync loops the ROM's, and no flag: every byte read is data, the last
+/// the parity the routine checks. Its saver writes whole bytes and the parity byte last, and no ROM
+/// headers.
+pub const EDGE: Scheme = Scheme {
+    zero: 550.0,
+    one: 1100.0,
+    // The wait is 80,642 T in place of the ROM's second.
+    leader_first_c: 875.0,
+    // `framing` models no wait, so the lock is whole on 121 pilot half-waves behind a pause, 122 where
+    // the pilot follows a block's last bit, where the routine needs 156 to 158 by the `B` it is called
+    // with, the wait taking some 37: this scheme reads more than the loader, never less.
+    leader_pairs: 60,
+    // A bit pair counts from `B0h` (`B2h` at a byte's first but the first's) with a 1 above `CP BDh`: a 0
+    // pair reads to 1,620 T at a byte's first bit from the second on and a 1 from 1,728 T at the first's;
+    // the threshold lies inside every position's band, 1,669 to 1,679 T.
+    one_above: 1674.0,
+    bit_c: 890.0,
+    bit_c_byte: 853.0,
+    bit_c_first_byte: 853.0,
+    bit_c_flag: 902.0,
+    second_half_most: 1485.0,
+    headers: false,
+    pilot_halves: 250,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,6 +807,8 @@ pub enum Signature {
     /// Poliload's loader block: the same routine, the getter's buffer 32 bytes. Its blocks are
     /// read by Dinaload's scheme.
     Poliload,
+    /// The routine Edge's BASIC loader carries: its lock and its bit loop's compare ([`edge::routine`]).
+    Edge,
 }
 
 impl Signature {
@@ -779,6 +827,7 @@ impl Signature {
             Signature::Softlock => Loader::Softlock,
             Signature::Biturbo => Loader::Biturbo,
             Signature::Dinaload | Signature::Poliload => Loader::Dinaload,
+            Signature::Edge => Loader::Edge,
         }
     }
 
@@ -877,7 +926,8 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 /// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`); Biturbo's by a text near the
 /// start of a block too long for anything but a part header, or two texts at their offsets
 /// (`BITURBO_TEXT`, `BITURBO_II_TEXTS`); Dinaload's and Poliload's by the code their loader block
-/// carries, which Dinaload's decrypts first ([`dinaload::stream`]). Timing cannot name a loader:
+/// carries, which Dinaload's decrypts first ([`dinaload::stream`]); Edge's by the routine its BASIC
+/// loader carries ([`edge::routine`]). Timing cannot name a loader:
 /// SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
@@ -916,6 +966,9 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
         data.starts_with(before) && data.get(before.len() + 1..).is_some_and(|d| d.starts_with(after));
     if opens {
         return Some(Signature::Alkatraz2);
+    }
+    if edge::routine(data).is_some() {
+        return Some(Signature::Edge);
     }
     dinaload::stream(data).map(|s| s.signature)
 }
@@ -960,8 +1013,9 @@ impl Loaders {
                  length its loader's code asks, ZetaLoad, its two blocks as its routine asks for them and \
                  the game's own blocks behind, Softlock, one stream of sub-blocks as the code its first \
                  block carries loads them, Biturbo, each part's blocks as the calls its header's code \
-                 makes, and Dinaload, with Poliload, each sub-block at the length its loader block asks behind \
-                 a leader of one pair; and a turbo block no loader names, \
+                 makes, Dinaload, with Poliload, each sub-block at the length its loader block asks behind \
+                 a leader of one pair, and Edge, its blocks at the lengths its routine's table asks behind a \
+                 leader of 60 pairs; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()

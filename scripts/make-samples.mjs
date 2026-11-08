@@ -34,6 +34,9 @@
 //   Tapeti demo (Dinaload).tzx     a Dinaload tape: a BASIC block, a loader block carrying the routine and
 //                                  the getter that name it, two groups of a dozen 131-byte sub-blocks, then
 //                                  a Poliload loader block and a group of a dozen 36-byte sub-blocks
+//   Tapeti demo (Edge).tzx         an Edge tape: a BASIC loader carrying the routine and its table of two
+//                                  entries, a screen and a game at 550 / 1,100 T behind 250 half-waves,
+//                                  then a block the game loads through the ROM
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -904,6 +907,58 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- an Edge tape ----------------------------------------------------------------------
+  //
+  // Edge's BASIC loader is one REM line with a stub that copies the 256 bytes behind it to FF00 and
+  // jumps there. The decoder knows the routine by its lock and its bit loop's compare and reads the
+  // table from the head and the jump that gives the base, so those are exact, at their offsets.
+  const EDGE_LOCK = [
+    0x2e, 0x18, 0x10, 0xfe, 0x2d, 0x20, 0xfb, 0xcd, 0xe3, 0x05, 0x30, 0xec, 0x26, 0xc4, 0x2e, 0x00, 0x06,
+    0x9c, 0xcd, 0xe3, 0x05, 0x30, 0xe1, 0x3e, 0xc6, 0xb8, 0x30, 0xdf, 0x24, 0x20, 0xf1,
+  ];
+  const EDGE_COMPARE = [0x3e, 0xbd, 0xb8, 0xcb, 0x15, 0x06, 0xb0];
+  const EDGE_WALK = [0xc5, 0x11, 0xfa, 0xff, 0x19, 0xe5, 0x5e, 0x23, 0x56, 0x23, 0x4e, 0x23, 0x46, 0xc5, 0xdd, 0xe1];
+  /** The routine with a table of `entries` (count and address each) and the jump into `game`. */
+  const edgeRoutine = (entries, game) => {
+    const code = filler(256, 53);
+    code.set([0x31, 0xff, 0xff, 0x21, 0xc7, 0xff, 0x06, entries.length], 0);
+    code.set(EDGE_WALK, 8);
+    code.set(EDGE_LOCK, 0x2e);
+    code.set(EDGE_COMPARE, 0x77);
+    code.set([0xd2, 0x72, 0xff], 0x7e);
+    // The jump into the game, which loads anything more through the ROM.
+    code.set([0xc3, game & 0xff, game >> 8], 0x96);
+    // One block for each entry, six bytes walked down from FFC7 (a count and an address): DE + 1
+    // bytes on tape with the parity byte last.
+    entries.forEach(([count, at], k) => code.set([count & 0xff, count >> 8, at & 0xff, at >> 8, 0x00, 0x5d], 0xc7 - 6 * (k + 1)));
+    return code;
+  };
+  const EDGE_STUB = [0x21, 0xe3, 0x5c, 0x11, 0x00, 0xff, 0x01, 0x00, 0x01, 0xed, 0xb0, 0xc3, 0x00, 0xff];
+  const edgeBasic = program([
+    line(1, T.REM, ...latin1('     '), ...EDGE_STUB, ...edgeRoutine([[0x1b00, 0x4000], [0x1000, 0x6000]], 0x6100)),
+    line(2, T.RANDOMIZE, T.USR, num(23765)),
+  ]);
+  const edgeBlock = (body, pause) => block(0x11, { pilot: 2168, sync1: 667, sync2: 735, zero: 550, one: 1100, pilotLen: 250, usedBits: 8, pause, data: withParity(body) });
+  const edge = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (Edge)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: 'Edge: a BASIC loader carrying the routine and its table, a screen and a game at its speed, then a block the game loads through the ROM' },
+        { type: 0xff, text: 'Synthetic tape in the form Edge releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: edgeBasic.length, param1: 1, param2: edgeBasic.length }),
+    block(0x10, { pause: 0, data: romData(0xff, edgeBasic) }),
+    edgeBlock(screen('TAPETI', 7, 1, [1, 1, 5, 5, 1, 1, 3, 3]), 0),
+    edgeBlock(filler(0x1000, 54), 1000),
+    block(0x10, { pause: 1000, data: romData(0xff, filler(0x300, 55)) }),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -931,6 +986,7 @@ try {
   write('Tapeti demo (Softlock).tzx', verify('Softlock', softlock));
   write('Tapeti demo (Biturbo).tzx', verify('Biturbo', biturbo));
   write('Tapeti demo (Dinaload).tzx', verify('Dinaload', dinaload));
+  write('Tapeti demo (Edge).tzx', verify('Edge', edge));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

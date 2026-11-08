@@ -17,8 +17,8 @@ use crate::fallback::{
 };
 use crate::framing::{measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ROM};
 use crate::loaders::{
-    biturbo, bleepload, dinaload, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature,
-    BLEEPLOAD, DINALOAD,
+    biturbo, bleepload, dinaload, edge, recognise, softlock, speedlock, zeta, Loader, Loaders, Signature,
+    BLEEPLOAD, DINALOAD, EDGE,
 };
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
@@ -1363,7 +1363,11 @@ pub fn decode_pulses_as(
 /// whole at that length is the loader's at that pilot whatever the ROM's reading proves, unless
 /// that is a standard block the game loads between groups, longer than the ask and proving
 /// itself, or a header the ROM honours (`dinaload_reading`); the groups are the saver's tones
-/// ([`dinaload::opens_group`]).
+/// ([`dinaload::opens_group`]). While Edge is in force, each pilot is read as the next entry of
+/// the table its routine carries asks ([`edge::asks`]), at that entry's length by the routine's
+/// scheme, and is the loader's whatever the ROM's reading proves unless that is a standard block
+/// in an entry's place by its timing (`asked_block`); once every entry has its block, or a block
+/// is short of its entry, the ROM is in force again by this arm, as behind a Biturbo part.
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1509,29 +1513,31 @@ fn decode_pulses_from(
                         let own = own_reading(pulses, search, Loader::Biturbo, cancel, &ahead);
                         by_loader(pulses, rom, own, asked)
                     }
+                    // BITURBO II's bits lie just past the ROM's threshold, so the ROM reads a clean
+                    // block of its byte for byte and proves it; the call's is the loader's all the
+                    // same.
                     Some(call) => {
                         let own = next_block(pulses, search, Some(call.len()), call.scheme(), cancel);
-                        match (rom, own) {
-                            (None, None) => None,
-                            (Some(r), None) => Some(rom_reading(r, asked)),
-                            (None, Some(t)) => Some(biturbo_reading(t, &call)),
-                            (Some(r), Some(t)) if t.lock < r.lock => Some(biturbo_reading(t, &call)),
-                            (Some(r), Some(t)) if r.lock < t.lock && bytes_from(&r) <= t.lock => {
-                                Some(rom_reading(r, asked))
-                            }
-                            // One pilot: the loader's code asked for the block and loads it, so it
-                            // is the loader's whatever the ROM's reading proves, whole or cut; BITURBO
-                            // II's bits lie just past the ROM's threshold, so the ROM reads a clean
-                            // block of its byte for byte and proves it. Unless the block is the ROM's
-                            // by its timing: the ROM's reading proves itself and its bits lie nearer
-                            // the ROM's saver's lengths than the routine's, a standard block in a
-                            // call's place, which ends the part.
-                            (Some(r), Some(t)) => {
-                                let roms = rom_proof(&r, asked) >= Proof::Checksum
-                                    && !saved_by(pulses, &r, call.scheme());
-                                Some(if roms { rom_reading(r, asked) } else { biturbo_reading(t, &call) })
-                            }
-                        }
+                        asked_block(pulses, rom, own, asked, call.scheme(), |t| biturbo_reading(t, &call))
+                    }
+                },
+                Loader::Edge => match edge::asks(&out.blocks) {
+                    // Behind the table's last block the game loads through the ROM: the ROM in
+                    // force reads what follows under the default, the row under the forced pick.
+                    None if recognised => {
+                        let (found, part) = rom_in_force(pulses, search, rom, asked, true, cancel, &ahead);
+                        train = part;
+                        found
+                    }
+                    None => {
+                        let own = own_reading(pulses, search, Loader::Edge, cancel, &ahead);
+                        by_loader(pulses, rom, own, asked)
+                    }
+                    // The ROM reads every pair of the block as a 0 bit, bytes of 0x00 that prove
+                    // nothing; the entry's is the loader's at the same pilot.
+                    Some(len) => {
+                        let own = next_block(pulses, search, Some(len), &EDGE, cancel);
+                        asked_block(pulses, rom, own, asked, &EDGE, |t| edge_reading(t, len))
                     }
                 },
                 Loader::Dinaload => {
@@ -1902,21 +1908,45 @@ fn dinaload_reading(b: RawBlock, stream: dinaload::Stream, whole: bool, blocks: 
     let (read, lost) = (b.data.len(), b.lost.clone());
     let mut r = turbo_reading(b, Loader::Dinaload, &DINALOAD);
     if let Some(gap) = lost {
-        for f in &mut r.findings {
-            if let Finding::ReadBy { checked, .. } = f {
-                *checked = Some(false);
-            }
-        }
-        if !r.findings.contains(&Finding::BadChecksum { block: 0 }) {
-            r.findings.push(Finding::BadChecksum { block: 0 });
-        }
-        r.findings.push(Finding::Dropout { block: 0, from: gap.start, bits: gap.len() });
+        lost_behind(&mut r, gap);
     }
     if !whole {
         r.findings.push(Finding::Short { block: 0, expected: stream.len, read });
         r.cut = true;
     }
     grouped(r, dinaload::group_stem(stream.signature), blocks)
+}
+
+/// Says of `r`, a loader's reading of one block read on behind the gap `lost` of its bits
+/// ([`RawBlock::lost`]), that its check cannot hold: the gap's bits are 0s never read.
+fn lost_behind(r: &mut Reading, lost: std::ops::Range<usize>) {
+    for f in &mut r.findings {
+        if let Finding::ReadBy { checked, .. } = f {
+            *checked = Some(false);
+        }
+    }
+    if !r.findings.contains(&Finding::BadChecksum { block: 0 }) {
+        r.findings.push(Finding::BadChecksum { block: 0 });
+    }
+    r.findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
+}
+
+/// Edge's reading `b` of the block its routine's table asked `len` bytes for: a turbo block at
+/// the saver's timings with the parity's verdict ([`turbo_reading`]), which cannot hold over a
+/// gap the block was read on behind ([`lost_behind`]). A block short of its entry is the tape's
+/// shorter block, written as read, and stopped short ([`Loss::Rest`]): the part ends with it.
+fn edge_reading(b: RawBlock, len: usize) -> Reading {
+    let short = b.short || b.used_bits < 8;
+    let (read, lost) = (b.data.len(), b.lost.clone());
+    let mut r = turbo_reading(b, Loader::Edge, &EDGE);
+    if let Some(gap) = lost {
+        lost_behind(&mut r, gap);
+    }
+    if short {
+        r.findings.push(Finding::Short { block: 0, expected: len, read });
+        r.cut = true;
+    }
+    r
 }
 
 /// `r`, a Dinaload sub-block's reading, with its group's start in front where it opens one
@@ -1959,6 +1989,36 @@ fn biturbo_reading(b: RawBlock, ask: &biturbo::Ask) -> Reading {
         r.cut = true;
     }
     r
+}
+
+/// Of the ROM's reading `rom`, read where a header in front asked for `expected` bytes, and the
+/// loader in force's reading `own` by `scheme` of the block its code asked for, the one that
+/// prevails, the loader's written by `reading`.
+///
+/// At different pilots the earlier prevails, as in `by_loader`. At one pilot the loader's code
+/// asked for the block and loads it, so it is the loader's whatever the ROM's reading proves,
+/// whole or cut; unless the block is the ROM's by its timing, the ROM's reading proving itself
+/// with its bits nearer the ROM's saver's lengths than the scheme's (`saved_by`): a standard
+/// block in the asked block's place, which ends the part.
+fn asked_block(
+    pulses: &[Pulse],
+    rom: Option<RawBlock>,
+    own: Option<RawBlock>,
+    expected: Option<usize>,
+    scheme: &Scheme,
+    reading: impl FnOnce(RawBlock) -> Reading,
+) -> Option<Reading> {
+    match (rom, own) {
+        (None, None) => None,
+        (Some(r), None) => Some(rom_reading(r, expected)),
+        (None, Some(t)) => Some(reading(t)),
+        (Some(r), Some(t)) if t.lock < r.lock => Some(reading(t)),
+        (Some(r), Some(t)) if r.lock < t.lock && bytes_from(&r) <= t.lock => Some(rom_reading(r, expected)),
+        (Some(r), Some(t)) => {
+            let roms = rom_proof(&r, expected) >= Proof::Checksum && !saved_by(pulses, &r, scheme);
+            Some(if roms { rom_reading(r, expected) } else { reading(t) })
+        }
+    }
 }
 
 /// The reading of the pulses from `search` by timings measured from `b`, the ROM's reading of a
