@@ -211,12 +211,14 @@ impl Ask {
     }
 }
 
-/// What the loader's code asks of the next pilot, by the blocks read since its part header, the
-/// last standard block among `blocks` carrying the signature: the first call while no block has
-/// been read behind the header, each call behind a block read whole at the length of the one
-/// before. `None` where no such block is among them, where the code of the last cannot be
-/// followed to a routine ([`calls`]), where every call has its block, or where the part ended: a
-/// block short of a call's length, or a standard block in a call's place, the ROM's.
+/// What the loader's code asks of the next pilot, by the blocks read since the part header, the last
+/// standard block among `blocks` carrying the signature.
+///
+/// That is the first call while no block has been read behind the header, and each later call behind a
+/// block read whole at the length of the call before, or longer where the saver wrote more than the
+/// call loads. It is `None` where no such header is among `blocks`, where its code cannot be followed
+/// to a routine ([`calls`]), and where every call has its block. It is also `None` where the part
+/// ended, at a block short of a call's length or at a standard block, the ROM's, in a call's place.
 pub(crate) fn asks(blocks: &[Block]) -> Option<Ask> {
     let named = |b: &Block| proof::standard(b).is_some_and(|d| recognise(d) == Some(Signature::Biturbo));
     let start = blocks.iter().rposition(named)?;
@@ -226,7 +228,7 @@ pub(crate) fn asks(blocks: &[Block]) -> Option<Ask> {
         match &b.body {
             Body::Turbo { data, used_bits, .. } => {
                 let call = next.next()?;
-                if *used_bits < 8 || data.len() != usize::from(call.len) + FRAME {
+                if *used_bits < 8 || data.len() < usize::from(call.len) + FRAME {
                     return None;
                 }
             }

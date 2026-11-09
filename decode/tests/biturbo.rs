@@ -574,6 +574,36 @@ fn a_part_of_type_2_reads_whole_and_the_roms_reading_of_0x00_bytes_loses() {
 }
 
 #[test]
+fn a_block_the_saver_wrote_longer_than_its_call_reads_to_its_check_byte() {
+    // The calls ask 0x300 and 0x500 bytes; the saver wrote 0x30 and 0x3C of 0s more under each
+    // check byte, as some releases' blocks are. The routine loads what its call counts and the tape
+    // plays on; the check byte says where the saver's block ends.
+    let mut tape = front("long", two_slots(slot(0x4000, 0x300, true), slot(0x6000, 0x500, true), 0x6000));
+    let long = |seed: u64, len: usize, more: usize| {
+        let mut b = payload(seed, len);
+        b.resize(len + more, 0);
+        framed(0xFF, &b)
+    };
+    tape.push(turbo(BITS, 3230, 0, long(5, 0x300, 0x30)));
+    tape.push(turbo(BITS, 3230, 1000, long(6, 0x500, 0x3C)));
+    let got = decode(&tape, Loaders::Recognised);
+    whole(&got, &tape, &[1]);
+    // Where the bytes behind the call's count do not make the check byte hold, the block is the
+    // call's length, its check failing, and the rest the overrun.
+    let mut bad = tape.clone();
+    let Body::Turbo { data, .. } = &mut bad[3].body else { unreachable!() };
+    let last = data.len() - 1;
+    data[last] ^= 0x01;
+    let got = decode(&bad, Loaders::Recognised);
+    let game = got.blocks.iter().rev().find_map(|b| match &b.body {
+        Body::Turbo { data, .. } => Some(data.len()),
+        _ => None,
+    });
+    assert_eq!(game, Some(0x502), "{:?}", got.findings);
+    assert!(got.findings.iter().any(|f| matches!(f, Finding::Overrun { .. })), "{:?}", got.findings);
+}
+
+#[test]
 fn a_part_of_type_1_loads_one_block_where_the_screens_call_is_nopped() {
     let mut tape = front("part 1", two_slots(slot(0x4000, 0x1B00, false), slot(0x4000, 0x800, true), 0x4100));
     tape.push(turbo(BITS, 8350, 1000, framed(0xFF, &payload(3, 0x800))));

@@ -1331,43 +1331,9 @@ pub fn decode_pulses_as(
 /// loading again or another signature names its loader. While a turbo loader is in force each
 /// pilot is read both ways and the reading that prevails is kept (`by_loader`), so the standard
 /// blocks a part holds between its turbo blocks (a level's stub, a 128K release's banks, the
-/// next game's BASIC) come out as standard blocks. While the ROM is in force and the tape names
-/// its loaders, what the ROM leaves in front of each block it reads is tried for a SpeedLock
-/// train, clicking or composite, with a check that holds behind it, which nothing but
-/// SpeedLock's saver writes: such a part is read and puts SpeedLock in force
-/// ([`Signature::SpeedLockTrain`]); and a block the ROM's own lock read, with no header asking
-/// for it, whose bits are a loader's two classes the ROM reads as one ([`measure`]) is read
-/// again by timings measured from them, the two readings weighed as a loader's and the ROM's
-/// are (`measured_reading`, `by_loader`): a turbo block no loader in front named, such as a
-/// tape's second side. SpeedLock's reader is no scheme, so while it is in force the same route
-/// reads a block whose lock and bytes come before any part's. While BleepLoad is in force, each
-/// sub-block is read at the length its loader's code asks, read off the blocks before it
-/// ([`bleepload::asks`]), by its scheme and by the ROM's alike, and a sub-block the loader
-/// asked for and read whole is its (`bleepload_reading`). While ZetaLoad is in force, each pilot
-/// is read as the part its routine's code asks for ([`zeta::asks`], [`zeta::part`]), Block 1
-/// and then Block 2 with the stretches Block 1's table names, a part the routine asked for and
-/// read whole being its as a BleepLoad sub-block is; behind the part the game's own blocks are
-/// read by its scheme as any turbo row's. While Softlock is in force, the next pilot is read as
-/// the stream its loader's code asks for ([`softlock::asks`], [`softlock::part`]): the first block
-/// at the copy's length and the sub-blocks the walk it carries loads, a stream the code asked for
-/// and read whole being its as a ZetaLoad part is; a pilot whose first block carries no walk is
-/// read by its row, as the pilots behind a part are. While Biturbo is in force, each pilot is
-/// read as the call its part header's code makes next ([`biturbo::asks`]), by the routine that
-/// call goes through at the length it asks, and is the loader's whatever the ROM's reading
-/// proves, unless that is a standard block in a call's place by its timing (`saved_by`); once
-/// every call has its block the ROM is in force again by this arm (`rom_in_force`), the
-/// loader variable unchanged: the menu's blocks between parts are the ROM's or measured, and
-/// the next part header names the loader again. While Dinaload is in force, each sub-block is
-/// read at the length the loader's code asks, read off its loader block ([`dinaload::asks`]),
-/// through the loader's own lock of one pair ([`dinaload::next_sub_block`]), and a sub-block read
-/// whole at that length is the loader's at that pilot whatever the ROM's reading proves, unless
-/// that is a standard block the game loads between groups, longer than the ask and proving
-/// itself, or a header the ROM honours (`dinaload_reading`); the groups are the saver's tones
-/// ([`dinaload::opens_group`]). While Edge is in force, each pilot is read as the next entry of
-/// the table its routine carries asks ([`edge::asks`]), at that entry's length by the routine's
-/// scheme, and is the loader's whatever the ROM's reading proves unless that is a standard block
-/// in an entry's place by its timing (`asked_block`); once every entry has its block, or a block
-/// is short of its entry, the ROM is in force again by this arm, as behind a Biturbo part.
+/// next game's BASIC) come out as standard blocks. A loader whose code says what it loads next
+/// (BleepLoad, ZetaLoad, Softlock, Biturbo, Dinaload, Edge) reads each pilot as that code asks,
+/// and while the ROM is in force `rom_in_force` looks for a SpeedLock part and a block to measure.
 fn decode_pulses_from(
     pulses: &[Pulse],
     grid_hz: u32,
@@ -1517,7 +1483,8 @@ fn decode_pulses_from(
                     // block of its byte for byte and proves it; the call's is the loader's all the
                     // same.
                     Some(call) => {
-                        let own = next_block(pulses, search, Some(call.len()), call.scheme(), cancel);
+                        let own = next_block(pulses, search, Some(call.len()), call.scheme(), cancel)
+                            .map(|b| as_saved(pulses, search, b, call.scheme(), cancel));
                         asked_block(pulses, rom, own, asked, call.scheme(), |t| biturbo_reading(t, &call))
                     }
                 },
@@ -1974,6 +1941,33 @@ fn grouped(mut r: Reading, stem: &str, blocks: &[Block]) -> Reading {
     front.extend(r.blocks);
     r.blocks = front;
     r
+}
+
+/// The block a loader's code asked `b`'s length of, read by `scheme` from `search`, as its saver
+/// wrote it: where the bits ran on past that length ([`RawBlock::bits_end`]), the same lock read
+/// to where they stop, if that is a longer block of the same first bytes whose check byte holds
+/// over all of it; else `b`.
+///
+/// A routine that checks nothing of its own, as Biturbo's first does, loads the bytes its call
+/// counts and returns, and the tape plays on through whatever the saver wrote behind them. The
+/// check byte is the saver's, written at the end of the block it saved, so it is what says where
+/// that block ends.
+fn as_saved(pulses: &[Pulse], search: usize, b: RawBlock, scheme: &Scheme, cancel: &AtomicBool) -> RawBlock {
+    if b.short || b.used_bits < 8 || b.bits_end <= b.end {
+        return b;
+    }
+    match next_block(pulses, search, None, scheme, cancel) {
+        Some(on)
+            if on.lock == b.lock
+                && on.used_bits == 8
+                && on.data.len() > b.data.len()
+                && on.data.starts_with(&b.data)
+                && proof::xor_ok(&on.data) =>
+        {
+            on
+        }
+        _ => b,
+    }
 }
 
 /// Biturbo's reading `b` of the block a part header's code asked for (`ask`): a turbo block at
