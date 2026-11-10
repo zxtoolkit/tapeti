@@ -415,6 +415,39 @@ fn leader_run_at(pulses: &[Pulse], i: usize, pilot_half: f64, scheme: &Scheme) -
 /// was not read but inferred ([`merged`]), whose reading must bear it out; and there, 1s to the
 /// end of the recording are the pilot too, one that the recording ends inside.
 fn pilot_runs_on(pulses: &[Pulse], at: usize, pilot_half: f64, through_ones: bool, scheme: &Scheme) -> bool {
+    match look_for_pilot(pulses, at, pilot_half, through_ones, scheme) {
+        Look::Found(_) => true,
+        Look::Stopped(_) => false,
+        Look::Ended(ones) => ones,
+    }
+}
+
+/// How [`pilot_runs_on`]'s look for a pilot run ended.
+pub(super) enum Look {
+    /// A pilot run starts at this pulse, the first looked at that one does.
+    Found(usize),
+    /// None does, and the look stopped at this pulse: a pair that reads as no 1 bit, at an even
+    /// count of half-waves from where it began, or the first behind the byte.
+    Stopped(usize),
+    /// It went on through the 1s to the recording's end, and whether they were 1s to the end.
+    Ended(bool),
+}
+
+/// [`pilot_runs_on`], saying where the look found a pilot run or stopped.
+///
+/// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
+/// an even count from where it began, so a look through the 1s from a later pulse at the same
+/// parity reads the same pairs on to the same pulse and ends there the same way: where it found
+/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it. A
+/// caller that looks from every pulse of a long run of 1s need not read the run again from each
+/// ([`merged`]).
+pub(super) fn look_for_pilot(
+    pulses: &[Pulse],
+    at: usize,
+    pilot_half: f64,
+    through_ones: bool,
+    scheme: &Scheme,
+) -> Look {
     let speed = scheme.speed(pilot_half);
     let one = |k: usize| {
         pulses.get(k..k + 2).is_some_and(|p| {
@@ -425,14 +458,14 @@ fn pilot_runs_on(pulses: &[Pulse], at: usize, pilot_half: f64, through_ones: boo
     let mut k = 0;
     loop {
         if through_ones && at + k + TONE_RUN > pulses.len() {
-            return (at..pulses.len().saturating_sub(1)).step_by(2).all(one);
+            return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).all(one));
         }
         if pilot_run_at(pulses, at + k, pilot_half, scheme) {
-            return true;
+            return Look::Found(at + k);
         }
         k += 1;
         if k >= BYTE_PULSES && (!through_ones || k.is_multiple_of(2) && !one(at + k)) {
-            return false;
+            return Look::Stopped(at + k);
         }
     }
 }
@@ -515,11 +548,27 @@ pub fn next_block(
     scheme: &Scheme,
     cancel: &AtomicBool,
 ) -> Option<RawBlock> {
-    next_block_behind(pulses, from, expected, scheme, cancel, true)
+    next_block_behind(pulses, from, usize::MAX, expected, scheme, cancel, true)
+}
+
+/// [`next_block`], its leader looked for from no pulse past `until`.
+///
+/// A caller that takes only a block whose tone begins right behind `from` need not have the
+/// search go on to the recording's end. A block whose leader the search finds from `until` or
+/// before is the one [`next_block`] reads.
+pub fn next_block_by(
+    pulses: &[Pulse],
+    from: usize,
+    until: usize,
+    expected: Option<usize>,
+    scheme: &Scheme,
+    cancel: &AtomicBool,
+) -> Option<RawBlock> {
+    next_block_behind(pulses, from, until, expected, scheme, cancel, true)
 }
 
 /// [`next_block`], a header behind a short leader asking the next block for its answer where
-/// `look_behind` is set.
+/// `look_behind` is set, the search stopping past `until` ([`next_block_by`]).
 ///
 /// A glitch can stand inside a pilot where a sync pair would: a stretch of other signal, such as
 /// a recording's own audio copied in over it, whose first pulses the sync loop takes for a sync.
@@ -532,12 +581,13 @@ pub fn next_block(
 fn next_block_behind(
     pulses: &[Pulse],
     from: usize,
+    until: usize,
     expected: Option<usize>,
     scheme: &Scheme,
     cancel: &AtomicBool,
     look_behind: bool,
 ) -> Option<RawBlock> {
-    let b = search(pulses, from, from, expected, scheme, cancel, look_behind)?;
+    let b = search(pulses, from, from, until, expected, scheme, cancel, look_behind)?;
     let speed = scheme.speed(b.pilot_half);
     let ran_out = pulses
         .get(b.end..b.end + 2)
@@ -553,7 +603,7 @@ fn next_block_behind(
     // end as they take. A block whose tone reaches back no further than a header's last 1 bits
     // and the pause behind them, which the sync loop takes for pilot too, is the next block.
     let bits = b.sync.map_or(b.end.saturating_sub(16 * b.data.len()), |(first, _)| first);
-    match search(pulses, from, b.end, expected, scheme, cancel, look_behind) {
+    match search(pulses, from, b.end, usize::MAX, expected, scheme, cancel, look_behind) {
         // The pilot's own block: locked right behind the bits, its tone reaching back over them.
         Some(c)
             if c.lock <= b.end + 3
@@ -621,11 +671,13 @@ fn raw_proof(b: &RawBlock, expected: Option<usize>) -> Proof {
 }
 
 /// The search of [`next_block_behind`] from pulse `start`, a block's tone reaching back no
-/// further than `from`.
+/// further than `from`, and no leader looked for from past `until`.
+#[allow(clippy::too_many_arguments)]
 fn search(
     pulses: &[Pulse],
     from: usize,
     start: usize,
+    until: usize,
     expected: Option<usize>,
     scheme: &Scheme,
     cancel: &AtomicBool,
@@ -633,7 +685,7 @@ fn search(
 ) -> Option<RawBlock> {
     let mut start = start;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || start > until {
             return None;
         }
         match lock(pulses, start, expected, scheme) {
@@ -646,7 +698,7 @@ fn search(
             }
             Err(Lost::Leader(i, pairs)) => {
                 if pairs >= SHORT_LEADER_PAIRS {
-                    let found = sync_behind(pulses, start + 2, pairs, expected, scheme)
+                    let found = sync_behind(pulses, start + 2, pairs, expected, true, scheme)
                         .ok()
                         .and_then(|locked| block_from(pulses, from, locked, expected, scheme));
                     let proof = |b: &RawBlock| raw_proof(b, expected);
@@ -655,8 +707,10 @@ fn search(
                     // as the ROM would read it behind the header, at the length it asks for.
                     let answered = |b: &RawBlock| {
                         let asks = proof::asks(&b.data).filter(|_| look_behind && b.used_bits == 8);
-                        asks.and_then(|n| next_block_behind(pulses, b.end, Some(n), scheme, cancel, false))
-                            .is_some_and(|next| proof::between(None, &b.data, Some(&next.data)) >= enough)
+                        asks.and_then(|n| {
+                            next_block_behind(pulses, b.end, usize::MAX, Some(n), scheme, cancel, false)
+                        })
+                        .is_some_and(|next| proof::between(None, &b.data, Some(&next.data)) >= enough)
                     };
                     // A saver that writes no ROM blocks gives a reader nothing to ask of the bytes:
                     // its loader was put in force by a signature in front, and the block stands as
@@ -900,29 +954,40 @@ fn lock(pulses: &[Pulse], start: usize, expected: Option<usize>, scheme: &Scheme
             return Err(Lost::Leader(i + 1, n));
         }
     }
-    sync_behind(pulses, first_checked, scheme.leader_pairs, expected, scheme)
+    sync_behind(pulses, first_checked, scheme.leader_pairs, expected, false, scheme)
 }
 
 /// The sync behind the `pairs` leader pairs from `first_checked`, as the ROM finds it or as a
 /// merged sync left it ([`merged`]), read at the speed the pairs measure.
+///
+/// Behind a `short` leader, one that broke short of the scheme's pairs ([`SHORT_LEADER_PAIRS`]),
+/// the sync loop reads no further than a whole pilot, as many half-waves as the saver writes in a
+/// pilot ([`Scheme::pilot_halves`], a header's where the scheme writes ROM headers), and past them
+/// stops as at a timeout. Such a leader is a pilot cut short in front of its sync, by a recording
+/// that starts inside it or a dropout that breaks it, so its sync stands where the leader broke,
+/// or behind more of the same pilot where a glitch or flutter broke it.
 fn sync_behind(
     pulses: &[Pulse],
     first_checked: usize,
     pairs: usize,
     expected: Option<usize>,
+    short: bool,
     scheme: &Scheme,
 ) -> Result<Locked, Lost> {
     let behind = first_checked + 2 * pairs;
     let sum: f64 = pulses[first_checked..behind].iter().map(|p| p.tstates).sum();
     let pilot_half = sum / (2 * pairs) as f64;
-    // A pulse short enough for a first sync pulse with the pilot running on behind it is a glitch
-    // inside the pilot, a click that split a half-wave: no block begins there ([`pilot_runs_on`]),
-    // so the sync loop goes on from the pulse behind it. The ROM takes it for its sync and reads
-    // the pilot as 1 bits; it loads the block only from a leader whose pairs all lie behind the
-    // glitch.
+    let whole_pilot = if scheme.headers { RomTimings::PILOT_HEADER } else { scheme.pilot_halves };
+    // A leader that breaks in a block's data, on a run of 1 bits as long as the short leader's
+    // floor, would otherwise walk to the recording's end once for every such run, and the search
+    // starts again at each break.
+    let until = short.then(|| behind + usize::from(whole_pilot));
     let mut from = behind;
+    // A pulse short enough for a first sync pulse with the pilot running on behind it is a glitch
+    // inside the pilot, a click that split a half-wave ([`pilot_runs_on`]): no block begins there,
+    // so the sync loop goes on behind it. The ROM loads only from a leader whose pairs lie behind it.
     let stop = loop {
-        match sync_loop(pulses, from, scheme.speed(pilot_half), scheme)? {
+        match sync_loop(pulses, from, scheme.speed(pilot_half), until, scheme)? {
             SyncLoop::Sync { second, bits, .. } | SyncLoop::LongSecond { second, bits, .. }
                 if pilot_runs_on(pulses, bits, pilot_half, false, scheme) =>
             {
@@ -948,7 +1013,16 @@ fn sync_behind(
 
 /// The sync loop from pulse `i`, behind the leader, at the tape's `speed`, by `scheme`'s
 /// constants, each pulse as the ROM measures it ([`rom_pulse`]).
-fn sync_loop(pulses: &[Pulse], mut i: usize, speed: Speed, scheme: &Scheme) -> Result<SyncLoop, Lost> {
+///
+/// Where `until` is set, the loop takes no pulse from there on for pilot and stops there as at a
+/// timeout.
+fn sync_loop(
+    pulses: &[Pulse],
+    mut i: usize,
+    speed: Speed,
+    until: Option<usize>,
+    scheme: &Scheme,
+) -> Result<SyncLoop, Lost> {
     let mut c = scheme.sync_from_leader_c;
     loop {
         let (t, second) = rom_pulse(pulses, i).ok_or(Lost::End)?;
@@ -962,6 +1036,9 @@ fn sync_loop(pulses: &[Pulse], mut i: usize, speed: Speed, scheme: &Scheme) -> R
             return Ok(SyncLoop::Sync { at: i, second, bits });
         }
         if t > scheme.after(c, scheme.sync_timeout_reads) {
+            return Ok(SyncLoop::Timeout(i));
+        }
+        if until.is_some_and(|u| i >= u) {
             return Ok(SyncLoop::Timeout(i));
         }
         c = scheme.sync_c;

@@ -14,14 +14,17 @@
 
 use crate::entry::{ms, rom_reading, Finding, Reading};
 use crate::fallback::{signal, PILOT_PACE, TONE_RUN, TONE_SPREAD};
-use crate::framing::{next_block, read_bits, read_from, Scheme, Speed, ROM};
+use crate::framing::{next_block_by, read_bits, read_from, RawBlock, Scheme, Speed, ROM};
 use crate::loaders::Loader;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tapeti_core::bits::decrypt_bytes;
-use tapeti_core::types::{Block, Body};
+use tapeti_core::types::{Block, Body, RomTimings};
 
 /// The T-states of one read of the EAR bit: the ROM's `LD-SAMPLE` without its BREAK test (`RET
 /// NC`, 5 T), so each of the loops' bounds is a band 54 T wide.
@@ -511,18 +514,35 @@ impl Walk {
 
 /// What the parts read so far, `blocks`, say of the next: the walk a composite part takes
 /// ([`walk_from`]), and the count a clicking part's bursts hold and the marker it compares
-/// ([`count_from`], [`marker_from`]).
+/// ([`count_from`], [`marker_from`]); and the ROM blocks looked for behind parts' bytes so far.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ahead {
     pub walk: Option<Walk>,
     pub count: Option<usize>,
     pub marker: Option<Marker>,
+    pub behind: Behind,
 }
 
-/// [`Ahead`] of `blocks`.
-pub(crate) fn ahead(blocks: &[Block]) -> Ahead {
-    Ahead { walk: walk_from(blocks), count: count_from(blocks), marker: marker_from(blocks) }
+/// [`Ahead`] of `blocks`, with the ROM blocks a decode of the same pulses looked for behind parts'
+/// bytes so far, `behind`.
+pub(crate) fn ahead(blocks: &[Block], behind: &Behind) -> Ahead {
+    Ahead {
+        walk: walk_from(blocks),
+        count: count_from(blocks),
+        marker: marker_from(blocks),
+        behind: behind.clone(),
+    }
 }
+
+/// The ROM's block behind where a part's bytes end, by that pulse, as [`rom_between`] looks for
+/// it, kept over one decode of the same pulses.
+///
+/// A part is looked for from every block in front of it, the ROM's leader included, and read
+/// whole each time, framing by framing; behind a part whose sub-blocks end with no mid-sync, the
+/// search runs from the same pulse every time and reads the same blocks behind the bursts of a
+/// train. What it finds depends on that pulse alone.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Behind(Rc<RefCell<HashMap<usize, Option<RawBlock>>>>);
 
 /// The blocks of the last clicking part of the program `blocks` end in, from its group's start;
 /// `None` past a ROM header, which begins another program.
@@ -1216,6 +1236,7 @@ enum Piece {
 /// block with a mid-sync behind it ([`rom_between`]), the sub-blocks going on behind that. With a
 /// `walk`, each sub-block is read at the length the loader's table gives it ([`chunk_at`]) and
 /// the walk goes on behind it; a ROM block is no sub-block of the table.
+#[allow(clippy::too_many_arguments)]
 fn chain_from(
     pulses: &[Pulse],
     at: usize,
@@ -1224,6 +1245,7 @@ fn chain_from(
     scheme: &Scheme,
     cancel: &AtomicBool,
     walk: &mut Option<Walk>,
+    behind: &Behind,
 ) -> Vec<Piece> {
     let mut out = Vec::new();
     let (mut at, mut chunk) = (at, first);
@@ -1241,7 +1263,7 @@ fn chain_from(
             }
             None => {
                 let Some((before, reading, after, sync, folded)) =
-                    rom_between(pulses, end, pilot_half, cancel)
+                    rom_between(pulses, end, pilot_half, cancel, behind)
                 else {
                     break;
                 };
@@ -1266,19 +1288,25 @@ fn chain_from(
 /// mid-sync's pulses, and whether its first half rose out of the pause.
 ///
 /// A release that loads a block by the ROM between two sub-blocks resumes the sub-blocks at the
-/// next mid-sync; Tapeti reads every pilot by the ROM as well, so the ROM block is read as it
-/// would be anywhere, taken only whole under its checksum, a pause apart from the bytes in front
-/// and from the mid-sync behind. Each pause is a pause as a player leaves it ([`PAUSE_PULSES`]),
-/// the half behind it rising out of it at its level with no edge of its own: the pilot's first,
-/// which is counted out of the pause in front, and the mid-sync's first, taken as written where
-/// the mid-sync reads so.
+/// next mid-sync. The ROM block is read as it would be anywhere.
 fn rom_between(
     pulses: &[Pulse],
     end: usize,
     pilot_half: f64,
     cancel: &AtomicBool,
+    behind: &Behind,
 ) -> Option<(u16, Reading, u16, Range<usize>, bool)> {
-    let b = next_block(pulses, end, None, &ROM, cancel)?;
+    // The ROM's leader is looked for no further than twice `RomTimings::PILOT_HEADER` pulses behind
+    // the pause: a block that locks further on has no tone reaching back into it.
+    let until = end + PAUSE_PULSES + 2 * usize::from(RomTimings::PILOT_HEADER);
+    let b = behind
+        .0
+        .borrow_mut()
+        .entry(end)
+        .or_insert_with(|| next_block_by(pulses, end, until, None, &ROM, cancel))
+        .clone()?;
+    // The block is taken only whole under its checksum, a pause apart from the bytes in front and
+    // from the mid-sync behind. Each pause is a pause as a player leaves it ([`PAUSE_PULSES`]).
     if b.tone > end + PAUSE_PULSES || proof::of(&b.data) == Proof::None || b.used_bits < 8 {
         return None;
     }
@@ -1465,7 +1493,7 @@ pub(crate) fn part(
             false_starts = None;
             let framings = composite.take().expect("a lead-in");
             if let Some(reading) =
-                read_composite(pulses, &framings, from, proven, cancel, ahead.walk.as_ref())
+                read_composite(pulses, &framings, from, proven, cancel, ahead.walk.as_ref(), &ahead.behind)
             {
                 return Some(reading);
             }
@@ -1507,12 +1535,13 @@ fn read_clicking(
         framings.iter().any(|t| !markers_at(pulses, t.end.end, t.pilot_half, scheme, &[m]).is_empty())
     });
     let Choice { train, marker, marker_end, mut pieces, checked, own } =
-        clicking_choice(pulses, &framings, carried, scheme, cancel)?;
+        clicking_choice(pulses, &framings, carried, scheme, cancel, &ahead.behind)?;
     let mut checked = checked;
     // Where the check fails under the one chosen, [`restore_lobe`] reads the part again.
     if !checked {
         if let Some(restored) = restore_lobe(pulses, &pieces, train, |split| {
-            clicking_choice(split, &framings, carried, scheme, cancel)
+            // The split pulses lie at other places from the first split on.
+            clicking_choice(split, &framings, carried, scheme, cancel, &Behind::default())
                 .filter(|c| c.checked && (c.train.end.end, c.marker) == (train.end.end, marker))
                 .map(|c| c.pieces)
         }) {
@@ -1568,6 +1597,7 @@ fn clicking_choice<'t>(
     carried: Option<Marker>,
     scheme: &Scheme,
     cancel: &AtomicBool,
+    behind: &Behind,
 ) -> Option<Choice<'t>> {
     // Each framing and marker that reads: the train, the marker and where its bits end, the
     // pieces behind it, and whether the part's check holds over them, whether the first block's
@@ -1583,7 +1613,11 @@ fn clicking_choice<'t>(
                 // A framing no loader takes proves nothing, whatever its check says.
                 let own = first.checked() && train.even();
                 let whole = first.mid_sync.is_some() && first.used_bits == 8;
-                let pieces = chain_from(pulses, after, first, train.pilot_half, scheme, cancel, &mut None);
+                let pieces =
+                    chain_from(pulses, after, first, train.pilot_half, scheme, cancel, &mut None, behind);
+                // A framing whose last burst holds an odd count ([`Train::even`]) is an end pair framed
+                // a half off or a burst that lost a half; its marker can still read whole, and a check
+                // over bytes a bit off holds about half the time, so its check counts as failing.
                 let checked = part_check(&pieces) && train.even();
                 candidates.push((train, marker, after, pieces, (checked, own, whole)));
             }
@@ -1779,6 +1813,7 @@ fn read_composite(
     proven: bool,
     cancel: &AtomicBool,
     walk: Option<&Walk>,
+    behind: &Behind,
 ) -> Option<Reading> {
     struct Candidate<'a> {
         lead: &'a Lead,
@@ -1800,7 +1835,8 @@ fn read_composite(
             let mut walk = walk.cloned();
             let expect = walk.as_ref().and_then(Walk::expect);
             let Some(first) = chunk_at(pulses, marker_end, lead.pilot_half, scheme, expect) else { continue };
-            let pieces = chain_from(pulses, marker_end, first, lead.pilot_half, scheme, cancel, &mut walk);
+            let pieces =
+                chain_from(pulses, marker_end, first, lead.pilot_half, scheme, cancel, &mut walk, behind);
             let chunks = || {
                 pieces.iter().filter_map(|p| match p {
                     Piece::Bytes { at, chunk, .. } => Some((*at, chunk)),

@@ -1366,6 +1366,7 @@ fn decode_pulses_from(
         Loaders::Recognised => Loader::Rom,
         Loaders::Only(l) => l,
     };
+    let behind = speedlock::Behind::default();
     loop {
         // From where the bits stop: an overrun's 1 bits are as long as pilot, and the next block's
         // pilot must not start among them.
@@ -1375,7 +1376,7 @@ fn decode_pulses_from(
         let mut sub_block = false;
         // What the SpeedLock parts read so far say of the next: the table Block 1 carries, and the
         // count a clicking part's bursts hold.
-        let ahead = speedlock::ahead(&out.blocks);
+        let ahead = speedlock::ahead(&out.blocks, &behind);
         let mut found = loop {
             // What BleepLoad's loader asks of the next sub-block, where it is in force and its walk
             // goes on; else the length a ROM header asked for, if one did.

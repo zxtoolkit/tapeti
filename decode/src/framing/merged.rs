@@ -15,7 +15,7 @@
 //! reading prevails wherever no reading proves more than it or displaces it at the right phase
 //! (`Boundary::half_a_bit_out`), and wherever nothing answers.
 
-use super::{read_bytes, Scheme, Speed, Start, GLITCH_MOST, HALF_CREST};
+use super::{read_bytes, Look, Scheme, Speed, Start, BYTE_PULSES, GLITCH_MOST, HALF_CREST};
 use crate::fallback::TONE_RUN;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
@@ -104,11 +104,28 @@ pub(super) fn bits_start(
         rom_rank: OnceCell::new(),
     };
     let to = anchor.min(pulses.len().saturating_sub(1));
+    // How the last look through the 1s from a pulse of each parity ended ([`super::look_for_pilot`]);
+    // a later pulse of that parity ends it the same way. The sync loop reads on through a block that
+    // is all pilot to it, and every pair of a slow one can read as a 1 bit.
+    let mut looked: [Option<Look>; 2] = [None, None];
     for b in from..=to {
         if b < anchor && boundary.pilot(b) {
             continue;
         }
-        if super::pilot_runs_on(pulses, b + 1, pilot_half, true, scheme) {
+        let at = b + 1;
+        let runs_on = match looked[at % 2] {
+            Some(Look::Found(k)) if at <= k => true,
+            Some(Look::Stopped(k)) if at + BYTE_PULSES <= k => false,
+            _ => match super::look_for_pilot(pulses, at, pilot_half, true, scheme) {
+                Look::Ended(ones) => ones,
+                look => {
+                    let found = matches!(look, Look::Found(_));
+                    looked[at % 2] = Some(look);
+                    found
+                }
+            },
+        };
+        if runs_on {
             continue;
         }
         if let Some(start) = boundary.at(b) {
