@@ -13,3 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tapeti-core = { path = "../core" }
+
+# The round trip's line-up has unit tests of its own.
+[[example]]
+name = "roundtrip"
+test = true
