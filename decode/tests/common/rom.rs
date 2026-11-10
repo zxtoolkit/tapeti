@@ -22,7 +22,7 @@ use tapeti_decode::pulses::Pulse;
 /// [`Loop::POWER_LOAD_FAST`], [`Loop::INJECTALOAD`], [`Loop::EXCELERATOR`], [`Loop::BLEEPLOAD`],
 /// [`Loop::ZETA_BODY`], [`Loop::SOFTLOCK`], [`Loop::SOFTLOCK_ROM_LOCK`], [`Loop::SOFTLOCK_CYCLING`],
 /// [`Loop::BITURBO`] with its other border writes, [`Loop::BITURBO_II`], [`Loop::BITURBO_III`],
-/// [`Loop::DINALOAD`] and [`Loop::EDGE`]).
+/// [`Loop::DINALOAD`], [`Loop::EDGE`] and [`Loop::GB_MAX`]).
 ///
 /// Every delay runs from the read that saw an edge to the first read for the next, and every
 /// decision compares `B`'s count of reads, from a start value, with a constant.
@@ -564,6 +564,34 @@ impl Loop {
         bit: 540.0,
         one: 0xBD,
         flag: false,
+        ..Loop::ROM
+    };
+
+    /// G.B. Max's: `LD-BYTES` copied to `FF4D` by the code in its BASIC loader's REM, read off
+    /// the block. Every instruction is the ROM's but four: the edge routine's delay is `LD A,0Fh`
+    /// where the ROM's is `16h`, 112 T less, and its way out pushes `AF` round `AND B` before the
+    /// ROM's `AND 07h`, 25 T more, so 87 T less behind every edge and 112 T less into a search;
+    /// a bit pair counts from `D2h`, from `D4h` at a byte's first but the flag's (`LD B,D2h`
+    /// behind the sync, `LD B,D4h` at `LD-DEC`), a 1 above `CP E1h`: 16 reads a 1, 46 to the
+    /// wrap. The flag is compared with the caller's `A`, and the parity is acted on by nothing:
+    /// the routine returns through `SA/LD-RET` to code that tests no carry.
+    pub const GB_MAX: Loop = Loop {
+        second: 381.0,
+        start: 290.0,
+        wait: 3_500_127.0,
+        leader_first: 424.0,
+        leader: 458.0,
+        sync_from_leader: 436.0,
+        sync: 430.0,
+        sync2: 418.0,
+        bit_flag: 463.0,
+        bit_first_byte: 570.0,
+        bit_byte: 566.0,
+        bit: 451.0,
+        bit_b: 0xD2,
+        byte_b: 0xD4,
+        one: 0xE1,
+        parity: false,
         ..Loop::ROM
     };
 

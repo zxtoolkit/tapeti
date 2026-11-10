@@ -188,7 +188,6 @@ fn the_signature_is_the_routines_lock_and_its_bit_loops_compare() {
     assert_eq!(By::Edge.schemes(), std::slice::from_ref(&EDGE));
     assert!(By::Edge.checksum());
     assert_eq!(Loaders::all().iter().position(|l| *l == Loaders::Only(By::Edge)), Some(14));
-    assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::Edge)));
 }
 
 // ---- the reader -------------------------------------------------------------------------

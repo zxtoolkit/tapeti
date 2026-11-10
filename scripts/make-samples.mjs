@@ -37,6 +37,8 @@
 //   Tapeti demo (Edge).tzx         an Edge tape: a BASIC loader carrying the routine and its table of two
 //                                  entries, a screen and a game at 550 / 1,100 T behind 250 half-waves,
 //                                  then a block the game loads through the ROM
+//   Tapeti demo (G.B. Max).tzx     a G.B. Max tape: a BASIC loader whose REM carries the routine, a screen
+//                                  and a game at 566 / 1,133 T under flag 0x00, then a block the ROM reads
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -959,6 +961,49 @@ try {
     block(0x20, { pause: 0 }),
   ];
 
+  // ---- a G.B. Max tape --------------------------------------------------------------------
+  //
+  // G.B. Max's plain loader is a BASIC line 0 whose REM holds code: it copies the 0xB2 bytes 0x80 into the
+  // program to FF4D and calls them with LD IX / LD DE / XOR A / SCF for each block. The decoder knows the
+  // routine by its edge routine and its bit loop's compare, so those are here byte for byte, in filler.
+  const GBMAX_COMPARE = [0x3e, 0xe1, 0xb8, 0xcb, 0x15, 0x06, 0xd2];
+  const GBMAX_EDGE = [
+    0x3e, 0x0f, 0x3d, 0x20, 0xfd, 0xa7, 0x04, 0xc8, 0x3e, 0x7f, 0xdb, 0xfe, 0x1f, 0xd0, 0xa9, 0xe6, 0x20,
+    0x28, 0xf3, 0x79, 0x2f, 0x4f, 0xf5, 0xa0, 0xe6, 0x07, 0xf6, 0x08, 0xd3, 0xfe, 0xf1, 0x37, 0xc9,
+  ];
+  const gbmaxRoutine = () => {
+    const code = filler(0xb2, 63);
+    code.set(GBMAX_COMPARE, 0x78);
+    code.set(GBMAX_EDGE, 0x91);
+    return code;
+  };
+  // Line 0's number, length and REM come before the REM's text: 0x80 into the program is 0x7B in.
+  const gbmaxBasic = program([
+    line(0, T.REM, ...filler(0x7b, 64), ...gbmaxRoutine()),
+    line(10, T.RANDOMIZE, T.USR, num(23760)),
+  ]);
+  // Flag 0x00 at 566 / 1,133 T behind the ROM's pilot, both sync pulses at 714 T.
+  const gbmaxBlock = (body, pause) => block(0x11, { pilot: 2165, sync1: 714, sync2: 714, zero: 566, one: 1133, pilotLen: 8100, usedBits: 8, pause, data: romData(0x00, body) });
+  const gbmax = [
+    block(0x32, {
+      entries: [
+        { type: 0x00, text: 'Tapeti demo (G.B. Max)' },
+        { type: 0x01, text: 'Tapeti project' },
+        { type: 0x02, text: 'scripts/make-samples.mjs' },
+        { type: 0x03, text: '2026' },
+        { type: 0x05, text: 'Demonstration' },
+        { type: 0x07, text: "G.B. Max: a BASIC loader whose REM carries the routine, a screen and a game at its speed, then a block the ROM reads" },
+        { type: 0xff, text: 'Synthetic tape in the form the plain G.B. Max releases take. No copyrighted content.' },
+      ],
+    }),
+    headerBlock({ type: 0, typeName: '', name: 'demo', length: gbmaxBasic.length, param1: 0, param2: gbmaxBasic.length }),
+    block(0x10, { pause: 0, data: romData(0xff, gbmaxBasic) }),
+    gbmaxBlock(screen('TAPETI', 2, 6, [6, 6, 2, 2, 6, 6, 0, 0]), 0),
+    gbmaxBlock(filler(0x1000, 65), 1000),
+    block(0x10, { pause: 1000, data: romData(0xff, filler(0x300, 66)) }),
+    block(0x20, { pause: 0 }),
+  ];
+
   // ---- write and verify -----------------------------------------------------
 
   fs.mkdirSync(OUT, { recursive: true });
@@ -987,6 +1032,7 @@ try {
   write('Tapeti demo (Biturbo).tzx', verify('Biturbo', biturbo));
   write('Tapeti demo (Dinaload).tzx', verify('Dinaload', dinaload));
   write('Tapeti demo (Edge).tzx', verify('Edge', edge));
+  write('Tapeti demo (G.B. Max).tzx', verify('G.B. Max', gbmax));
   if (failed) {
     console.error('The generated tapes have consistency problems.');
     process.exitCode = 1;

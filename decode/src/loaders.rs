@@ -66,11 +66,15 @@ pub enum Loader {
     /// Edge, The Edge's loader: two blocks behind a leader of 60 pairs, at the lengths its
     /// routine's table gives, no flag and the parity byte last ([`EDGE`], [`edge`]).
     Edge,
+    /// G.B. Max's loader of the plain kind, as TOSEC tags the tapes that carry it: the ROM's
+    /// `LD-BYTES` copied to `FF4D` with a quicker edge routine and its own bit loop ([`GB_MAX`]),
+    /// not Biturbo's routines.
+    GbMax,
 }
 
 impl Loader {
     /// Every loader, the ROM's first.
-    pub const ALL: [Loader; 14] = [
+    pub const ALL: [Loader; 15] = [
         Loader::Rom,
         Loader::Alkatraz,
         Loader::PaulOwens,
@@ -85,6 +89,7 @@ impl Loader {
         Loader::Biturbo,
         Loader::Dinaload,
         Loader::Edge,
+        Loader::GbMax,
     ];
 
     /// The schemes its blocks are read by: one for most loaders, one for each speed where the
@@ -105,6 +110,7 @@ impl Loader {
             Loader::Biturbo => &BITURBO,
             Loader::Dinaload => std::slice::from_ref(&DINALOAD),
             Loader::Edge => std::slice::from_ref(&EDGE),
+            Loader::GbMax => std::slice::from_ref(&GB_MAX),
         }
     }
 
@@ -131,6 +137,7 @@ impl Loader {
             Loader::Biturbo => "biturbo",
             Loader::Dinaload => "dinaload",
             Loader::Edge => "edge",
+            Loader::GbMax => "gbmax",
         }
     }
 
@@ -156,6 +163,7 @@ impl Loader {
             Loader::Biturbo => "Biturbo",
             Loader::Dinaload => "Dinaload",
             Loader::Edge => "Edge",
+            Loader::GbMax => "G.B. Max",
         }
     }
 
@@ -243,6 +251,13 @@ impl Loader {
                  the length the loader's table asks, read with its loader's windows and ending in the parity byte \
                  the loader checks; behind them the game's own blocks are the ROM's. Recognised by the code its \
                  BASIC loader carries."
+            }
+            Loader::GbMax => {
+                "G.B. Max's turbo blocks of the plain kind, as on Edigamma's tape magazines: 566 / 1,133 T \
+                 behind the ROM's pilot and both sync pulses at 714 T, each a flag, the bytes and the ROM's \
+                 checksum, read with its loader's windows. Recognised by the routine its BASIC loader \
+                 carries, the ROM's own copied with a quicker edge routine; Biturbo's blocks are another \
+                 loader's."
             }
         }
     }
@@ -767,6 +782,46 @@ pub const EDGE: Scheme = Scheme {
     ..ROM
 };
 
+/// G.B. Max's scheme of the plain kind: a copy of the ROM's `LD-BYTES` at `FF4D` whose edge routine
+/// is 87 T quicker behind every edge and whose bit loop counts from `D2h` against `CP E1h`.
+///
+/// The routine (`Loop::GB_MAX` in `tests/common/rom.rs`) is the code the BASIC loader's REM copies
+/// to `FF4D` ([`GB_MAX_EDGE`], [`GB_MAX_COMPARE`]); the second's wait, the leader's 256 pairs and
+/// the sync loop's counters are the ROM's, 59 T a read. Every block is a flag, compared with the
+/// caller's, the bytes and the ROM's checksum, which the routine keeps and acts on nothing by: whole
+/// bytes and nothing behind them. No ROM headers: its blocks start with flag `0x00`.
+pub const GB_MAX: Scheme = Scheme {
+    pilot: 2165.0,
+    sync1: 714.0,
+    sync2: 714.0,
+    zero: 566.0,
+    one: 1133.0,
+    // The edge routine delays by `LD A,0Fh` where the ROM's has `16h` and pushes `AF` round `AND B` on
+    // the way out, 87 T less behind every edge.
+    leader_c: 721.0,
+    leader_first_c: 687.0,
+    // A first sync pulse reads to 961 T.
+    sync_c: 371.0,
+    sync_from_leader_c: 377.0,
+    sync2_c: 418.0,
+    // The threshold lies in the middle of the mid-byte bits' band, 1,599 to 1,658 T, and inside every
+    // position's. A recording stretches the 1 bits up to 1,421 T a half, which the threshold still reads
+    // as 1s.
+    one_above: 1628.0,
+    // A bit pair counts from `D2h`, from `D4h` at a byte's first but the flag's, a 1 above `CP E1h`: a 0
+    // pair reads to 1,596 T and a 1 from 1,658 T, the loop runs out past 3,366 T, and a tape to 1.346 slow.
+    bit_most: 45.0,
+    bit_c: 714.0,
+    bit_c_byte: 711.0,
+    bit_c_first_byte: 715.0,
+    bit_c_flag: 726.0,
+    second_half_most: 1529.0,
+    headers: false,
+    // The saver writes some 8,100 pilot half-waves.
+    pilot_halves: 8200,
+    ..ROM
+};
+
 /// What in a block named the loader in force: one loader may be named more than one way, by the
 /// releases of its BASIC loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,6 +864,9 @@ pub enum Signature {
     Poliload,
     /// The routine Edge's BASIC loader carries: its lock and its bit loop's compare ([`edge::routine`]).
     Edge,
+    /// The routine G.B. Max's BASIC loader carries in its REM: its edge routine and its bit loop's
+    /// compare ([`gb_max_routine`]).
+    GbMax,
 }
 
 impl Signature {
@@ -828,6 +886,7 @@ impl Signature {
             Signature::Biturbo => Loader::Biturbo,
             Signature::Dinaload | Signature::Poliload => Loader::Dinaload,
             Signature::Edge => Loader::Edge,
+            Signature::GbMax => Loader::GbMax,
         }
     }
 
@@ -898,6 +957,35 @@ const SOFTLOCK_CODE: [(usize, &[u8]); 2] = [
 const BITURBO_TEXT: (&[u8], usize, usize) = (b"G.B. MAX", 0x60, 0x122);
 const BITURBO_II_TEXTS: [(usize, &[u8]); 2] = [(0x130, b"BITURBO II"), (0x160, b"BITURBO ")];
 
+/// G.B. Max's edge routine, from its offset `0x91` in the routine to its end.
+///
+/// `LD A,0Fh` and the delay loop, the ROM's sampling loop, and the way out with `PUSH AF; AND B`
+/// round the border's `AND 07h`; no address in it, so the same wherever the routine sits.
+pub const GB_MAX_EDGE: [u8; 33] = [
+    0x3E, 0x0F, 0x3D, 0x20, 0xFD, 0xA7, 0x04, 0xC8, 0x3E, 0x7F, 0xDB, 0xFE, 0x1F, 0xD0, 0xA9, 0xE6, 0x20,
+    0x28, 0xF3, 0x79, 0x2F, 0x4F, 0xF5, 0xA0, 0xE6, 0x07, 0xF6, 0x08, 0xD3, 0xFE, 0xF1, 0x37, 0xC9,
+];
+/// Where [`GB_MAX_EDGE`] lies in the routine.
+pub const GB_MAX_EDGE_AT: usize = 0x91;
+/// The bit loop's compare, `LD A,E1h; CP B; RL L; LD B,D2h`, which tells the routine from any other
+/// copy of the ROM's with the same edge routine.
+pub const GB_MAX_COMPARE: [u8; 7] = [0x3E, 0xE1, 0xB8, 0xCB, 0x15, 0x06, 0xD2];
+/// Where [`GB_MAX_COMPARE`] lies in the routine.
+pub const GB_MAX_COMPARE_AT: usize = 0x78;
+
+/// Where G.B. Max's routine starts in the standard block `data` (flag and checksum included).
+///
+/// [`GB_MAX_EDGE`] anywhere in it, at [`GB_MAX_EDGE_AT`] of the routine, with [`GB_MAX_COMPARE`]
+/// at [`GB_MAX_COMPARE_AT`]. The BASIC loader carries it in a REM, `0x80` bytes into its program,
+/// and copies it to `FF4D`.
+pub fn gb_max_routine(data: &[u8]) -> Option<usize> {
+    data.windows(GB_MAX_EDGE.len())
+        .enumerate()
+        .filter(|(_, w)| *w == GB_MAX_EDGE)
+        .filter_map(|(i, _)| i.checked_sub(GB_MAX_EDGE_AT))
+        .find(|&start| data.get(start + GB_MAX_COMPARE_AT..).is_some_and(|d| d.starts_with(&GB_MAX_COMPARE)))
+}
+
 /// The opening of Alkatraz 2's BASIC loader, whose program block carries no text, flag counted,
 /// either side of the byte that differs from release to release.
 ///
@@ -916,19 +1004,12 @@ const ALKATRAZ_2_OPENING: (&[u8], &[u8]) = (
 
 /// The signature a standard block of `data` (flag and checksum included) carries, if any.
 ///
-/// Most are a text the loader's BASIC program prints, or for the Search Loader a few bytes of its
-/// code, near the program block's start (`TEXTS`); the same text inside a game's code, far into a
-/// long block, names nothing. A block two texts match is named by the first in the table.
-/// Alkatraz 2's loader prints none, and is named by the code its first line opens with
-/// (`ALKATRAZ_2_OPENING`), which nothing else carries; SpeedLock's by two texts a fixed distance
-/// apart, or by two pieces of code (`SPEEDLOCK_TEXTS`, `SPEEDLOCK_7_CODE`); BleepLoad's by two
-/// texts a fixed distance apart in its loader block (`BLEEPLOAD_TEXTS`); Softlock's by a text and
-/// a statement's numbers, each at its own offset (`SOFTLOCK_CODE`); Biturbo's by a text near the
-/// start of a block too long for anything but a part header, or two texts at their offsets
-/// (`BITURBO_TEXT`, `BITURBO_II_TEXTS`); Dinaload's and Poliload's by the code their loader block
-/// carries, which Dinaload's decrypts first ([`dinaload::stream`]); Edge's by the routine its BASIC
-/// loader carries ([`edge::routine`]). Timing cannot name a loader:
-/// SpeedLock 1 and 2 load Alkatraz's bit timings through another loop.
+/// A text the loader's BASIC program prints, or for the Search Loader a few bytes of its code, near the
+/// program block's start (`TEXTS`) names a loader; the same text inside a game's code, far into a long
+/// block, names nothing. A block two texts match is named by the first in the
+/// table. The loaders `TEXTS` does not cover are named by the texts, code and routines the other
+/// constants and the [`Signature`] variants describe. Timing cannot name a loader: SpeedLock 1 and 2
+/// load Alkatraz's bit timings through another loop.
 pub fn recognise(data: &[u8]) -> Option<Signature> {
     let printed = TEXTS.iter().find(|(text, within, _)| {
         let head = &data[..data.len().min(within + text.len())];
@@ -969,6 +1050,9 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     }
     if edge::routine(data).is_some() {
         return Some(Signature::Edge);
+    }
+    if gb_max_routine(data).is_some() {
+        return Some(Signature::GbMax);
     }
     dinaload::stream(data).map(|s| s.signature)
 }
@@ -1014,8 +1098,9 @@ impl Loaders {
                  the game's own blocks behind, Softlock, one stream of sub-blocks as the code its first \
                  block carries loads them, Biturbo, each part's blocks as the calls its header's code \
                  makes, Dinaload, with Poliload, each sub-block at the length its loader block asks behind \
-                 a leader of one pair, and Edge, its blocks at the lengths its routine's table asks behind a \
-                 leader of 60 pairs; and a turbo block no loader names, \
+                 a leader of one pair, Edge, its blocks at the lengths its routine's table asks behind a \
+                 leader of 60 pairs, and G.B. Max's plain loader, named by the routine its BASIC loader \
+                 carries; and a turbo block no loader names, \
                  behind a pilot the ROM locks on, by timings measured from its own pulses. What none of these \
                  reads is kept as raw signal."
                     .into()
