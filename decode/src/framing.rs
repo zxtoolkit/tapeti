@@ -570,14 +570,9 @@ pub fn next_block_by(
 /// [`next_block`], a header behind a short leader asking the next block for its answer where
 /// `look_behind` is set, the search stopping past `until` ([`next_block_by`]).
 ///
-/// A glitch can stand inside a pilot where a sync pair would: a stretch of other signal, such as
-/// a recording's own audio copied in over it, whose first pulses the sync loop takes for a sync.
-/// The leader has locked, the bits behind run out at a pair past the timeout, and the pilot runs
-/// on right behind, as [`pilot_runs_on`] finds behind a single short pulse. Where those bits prove
-/// nothing and a block locks on the pilot behind them and proves itself, the bits were the glitch
-/// and that block is the pilot's: its tone reaches back over them ([`tone_start`]), as over any
-/// break in a pilot. The ROM fails such a reading at its flag or checksum and searches on; it
-/// stands where nothing behind proves itself.
+/// A glitch can stand inside a pilot where a sync pair would: a click, or a stretch of other
+/// signal such as a recording's own audio copied in over it, whose first pulses the sync loop
+/// takes for a sync. The leader has locked there, and the pilot runs on behind the bits.
 fn next_block_behind(
     pulses: &[Pulse],
     from: usize,
@@ -592,26 +587,31 @@ fn next_block_behind(
     let ran_out = pulses
         .get(b.end..b.end + 2)
         .is_some_and(|p| p[0].tstates + p[1].tstates > speed.of(scheme.bit_timeout(8 * b.data.len())));
+    let runs_at = |k: usize| pilot_run_at(pulses, k, b.pilot_half, scheme);
+    // The bits run out at a pair past the timeout or, the pilot's own pairs read as 1 bits behind
+    // a click, stop at the first byte boundary where the pilot runs on clean.
+    let stopped = ran_out || runs_at(b.end) || runs_at(b.end + 1);
+    // Bits that prove nothing, with the pilot running on right behind them, can be the glitch. The
+    // ROM fails such a reading at its flag or checksum and searches on, or reads through the pilot
+    // and fails at the block's end.
     let glitch = scheme.headers
-        && ran_out
+        && stopped
         && raw_proof(&b, expected) < Proof::Checksum
-        && (b.end + 1..=b.end + 3).any(|k| pilot_run_at(pulses, k, b.pilot_half, scheme));
+        && (b.end + 1..=b.end + 3).any(runs_at);
     if !glitch {
         return Some(b);
     }
     // Where the bits begin: at the sync pair the sync loop took, or as many pulses before their
-    // end as they take. A block whose tone reaches back no further than a header's last 1 bits
-    // and the pause behind them, which the sync loop takes for pilot too, is the next block.
+    // end as they take.
     let bits = b.sync.map_or(b.end.saturating_sub(16 * b.data.len()), |(first, _)| first);
+    // A block whose tone starts no earlier than a header's last 1 bits and the pause behind them,
+    // which the sync loop takes for pilot too, is the next block.
     match search(pulses, from, b.end, usize::MAX, expected, scheme, cancel, look_behind) {
-        // The pilot's own block: locked right behind the bits, its tone reaching back over them.
-        Some(c)
-            if c.lock <= b.end + 3
-                && c.tone < bits
-                && (c.short_leader || raw_proof(&c, expected) >= Proof::Checksum) =>
-        {
-            Some(c)
-        }
+        // A block that locks on the pilot behind the bits and proves itself is the pilot's own: the
+        // bits were the glitch, and its tone reaches back over them ([`tone_start`]), whatever
+        // later break in the pilot its leader locked behind.
+        Some(c) if c.tone < bits && (c.short_leader || raw_proof(&c, expected) >= Proof::Checksum) => Some(c),
+        // The reading stands where nothing behind proves itself.
         _ => Some(b),
     }
 }

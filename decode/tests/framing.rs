@@ -1184,6 +1184,33 @@ fn bits_inside_a_pilot_whose_block_locks_right_behind_them_are_a_glitch_in_it() 
 }
 
 #[test]
+fn a_click_in_a_pilot_taken_for_the_sync_is_a_glitch_in_it() {
+    // The sync loop takes the first click for a sync pair; the pilot's pairs behind it read as 1 bits and
+    // the second click as a 0. The bit loop stops at the second byte boundary, where the pilot runs on
+    // clean; at the first the second click spoils the run.
+    let [header, data] = code_pair(b"CLICK     ", 100, 3);
+    let clean = lengths(&of_blocks(&[header.clone(), data.clone()]).unwrap());
+    let mut lens = clean.clone();
+    let at = sync_of(&lens, 0) - 600;
+    lens.splice(at + 22..at + 22, [400, 400]);
+    lens.splice(at..at, [667, 735]);
+    let got = decode(&pulses(&lens));
+    assert_eq!(datas(&got.blocks), datas(&[header.clone(), data.clone()]), "{:?}", got.findings);
+    assert!(!got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
+    // A dropout 400 pairs before the sync, ten half-waves gone into one pulse: the header's leader
+    // locks on the run behind it, not right behind the bytes, and its tone still reaches back over
+    // the dropout, the clicks and the bytes.
+    let mut lens = clean;
+    let at = sync_of(&lens, 0) - 800;
+    lens.splice(at..at + 10, [21680]);
+    lens.splice(at - 1000 + 22..at - 1000 + 22, [400, 400]);
+    lens.splice(at - 1000..at - 1000, [667, 735]);
+    let got = decode(&pulses(&lens));
+    assert_eq!(datas(&got.blocks), datas(&[header, data]), "{:?}", got.findings);
+    assert!(!got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
+}
+
+#[test]
 fn a_reading_out_of_step_is_not_cut_at_its_runs_of_1_bits() {
     // One half-wave more behind the sync, so each bit's second half pairs with the next bit's first:
     // the 0x55 bytes make pairs of 2,565 T, read as 1s, the 0x33 bytes' 1 bits are in step at
