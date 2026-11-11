@@ -14,7 +14,7 @@
 
 use crate::entry::{ms, rom_reading, Finding, Reading};
 use crate::fallback::{signal, PILOT_PACE, TONE_RUN, TONE_SPREAD};
-use crate::framing::{next_block_by, read_bits, read_from, RawBlock, Scheme, Speed, ROM};
+use crate::framing::{next_block_by, read_asked, read_bits, read_from, RawBlock, Scheme, Speed, ROM};
 use crate::loaders::Loader;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
@@ -1227,6 +1227,9 @@ enum Piece {
     /// A block's or sub-block's bytes from pulse `at`, and the pause behind them in milliseconds
     /// where a ROM block follows inside the part.
     Bytes { at: usize, chunk: Chunk, pause: u16 },
+    /// Bytes the saver wrote behind those its loader's code loads ([`first_call`]), from pulse `at`:
+    /// no check covers them, and the loader is looking for the next train while they play.
+    Trailing { at: usize, chunk: Chunk, pause: u16 },
     /// A mid-sync's pulses, its first half folded into the pause in front where `folded`.
     MidSync { pulses: Range<usize>, folded: bool },
     /// A ROM block between two sub-blocks, as the ROM read it, and the pause behind it in
@@ -1613,11 +1616,12 @@ fn clicking_choice<'t>(
         let order = carried.as_ref().map_or_else(|| marker_order(train), std::slice::from_ref);
         for (marker, after) in markers_at(pulses, train.end.end, train.pilot_half, scheme, order) {
             if let Some(first) = chunk_at(pulses, after, train.pilot_half, scheme, None) {
-                // A framing no loader takes proves nothing, whatever its check says.
-                let own = first.checked() && train.even();
                 let whole = first.mid_sync.is_some() && first.used_bits == 8;
-                let pieces =
+                let mut pieces =
                     chain_from(pulses, after, first, train.pilot_half, scheme, cancel, &mut None, behind);
+                first_call(pulses, after, &mut pieces, train.pilot_half, scheme);
+                // A framing no loader takes proves nothing, whatever its check says.
+                let own = matches!(&pieces[0], Piece::Bytes { chunk, .. } if chunk.checked()) && train.even();
                 // A framing whose last burst holds an odd count ([`Train::even`]) is an end pair framed
                 // a half off or a burst that lost a half; its marker can still read whole, and a check
                 // over bytes a bit off holds about half the time, so its check counts as failing.
@@ -1752,6 +1756,10 @@ impl Piece {
                     *k = unsplit(*k, p);
                 }
             }
+            Piece::Trailing { at, chunk, .. } => {
+                *at = unsplit(*at, p);
+                chunk.end = unsplit(chunk.end, p);
+            }
             Piece::MidSync { pulses, .. } => range(pulses),
             Piece::Rom { reading, .. } => {
                 let range = |r: &mut Range<usize>| *r = unsplit(r.start, p)..unsplit(r.end, p);
@@ -1780,6 +1788,77 @@ fn part_check(pieces: &[Piece]) -> bool {
         .flatten()
         .collect();
     check_holds(&whole)
+}
+
+/// The bytes on tape of the first part of a program SpeedLock 1 loads, its check byte included.
+///
+/// The loader's first call is `LD IX,8000h; LD DE,0014h`, into a copy of `LD-BYTES` whose loop
+/// stores a byte and counts `DE` down for each it reads, and takes the byte it reads when `DE`
+/// runs out as the check: 20 bytes and the check byte. Read off releases' loaders, decrypted in
+/// memory, since their BASIC block carries them under an `LD A,R` key, each by its `LD IX`, `LD DE`
+/// and `CALL` list. The calls behind the first are each game's own, and so is the marker, `1Dh` at
+/// 5 bits or `3Ah` at 6.
+pub const FIRST_CALL: usize = 21;
+
+/// The 20 bytes the first call loads ([`FIRST_CALL`]): code of SpeedLock 1's own, the same on every
+/// release, so the block that opens with them is the first call's.
+pub const FIRST_CALL_CODE: [u8; FIRST_CALL - 1] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x2A, 0x5D, 0x5C, 0x7E, 0xCD, 0x7D, 0x00, 0xD0, 0xCD, 0x74, 0x00, 0x18, 0xF7,
+    0xFF, 0xFF, 0xFF,
+];
+
+/// The first block of a clicking part, `pieces` read from pulse `at`, ended where SpeedLock 1's
+/// first call ends it ([`FIRST_CALL`]) where it is that call's block.
+///
+/// It is where the block opens with the call's code ([`FIRST_CALL_CODE`]) and runs on past the
+/// check byte, and the check holds there; the bytes behind are then [`Piece::Trailing`]. Releases
+/// carry bytes the saver wrote behind the part, 7 or 32, which the loader never reads: it is
+/// looking for the next train while they play. Taken into the block they leave its check failing
+/// on bytes no check covers ([`TRAILING_MOST`]), an intact part read as broken. Where the check
+/// does not hold over the 21, the block is left as read, a damaged first part.
+fn first_call(pulses: &[Pulse], at: usize, pieces: &mut Vec<Piece>, pilot_half: f64, scheme: &Scheme) {
+    let Some(Piece::Bytes { chunk, .. }) = pieces.first() else { return };
+    let whole = chunk.whole();
+    // The code is asked for, not only the check: a later part read as the first, where a damaged
+    // one in front stayed raw signal, can open with 21 bytes of `00`, whose check holds.
+    if chunk.mid_sync.is_some()
+        || whole.len() <= FIRST_CALL
+        || whole[..FIRST_CALL - 1] != FIRST_CALL_CODE
+        || !proof::xor_ok(&whole[..FIRST_CALL])
+    {
+        return;
+    }
+    // The pulse the 21 bytes end at, read again as the loader reads them.
+    let head = read_asked(pulses, at, FIRST_CALL, pilot_half, scheme);
+    if head.bytes[..] != whole[..FIRST_CALL] {
+        return;
+    }
+    let Piece::Bytes { chunk, pause, .. } = pieces.remove(0) else { return };
+    let split = 8 * FIRST_CALL as u32;
+    let (asymmetric, asymmetric_behind) = chunk.asymmetric.iter().partition(|(p, _)| *p < head.end);
+    let (near, near_behind): (Vec<u32>, Vec<u32>) = chunk.near.iter().partition(|&&b| b < split);
+    let first = Chunk {
+        data: chunk.data[..FIRST_CALL].to_vec(),
+        used_bits: 8,
+        end: head.end,
+        mid_sync: None,
+        asymmetric,
+        near,
+        drag: chunk.drag,
+        restored: false,
+    };
+    let behind = Chunk {
+        data: chunk.data[FIRST_CALL..].to_vec(),
+        used_bits: chunk.used_bits,
+        end: chunk.end,
+        mid_sync: None,
+        asymmetric: asymmetric_behind,
+        near: near_behind.into_iter().map(|b| b - split).collect(),
+        drag: chunk.drag,
+        restored: false,
+    };
+    pieces.insert(0, Piece::Bytes { at, chunk: first, pause: 0 });
+    pieces.insert(1, Piece::Trailing { at: head.end, chunk: behind, pause });
 }
 
 /// The most whole bytes a block or part holds behind the last of them its loader's check is clean
@@ -1964,6 +2043,21 @@ fn written(
                 }
                 if chunk.drag {
                     findings.push(Finding::Drag { block });
+                }
+                let body = Body::PureData {
+                    zero: scheme.zero as u16,
+                    one: scheme.one as u16,
+                    used_bits: chunk.used_bits,
+                    pause,
+                    data: chunk.data,
+                };
+                blocks.push((body, at..chunk.end));
+                end = chunk.end;
+            }
+            Piece::Trailing { at, chunk, pause } => {
+                findings.push(Finding::ReadBy { block, loader: Loader::SpeedLock, checked: None });
+                if !chunk.near.is_empty() {
+                    findings.push(Finding::NearThreshold { block, bits: chunk.near });
                 }
                 let body = Body::PureData {
                     zero: scheme.zero as u16,

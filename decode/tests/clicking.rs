@@ -20,7 +20,7 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
-use tapeti_decode::loaders::speedlock::{group_name, parse_group_name, Marker, MARKERS};
+use tapeti_decode::loaders::speedlock::{group_name, parse_group_name, Marker, FIRST_CALL_CODE, MARKERS};
 use tapeti_decode::loaders::{recognise, Loader as By, Loaders, Signature};
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -288,6 +288,55 @@ fn bits_behind_the_checked_bytes_are_kept_and_the_check_still_holds() {
             .unwrap_or_else(|e| panic!("{used} bits of {extra:02x}: {e}"));
         assert_eq!(read_by(&got).0, [(8, Some(true))]);
     }
+}
+
+#[test]
+fn the_first_call_ends_the_first_part_and_the_bytes_behind_it_are_no_check_s() {
+    // SpeedLock 1's first call loads 20 bytes of its own code and the check byte; releases carry 7
+    // and 32 bytes more behind them, under a 6-bit and a 5-bit marker, which no check covers.
+    let first = with_parity(&FIRST_CALL_CODE);
+    assert_eq!(first[20], 0x9C);
+    for (m, behind, used) in [(USUAL, 7, 3u8), (MARKERS[0], 32, 2)] {
+        let mut trailing = payload(5, behind);
+        *trailing.last_mut().unwrap() &= 0xFFu8 << (8 - used);
+        let data: Vec<u8> = first.iter().chain(&trailing).copied().collect();
+        assert_ne!(data.iter().fold(0, |x, &d| x ^ d), 0, "the check fails over them all");
+        let game = block(6, 500);
+        let tape = [
+            part(&group_name(1, 1), m, &[(data, used, 1500)]),
+            part(&group_name(1, 2), m, &[(game.clone(), 8, 1000)]),
+        ]
+        .concat();
+        for loaders in [Loaders::Recognised, Loaders::Only(By::SpeedLock)] {
+            let got = decode(&tape, loaders);
+            let want = vec![(first.clone(), 8), (trailing.clone(), used), (game.clone(), 8)];
+            assert_eq!(data_of(&got.blocks), want, "{behind} behind, {loaders:?}: {:?}", got.findings);
+            let checked: Vec<Option<bool>> = read_by(&got).0.into_iter().map(|(_, c)| c).collect();
+            assert_eq!(checked, [Some(true), None, Some(true)], "{:?}", got.findings);
+            assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+            assert_eq!(groups(&got.blocks), [group_name(1, 1), group_name(1, 2)]);
+            // Written as two blocks of data with no pause between, it plays as it did.
+            let back = decode(&got.blocks, loaders);
+            assert_eq!(data_of(&back.blocks), data_of(&got.blocks));
+        }
+    }
+    // A first part whose check byte is damaged is read as one block whose check fails.
+    let mut damaged = first.clone();
+    damaged[20] = 0x88;
+    damaged.extend(payload(5, 7));
+    let tape = part(&group_name(1, 1), USUAL, &[(damaged.clone(), 8, 1500)]);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), [(damaged, 8)]);
+    assert_eq!(read_by(&got).0, [(8, Some(false))]);
+    // A block that opens with 21 bytes whose check holds, 0x00 every one, is no first call: read
+    // whole under its own check.
+    let mut zeros = vec![0x00; 21];
+    zeros.extend(payload(7, 300));
+    let zeros = with_parity(&zeros);
+    let tape = part(&group_name(1, 1), USUAL, &[(zeros.clone(), 8, 1500)]);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), [(zeros, 8)]);
+    assert_eq!(read_by(&got).0, [(8, Some(true))]);
 }
 
 #[test]
