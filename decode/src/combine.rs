@@ -362,20 +362,54 @@ pub enum Source {
 /// [`Proof::Trivial`]), then a block a turbo loader read whole, whose bytes carry no check the
 /// decoder can make ([`proof::standard`]) or whose check fails, then a block by its [`Proof`]
 /// from [`Proof::Checksum`] up, a turbo loader's block whose own check holds among them
-/// ([`checked`]). At one rank, ties go, in order: to the ROM's own sync pair over a
-/// form of it where the two readings differ in most of their bytes ([`Finding::MergedSync`]);
-/// to fewer bits read through halves no saver writes ([`Finding::Asymmetric`]), each where a
-/// lobe was lost and the bits behind it may be one out; to the peak slicer over the fade slicer
-/// ([`Finding::FadeSlicer`]); then to more readings alike. A checksum is blind to one bit wrong in
-/// two bytes and holds by chance over a reading a bit out one time in 256, so two readings that
-/// both check out are told apart only by these, and two readings a loader made are told apart
-/// by nothing else; where they tie on all of them, the reading kept prevails.
+/// ([`checked`]). At one rank the fields below break the tie in the order they are declared, the
+/// first to differ deciding, and where all agree the reading kept prevails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     Silence,
     Unproven,
-    Read { asymmetric: std::cmp::Reverse<usize>, peak: bool, alike: usize },
-    Proven { proof: Proof, rom_sync: bool, asymmetric: std::cmp::Reverse<usize>, peak: bool, alike: usize },
+    /// A turbo loader's block read whole: two readings of it are told apart by the fields alone.
+    Read {
+        /// False for the reading that read every bit the two differ in near the threshold, where
+        /// the other read every one clear of it ([`Finding::NearThreshold`], `clear_in_dispute`).
+        clear: bool,
+        /// Fewer bits read through halves no saver writes ([`Finding::Asymmetric`]), each where a
+        /// lobe was lost and the bits behind it may be one out.
+        asymmetric: std::cmp::Reverse<usize>,
+        /// Read by the peak slicer rather than the fade slicer ([`Finding::FadeSlicer`]).
+        peak: bool,
+        /// How many readings alike.
+        alike: usize,
+    },
+    /// A block by its proof; `clear`, `asymmetric`, `peak` and `alike` are as for `Read`. A checksum
+    /// is blind to one bit wrong in two bytes and holds by chance over a reading a bit out one time
+    /// in 256, so the fields tell apart two readings that both check out.
+    Proven {
+        proof: Proof,
+        /// The ROM's own sync pair, over a form of it where the two readings differ in most of
+        /// their bytes ([`Finding::MergedSync`]).
+        rom_sync: bool,
+        clear: bool,
+        asymmetric: std::cmp::Reverse<usize>,
+        peak: bool,
+        alike: usize,
+    },
+}
+
+impl Rank {
+    /// The rank of a reading that read the bits in dispute near the threshold, the other reading
+    /// having read each clear of it (`clear_in_dispute`).
+    fn near(self) -> Rank {
+        match self {
+            Rank::Read { asymmetric, peak, alike, .. } => {
+                Rank::Read { clear: false, asymmetric, peak, alike }
+            }
+            Rank::Proven { proof, rom_sync, asymmetric, peak, alike, .. } => {
+                Rank::Proven { proof, rom_sync, clear: false, asymmetric, peak, alike }
+            }
+            rank => rank,
+        }
+    }
 }
 
 /// How far apart, in samples, two readings of one boundary may lie: where one decode ends a block
@@ -385,30 +419,10 @@ const POSITION_TOL: f64 = 1000.0;
 /// Merges into `base`, the reading kept, each unit of `donors` that ranks higher on the
 /// `Rank` ladder than what `base` holds at its place.
 ///
-/// A unit is a block, or the blocks of a part a loader read as one, from its group's start to
-/// its end (`unit_at`). A donor's block is ranked against the run of `base`'s blocks it falls
-/// between, within `POSITION_TOL` (or a quarter of its own signal where that is less), ranked
-/// there between `base`'s neighbouring blocks of data ([`proof::between`]); a run that cuts into
-/// a part of `base` is widened to the whole part, which is one unit (`run_at`). What enters: a
-/// block past chance ([`Proof::Verified`] or more) that the checksum tells apart from a read of
-/// the run that proves nothing (`told_apart`); a turbo loader's block over a run that proves
-/// nothing, where its bytes tell it from any read of the run; likewise a block read on behind a
-/// dropout to the length the header asks, over a run holding none that long (`read_on_over_short`);
-/// at the same rank, the same block
-/// read otherwise, where the run is one block of data as long, and a turbo loader's block whose
-/// own check holds over the ROM's reading of its very bytes, which never saw the loader named;
-/// or raw signal where `base` heard silence and read nothing proved, from another channel only,
-/// since a stereo recording can hold a segment, such as a custom loader's data, on one track
-/// alone, while the two lines of one channel read the same samples and are no second hearing.
-/// A donor's part ranks by the best of its blocks of data and enters whole, its framing with
-/// its data; where `base` holds a part over the same segment, the donor's is merged block of
-/// data by block of data instead, each against `base`'s of the same segment, and a sub-block at
-/// whose place `base` holds no block of data enters with the mid-sync in front of it, inside the
-/// group (`Within::Lacked`). Nothing a donor
-/// failed to read enters; donors are asked in order, unit by unit, against `base` as merged so
-/// far, and each block placed is reported ([`Finding::FromChannel`], [`Finding::FromBaseline`],
-/// or [`Finding::BothChannels`] where readings alike decided). SpeedLock's parts are then named
-/// again, as one decode's (`speedlock::name_parts`).
+/// A unit is a block or a part (`unit_at`), ranked against the run of `base`'s blocks at its place
+/// (`run_at`). Nothing a donor failed to read enters. Donors are asked in order, unit by unit,
+/// against `base` as merged so far, and each block placed is reported ([`Finding::FromChannel`],
+/// [`Finding::FromBaseline`], or [`Finding::BothChannels`] where readings alike decided).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     if donors.is_empty() {
         return;
@@ -420,6 +434,9 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
         while j < donor.blocks.len() {
             let unit = unit_at(donor, j);
             j = unit.end;
+            // Where `base` holds a part over the same segment, the donor's is merged block of data by
+            // block of data, a sub-block with no block of data at its place entering inside the group
+            // with the mid-sync in front of it (`Within::Lacked`).
             if unit.len() > 1 && part_at(base, &span_of(donor, &unit)).is_some() {
                 // Block of data by block of data, each against what `base` holds at its place as
                 // merged so far: a block of data of its own, or none, where its chain ended or
@@ -434,6 +451,7 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
                     }
                 }
             } else {
+                // A part ranks by the best of its blocks of data and enters whole, framing and data.
                 merge_unit(base, source, donor, unit, &readings, Within::Whole);
             }
         }
@@ -453,6 +471,7 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
             *pilot = (*pilot).max(heard.unwrap_or(PilotHeard::None));
         }
     }
+    // SpeedLock's parts are named again as one decode's.
     crate::loaders::speedlock::name_parts(&mut base.blocks);
 }
 
@@ -527,6 +546,8 @@ fn merge_unit(
         .filter(|d| !d.is_empty());
     let data: Option<&[u8]> = if part { joined.as_deref() } else { image(&donor.blocks[j]) };
     let raw = !part && matches!(donor.blocks[j].body, Body::Csw { .. } | Body::Direct { .. });
+    // Raw signal enters from another channel only: a stereo recording can hold a segment, such as a
+    // custom loader's data, on one track alone, while one channel's two baselines read the same samples.
     if data.is_none() && !(raw && matches!(source, Source::Channel(_))) {
         return;
     }
@@ -544,11 +565,12 @@ fn merge_unit(
     if donor.findings.contains(&Finding::Overrun { block: j }) && !before.is_some_and(taken) {
         return;
     }
-    let there = match data {
+    let mut there = match data {
         None => Rank::Unproven,
         Some(_) if part => part_rank(donor, &unit, readings),
         Some(_) if read(&donor.blocks[j]).is_some() => turbo_rank(donor, j, readings),
         Some(d) => {
+            // Ranked there between `base`'s neighbouring blocks of data.
             let front = base.blocks[..run.start].iter().rev().find_map(standard);
             let behind = base.blocks[run.end..].iter().find_map(standard);
             let proof = donor.proof_of(j, proof::between(front, d, behind));
@@ -583,16 +605,25 @@ fn merge_unit(
             *rom_sync = matches!(there, Rank::Proven { rom_sync: true, .. });
         }
     }
+    // The bits the two readings differ in are judged first, by which read them clear of the threshold.
+    if let (false, Some(d), Some(b)) = (part, data, single) {
+        match clear_in_dispute(base, run.start, b, donor, j, d) {
+            Some(true) => here = here.near(),
+            Some(false) => there = there.near(),
+            None => {}
+        }
+    }
     // A part is never the same block read otherwise: at one rank the part `base` holds stands.
     let (tie, by_votes) = match (here, there) {
         _ if part => (false, false),
         (
-            Rank::Proven { proof: a, rom_sync: s, asymmetric: u, peak: o, .. },
-            Rank::Proven { proof: b, rom_sync: t, asymmetric: v, peak: p, .. },
-        ) if a == b => (true, s == t && u == v && o == p),
-        (Rank::Read { asymmetric: u, peak: o, .. }, Rank::Read { asymmetric: v, peak: p, .. }) => {
-            (true, u == v && o == p)
-        }
+            Rank::Proven { proof: a, rom_sync: s, clear: m, asymmetric: u, peak: o, .. },
+            Rank::Proven { proof: b, rom_sync: t, clear: n, asymmetric: v, peak: p, .. },
+        ) if a == b => (true, s == t && m == n && u == v && o == p),
+        (
+            Rank::Read { clear: m, asymmetric: u, peak: o, .. },
+            Rank::Read { clear: n, asymmetric: v, peak: p, .. },
+        ) => (true, m == n && u == v && o == p),
         _ => (false, false),
     };
     // The very bytes read by the loader in force and by the ROM are the loader's: the ROM also reads
@@ -790,6 +821,7 @@ fn merge_unit(
                 | Finding::StrayZero { .. }
                 | Finding::PartialFinalByte { .. }
                 | Finding::Asymmetric { .. }
+                | Finding::NearThreshold { .. }
                 | Finding::LostLobe { .. }
                 | Finding::Drag { .. }
                 | Finding::Loader { .. }
@@ -1031,6 +1063,7 @@ pub fn join(base: &mut Decoded, readings: &[&Decoded], heard: Option<Heard<'_>>)
                         | Finding::PartialFinalByte { .. }
                         | Finding::Dropout { .. }
                         | Finding::Short { .. }
+                        | Finding::NearThreshold { .. }
                 )
         });
         // It enters as the block of the reading whose end it took, as a block that proves itself
@@ -1291,6 +1324,7 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof, readings: &[&Decoded]) -> Rank {
     Rank::Proven {
         proof,
         rom_sync: !d.findings.contains(&Finding::MergedSync { block: i }),
+        clear: true,
         asymmetric,
         peak,
         alike,
@@ -1301,7 +1335,7 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof, readings: &[&Decoded]) -> Rank {
 /// `Rank` ladder.
 fn read_rank(d: &Decoded, i: usize, readings: &[&Decoded]) -> Rank {
     let (asymmetric, peak, alike) = ties_of(d, i, readings);
-    Rank::Read { asymmetric, peak, alike }
+    Rank::Read { clear: true, asymmetric, peak, alike }
 }
 
 /// Whether block `j` of `donor` read on behind a dropout to the length `front`, the header in
@@ -1366,6 +1400,58 @@ fn ties_of(d: &Decoded, i: usize, readings: &[&Decoded]) -> (std::cmp::Reverse<u
         })
         .count();
     (std::cmp::Reverse(asymmetric), !d.findings.contains(&Finding::FadeSlicer { block: i }), alike)
+}
+
+/// Whether the bits two readings of one block differ in say which is the tape's: block `i` of
+/// `base`, whose bytes are `b`, and block `j` of `donor`, whose are `d`. `Some(true)` for the
+/// donor's, `Some(false)` for `base`'s, `None` where the ladder is left to decide.
+///
+/// A pair within the noise's reach of the threshold may have been carried across it
+/// ([`Finding::NearThreshold`]); the same bit read clear of it by the other reading is the bit the
+/// saver wrote. Two such bits wrong in one bit of two bytes leave the checksum holding, and a
+/// count of pairs elsewhere in the block ([`Finding::Asymmetric`]) says nothing of them. So where
+/// one reading read every bit the two differ in near the threshold and the other read every one
+/// clear of it, the other's is the tape's: the noise at the threshold explains all that parts them.
+fn clear_in_dispute(base: &Decoded, i: usize, b: &[u8], donor: &Decoded, j: usize, d: &[u8]) -> Option<bool> {
+    // The two must be as long and differ.
+    if b.len() != d.len() || b == d {
+        return None;
+    }
+    // `None` where the bytes of either are not one reading's bits (`near_bits`).
+    let (kept, others) = (near_bits(base, i)?, near_bits(donor, j)?);
+    // Whether any of the bits in dispute was read near the threshold, and any clear of it, by
+    // the reading kept and by the other.
+    let (mut kept_read, mut others_read) = ([false; 2], [false; 2]);
+    for (k, x) in b.iter().zip(d).map(|(x, y)| x ^ y).enumerate().filter(|&(_, x)| x != 0) {
+        for bit in (0..8).filter(|bit| x & (0x80 >> bit) != 0) {
+            let at = (8 * k + bit) as u32;
+            kept_read[usize::from(kept.binary_search(&at).is_ok())] = true;
+            others_read[usize::from(others.binary_search(&at).is_ok())] = true;
+        }
+    }
+    match (kept_read, others_read) {
+        ([false, true], [true, false]) => Some(true),
+        ([true, false], [false, true]) => Some(false),
+        // Either read some of the bits near and some clear, or both read one near: a reading through
+        // a scheme whose threshold its bits lie along reads most of them near, right or wrong, and
+        // one a bit out from a lost lobe on reads other pairs than the reading in step, however clear.
+        _ => None,
+    }
+}
+
+/// The bits of block `k` of `r` read near the threshold ([`Finding::NearThreshold`]), none where
+/// it says of none; `None` where its bytes are not one reading's bits, of which nothing is known:
+/// voted byte by byte, joined from two readings, or holding a gap's.
+fn near_bits(r: &Decoded, k: usize) -> Option<&[u32]> {
+    let mut near: Option<&[u32]> = Some(&[]);
+    for f in r.findings.iter().filter(|f| f.block() == Some(k)) {
+        match f {
+            Finding::NearThreshold { bits, .. } => near = near.map(|_| bits.as_slice()),
+            Finding::Voted { .. } | Finding::Joined { .. } | Finding::Dropout { .. } => near = None,
+            _ => {}
+        }
+    }
+    near
 }
 
 /// The run of `base`'s blocks a unit of another reading at `span` is ranked against, and the block

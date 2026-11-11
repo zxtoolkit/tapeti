@@ -510,6 +510,9 @@ pub struct RawBlock {
     /// How many of its bits were read from two half-waves that differ as no saver writes a bit's
     /// ([`Scheme::asymmetric_halves`]).
     pub asymmetric: usize,
+    /// The bits of `data`, counted from the flag's first, whose pair lay within the noise's reach
+    /// of the threshold it was read at (`Bits::one`), in order.
+    pub near: Vec<u32>,
     /// Whether drag slowed the block past the pilot's speed and its bits were read at the
     /// speed of the bits before each ([`SPEED_BITS`]).
     pub drag: bool,
@@ -744,6 +747,7 @@ fn block_from(
         stray_zero,
         mut remainder,
         mut asymmetric,
+        mut near,
         drag,
         pace,
         ..
@@ -753,6 +757,7 @@ fn block_from(
         if let Some(on) = read_on(pulses, &bytes, remainder, end, n, pilot_half, pace, scheme) {
             (bytes, end, short, remainder, lost) = (on.data, on.end, false, None, Some(on.lost));
             asymmetric.extend(on.asymmetric);
+            near.extend(on.near);
         }
     }
     let mut used_bits = 8;
@@ -770,6 +775,8 @@ fn block_from(
     if bytes.is_empty() {
         return None;
     }
+    // Bits past the bytes kept, the boundary's, are none of the block's.
+    near.retain(|&bit| (bit as usize) < 8 * bytes.len());
     let (tone, lock) = tone_start(pulses, from, first_checked, bits.pulse(), pilot_half, bytes[0], scheme);
     // Only a length can stop the ROM short of the bits; the bytes run out where they do
     // otherwise.
@@ -791,14 +798,16 @@ fn block_from(
         sync,
         short_leader: false,
         asymmetric: asymmetric.len(),
+        near,
         drag,
         lost,
     })
 }
 
-/// The bits read behind a gap ([`read_on`]), the pulse after them, and the asymmetric pairs among
-/// them as [`Read::asymmetric`] keeps them.
-type Behind = (Vec<bool>, usize, Vec<(usize, bool)>);
+/// The bits read behind a gap ([`read_on`]), the pulse after them, the asymmetric pairs among
+/// them as [`Read::asymmetric`] keeps them, and those of the block's bits among them read near
+/// the threshold ([`Read::near`]).
+type Behind = (Vec<bool>, usize, Vec<(usize, bool)>, Vec<u32>);
 
 /// A block read on behind a gap ([`read_on`]).
 struct ReadOn {
@@ -810,6 +819,8 @@ struct ReadOn {
     end: usize,
     /// The asymmetric pairs read behind the gap, as [`Read::asymmetric`] keeps them.
     asymmetric: Vec<(usize, bool)>,
+    /// The block's bits behind the gap read near the threshold, as [`Read::near`] keeps them.
+    near: Vec<u32>,
 }
 
 /// The block asked for `asked` bytes whose bits stopped short at a gap, read on behind it: the
@@ -848,6 +859,7 @@ fn read_on(
         let mut bits = Bits::new(pulses, from, pilot_half, scheme);
         // The bits read at the speed the block ended at.
         (bits.window, bits.taken, bits.read) = pace;
+        bits.decided = first;
         let mut out = Vec::new();
         while first + out.len() < total {
             let bit = first + out.len();
@@ -862,7 +874,7 @@ fn read_on(
                 break;
             }
         }
-        (out, bits.at, bits.asymmetric)
+        (out, bits.at, bits.asymmetric, bits.near)
     };
     let mut best: Option<(usize, Behind)> = None;
     let mut gap = 0.0;
@@ -890,14 +902,14 @@ fn read_on(
             best = Some((lost, behind));
         }
     }
-    let (lost, (behind, end, asymmetric)) = best?;
+    let (lost, (behind, end, asymmetric, near)) = best?;
     let mut all: Vec<bool> =
         remainder.map(|(byte, n, _)| (0..n).map(|k| byte & (0x80 >> k) != 0).collect()).unwrap_or_default();
     all.extend(std::iter::repeat_n(false, lost));
     all.extend(behind);
     let mut data = bytes.to_vec();
     data.extend(all.chunks(8).map(|c| c.iter().fold(0u8, |b, &one| b << 1 | u8::from(one))));
-    Some(ReadOn { data, lost: before..before + lost, end, asymmetric })
+    Some(ReadOn { data, lost: before..before + lost, end, asymmetric, near })
 }
 
 /// Where a block's bits begin.
@@ -1140,6 +1152,10 @@ struct Bits<'a> {
     reach: f64,
     /// Whether a bit read so far reads otherwise at the speed of the bits before it.
     departs: bool,
+    /// How many bits the threshold has decided so far ([`Bits::one`]), the bits before the first
+    /// read here counted in, and which of them it decided within the noise's `reach` of itself.
+    decided: usize,
+    near: Vec<u32>,
     /// The T-states of every whole pair read so far, and what the saver's timing gives the same
     /// bits: the block's speed as read ([`Bits::bit1_half`]).
     read: [f64; 2],
@@ -1170,6 +1186,8 @@ impl<'a> Bits<'a> {
             opened: false,
             reach: HALF_CREST / 2.0 + WOW_PEAK + grid / speed.of(2.0 * scheme.zero),
             departs: false,
+            decided: 0,
+            near: Vec::new(),
             read: [0.0; 2],
             ended: false,
         }
@@ -1396,10 +1414,21 @@ impl<'a> Bits<'a> {
     }
 
     /// Whether the pair `pair` is a 1 bit, read at the threshold in force ([`Bits::threshold`]).
+    ///
+    /// A pair within the noise's `reach` of that threshold is kept as read near it (`near`): the
+    /// noise that moves a pair so far can have carried it across, and the bit is as likely the
+    /// other. No bit a saver writes lies there, a 0's pair a third under the ROM's threshold and
+    /// a 1's a third over it, so what does was moved by more than the noise: halves a mix of two
+    /// tracks out of step lengthens, an edge the baseline carries late.
     fn one(&mut self, pair: f64) -> bool {
         let at_bits = self.bits_split();
         self.departs |= (pair > self.speed.of(self.scheme.one_above)) != (pair > at_bits);
-        pair > self.threshold()
+        let threshold = self.threshold();
+        if (pair - threshold).abs() <= self.reach * threshold {
+            self.near.push(self.decided as u32);
+        }
+        self.decided += 1;
+        pair > threshold
     }
 
     /// Whether the whole pair `pair` is a 1 bit ([`Bits::one`]), the pair then taken into the
@@ -1475,6 +1504,9 @@ pub(crate) struct Read {
     /// The pairs read whose halves differ as no saver writes a bit's ([`Scheme::asymmetric_halves`]),
     /// each by its longer half's first pulse and whether that half is the pair's first.
     pub(crate) asymmetric: Vec<(usize, bool)>,
+    /// The bits of `bytes` and the remainder, counted from the first, whose pair lay within the
+    /// noise's reach of the threshold it was read at ([`Bits::one`]), in order.
+    pub(crate) near: Vec<u32>,
     /// Whether a bit reads otherwise at the speed of the bits before it ([`Bits::bits_split`]).
     departs: bool,
     /// Whether the bytes were read at the speed of the bits before each pair ([`read_bytes`]).
@@ -1628,6 +1660,7 @@ fn read_gated(
             stray_zero: false,
             remainder: None,
             asymmetric: Vec::new(),
+            near: Vec::new(),
             departs: false,
             drag: false,
             pace: ([0.0; SPEED_BITS], 0, [0.0; 2]),
@@ -1678,6 +1711,8 @@ fn read_gated(
     // read of it, the speed window above all (`pace`, which [`bits_end`] reads on from), is
     // put back as the 19 bytes left it.
     let (mut stray_zero, mut asymmetric) = (false, bits.asymmetric.clone());
+    // The bits read near the threshold are the block's own: the probe's byte is none of it.
+    let near = std::mem::take(&mut bits.near);
     if gate == Some(HEADER_LEN) && proof::asks(&bytes).is_some() {
         let kept = (bits.window, bits.taken, bits.read, bits.departs, bits.at, bits.ended);
         let mut extra = 0u8;
@@ -1707,6 +1742,7 @@ fn read_gated(
         stray_zero,
         remainder,
         asymmetric,
+        near,
         departs: bits.departs,
         drag: false,
         pace: (bits.window, bits.taken, bits.read),

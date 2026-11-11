@@ -486,6 +486,71 @@ fn at_one_rank_a_block_read_through_fewer_asymmetric_halves_outranks_the_other()
     assert_eq!(datas(&got.blocks), datas(&a));
 }
 
+#[test]
+fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_threshold() {
+    // Bit 4 of two bytes read 1 for 0, each from a pair a few T over the threshold: the two cancel in the
+    // checksum, and both readings answer the header. A pair of asymmetric halves elsewhere in the
+    // reading clear of the threshold would rank it under the other.
+    let a = program("A", &(0..112u8).collect::<Vec<u8>>());
+    let wrong = flipped(&a, 1, &[5, 40], 0x10);
+    let (first, second) = (8 * 5 + 3, 8 * 40 + 3);
+    let read = |blocks: &[Block], near: &[u32], asymmetric: usize| {
+        let mut d = laid(blocks.to_vec(), 0.0);
+        if !near.is_empty() {
+            d.findings.push(Finding::NearThreshold { block: 1, bits: near.to_vec() });
+        }
+        if asymmetric > 0 {
+            d.findings.push(Finding::Asymmetric { block: 1, bits: asymmetric });
+        }
+        d
+    };
+    let left = Source::Channel(Channel::Left);
+    let got = combined(&read(&wrong, &[first, second], 0), &[(left, &read(&a, &[], 1))]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+    assert_eq!(
+        got.findings,
+        [
+            Finding::Asymmetric { block: 1, bits: 1 },
+            Finding::FromChannel { block: 1, channel: Channel::Left }
+        ]
+    );
+    let got = combined(&read(&a, &[], 1), &[(left, &read(&wrong, &[first, second], 0))]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+    assert_eq!(got.findings, [Finding::Asymmetric { block: 1, bits: 1 }]);
+    // Bits either read near the threshold elsewhere in the block say nothing of the two in
+    // dispute; the block that enters brings its own.
+    let got = combined(&read(&wrong, &[7, first, second], 0), &[(left, &read(&a, &[7, 99, 500], 1))]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+    assert!(got.findings.contains(&Finding::NearThreshold { block: 1, bits: vec![7, 99, 500] }));
+    assert_eq!(got.findings.len(), 3, "{:?}", got.findings);
+    // Where the one read one of the two clear too, as the other did, the threshold explains only
+    // half of what parts them: the pairs of asymmetric halves decide, as they do where neither
+    // read any bit near.
+    let got = combined(&read(&wrong, &[first], 0), &[(left, &read(&a, &[], 1))]);
+    assert_eq!(datas(&got.blocks), datas(&wrong));
+    let got = combined(&read(&wrong, &[first], 1), &[(left, &read(&a, &[], 0))]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+    // Both read the two near it, or the other one of them: a reading that reads bits near the
+    // threshold right and left is no judge of the two.
+    let near = [first, second];
+    for others in [&near[..], &near[..1]] {
+        let got = combined(&read(&wrong, &near, 0), &[(left, &read(&a, others, 1))]);
+        assert_eq!(datas(&got.blocks), datas(&wrong));
+    }
+    // One near it at each: likewise.
+    let got = combined(&read(&wrong, &[first], 0), &[(left, &read(&a, &[second], 1))]);
+    assert_eq!(datas(&got.blocks), datas(&wrong));
+    // A block voted byte by byte is no one reading's bits, and none of them is known to be clear.
+    let mut voted = read(&a, &[], 1);
+    voted.findings.push(Finding::Voted { block: 1, readings: 3 });
+    let got = combined(&read(&wrong, &near, 0), &[(left, &voted)]);
+    assert_eq!(datas(&got.blocks), datas(&wrong));
+    // Two readings alike that read the bits near the threshold do not outvote the one clear of it.
+    let other = read(&wrong, &near, 0);
+    let got = combined(&read(&a, &[], 0), &[(left, &other), (Source::Channel(Channel::Right), &other)]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+}
+
 /// A turbo block at about twice the ROM's speed: signal shaped like a block that the ROM's
 /// windows do not read, which a decode keeps as raw signal.
 fn turbo() -> Block {
@@ -1639,4 +1704,74 @@ fn a_block_read_on_behind_a_dropout_enters_over_a_reading_that_stopped_at_it() {
     let mut failed_said = failed.clone();
     failed_said.findings = vec![Finding::BadChecksum { block: 1 }];
     assert_eq!(combined(&failed_said, &[(left, &gapped)]), failed_said);
+}
+
+// ---- two bits read across the threshold on one channel -----------------------------------
+
+/// A data block of `data` as the ROM's saver writes it, in pulses, each bit's two half-waves the
+/// saver's but for the bits in `written`, and a second's pause.
+fn in_pulses(data: &[u8], written: &[(usize, [u16; 2])]) -> Vec<Block> {
+    let halves: Vec<u16> = bits_of(data)
+        .iter()
+        .enumerate()
+        .flat_map(|(n, &one)| {
+            let saved = if one { 1710 } else { 855 };
+            written.iter().find(|(bit, _)| *bit == n).map_or([saved; 2], |(_, halves)| *halves)
+        })
+        .collect();
+    let mut blocks = vec![
+        Block::new(Body::PureTone { pulse_len: 2168, count: 3223 }),
+        Block::new(Body::PulseSeq { pulses: vec![667, 735] }),
+    ];
+    blocks.extend(halves.chunks(254).map(|c| Block::new(Body::PulseSeq { pulses: c.to_vec() })));
+    blocks.push(Block::new(Body::Pause { pause: 1000 }));
+    blocks
+}
+
+#[test]
+fn two_bits_one_channel_reads_across_the_threshold_are_read_from_the_channel_clear_of_it() {
+    let tape = program("A", &(0..40u32).map(|k| (k * 7 + 3) as u8).collect::<Vec<u8>>());
+    let Body::Standard { data, .. } = &tape[1].body else { unreachable!() };
+    let (first, second, lopsided) = (8 * 7 + 3, 8 * 30 + 3, 8 * 19);
+    let bits = bits_of(data);
+    assert!(!bits[first] && !bits[second] && bits[lopsided]);
+    // On the left a 0 lasts 140 T over the threshold, and the eight bits behind each run short by as much
+    // so that the tracks stay in step: read as 1s, the two cancel in the checksum.
+    let mut long = Vec::new();
+    for at in [first, second] {
+        long.push((at, [1325; 2]));
+        // 940 T less over the sixteen halves behind.
+        for k in 1..=8 {
+            let saved = if bits[at + k] { 1710 } else { 855 };
+            long.push((at + k, if k <= 6 { [saved - 59; 2] } else { [saved - 58; 2] }));
+        }
+    }
+    let header = vec![tape[0].clone()];
+    let left = render(&[header.clone(), in_pulses(data, &long)].concat());
+    // On the right the same bits are the saver's; a 1 elsewhere has halves no saver writes.
+    let right = render(&[header, in_pulses(data, &[(lopsided, [2500, 920])])].concat());
+    assert_eq!(left.len(), right.len());
+    // Inverted, so the mix cancels.
+    let inverted: Vec<f32> = right.iter().map(|v| -v).collect();
+    let wav = stereo_wav(&left, &inverted);
+
+    let wrong = flipped(&tape, 1, &[7, 30], 0x10);
+    let alone = decode(&wav, Channels::Only(Channel::Left));
+    assert_eq!(datas(&alone.blocks), datas(&wrong), "{:?}", alone.findings);
+    let near = Finding::NearThreshold { block: 1, bits: vec![first as u32, second as u32] };
+    assert!(alone.findings.contains(&near), "{:?}", alone.findings);
+    assert!(!alone.findings.iter().any(|f| matches!(f, Finding::Asymmetric { .. })), "{:?}", alone.findings);
+    let alone = decode(&wav, Channels::Only(Channel::Right));
+    assert_eq!(datas(&alone.blocks), datas(&tape), "{:?}", alone.findings);
+    assert!(alone.findings.contains(&Finding::Asymmetric { block: 1, bits: 1 }), "{:?}", alone.findings);
+    assert!(
+        !alone.findings.iter().any(|f| matches!(f, Finding::NearThreshold { .. })),
+        "{:?}",
+        alone.findings
+    );
+    assert!(datas(&decode(&wav, Channels::Only(Channel::Mix)).blocks).is_empty());
+
+    let got = decode(&wav, Channels::Best);
+    assert_eq!(datas(&got.blocks), datas(&tape), "{:?}", got.findings);
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
 }

@@ -362,6 +362,14 @@ pub enum Finding {
     /// ROM reads them. A reading of the block through fewer ranks above it
     /// ([`crate::combine::merge`]).
     Asymmetric { block: usize, bits: usize },
+    /// `bits` of the block, counted from its first byte's top bit, were read from a pair within
+    /// the noise's reach of the threshold between a 0 and a 1 (`Bits::one` in
+    /// [`crate::framing`]), where no bit a saver writes lies: read as the pair falls, each as
+    /// likely the other bit. Two of them wrong in one bit of two bytes leave the checksum
+    /// holding. Where two readings of the block that prove as much differ only in bits one of
+    /// them read so near and the other clear, the other's is the tape's
+    /// ([`crate::combine::merge`]).
+    NearThreshold { block: usize, bits: Vec<u32> },
     /// A lobe the signal lost had merged a whole bit into a half-wave beside it, so the block read
     /// a bit short and its check failed; that half-wave was read split into the three it held, and
     /// the check holds ([`crate::loaders::speedlock`]).
@@ -394,15 +402,11 @@ pub enum Finding {
     Measured { block: usize, matches: Option<Loader> },
 }
 
-impl Finding {
-    /// The block it is about; `None` for the recording as a whole.
-    pub fn block(&self) -> Option<usize> {
-        self.clone().block_mut().copied()
-    }
-
-    /// The block it is about, to move it along when blocks go in or out before it.
-    pub(crate) fn block_mut(&mut self) -> Option<&mut usize> {
-        match self {
+/// The `block` field of a [`Finding`] behind a shared or a mutable reference, as a reference of
+/// the same kind; `None` for one about the recording as a whole.
+macro_rules! block_of {
+    ($finding:expr) => {
+        match $finding {
             Finding::BadChecksum { block }
             | Finding::Short { block, .. }
             | Finding::RawSignal { block }
@@ -420,6 +424,7 @@ impl Finding {
             | Finding::Voted { block, .. }
             | Finding::Joined { block }
             | Finding::Asymmetric { block, .. }
+            | Finding::NearThreshold { block, .. }
             | Finding::LostLobe { block }
             | Finding::Drag { block }
             | Finding::BandPass { block }
@@ -434,6 +439,18 @@ impl Finding {
             | Finding::TrackedBaseline
             | Finding::BandPassOnly => None,
         }
+    };
+}
+
+impl Finding {
+    /// The block it is about; `None` for the recording as a whole.
+    pub fn block(&self) -> Option<usize> {
+        block_of!(self).copied()
+    }
+
+    /// The block it is about, to move it along when blocks go in or out before it.
+    pub(crate) fn block_mut(&mut self) -> Option<&mut usize> {
+        block_of!(self)
     }
 
     /// Whether it says something of the tape is missing or wrong, rather than how it was read.
@@ -461,6 +478,7 @@ impl Finding {
             | Finding::Voted { .. }
             | Finding::Joined { .. }
             | Finding::Asymmetric { .. }
+            | Finding::NearThreshold { .. }
             | Finding::LostLobe { .. }
             | Finding::Drag { .. }
             | Finding::BandPass { .. }
@@ -599,6 +617,11 @@ impl Finding {
             Finding::Asymmetric { bits, .. } => format!(
                 "{bits} of its bits {} read from two half-waves no saver writes as a bit, which differ too far or sum to more than any bit: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
                 if bits == 1 { "is" } else { "are" }
+            ),
+            Finding::NearThreshold { ref bits, .. } => format!(
+                "{} of its bits {} read from a pair of half-waves close to the length that parts a 0 from a 1, where no saved bit lies: each is read as it falls, and may be the other bit.",
+                bits.len(),
+                if bits.len() == 1 { "is" } else { "are" }
             ),
             Finding::LostLobe { .. } => {
                 "The signal lost a lobe here, which merged a whole bit into the half-wave beside it; that half-wave is read as the three it held, and the loader's check holds.".into()
@@ -1735,6 +1758,9 @@ fn how_read(b: &RawBlock) -> Vec<Finding> {
     }
     if b.asymmetric > 0 {
         findings.push(Finding::Asymmetric { block: 0, bits: b.asymmetric });
+    }
+    if !b.near.is_empty() {
+        findings.push(Finding::NearThreshold { block: 0, bits: b.near.clone() });
     }
     if b.drag {
         findings.push(Finding::Drag { block: 0 });

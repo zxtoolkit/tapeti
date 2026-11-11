@@ -1113,6 +1113,8 @@ struct Chunk {
     /// The pairs of its bits read through asymmetric halves ([`Finding::Asymmetric`]), each by its
     /// longer half's first pulse and whether that half is the pair's first.
     asymmetric: Vec<(usize, bool)>,
+    /// Its bits read near the threshold ([`Finding::NearThreshold`]).
+    near: Vec<u32>,
     /// Whether it was read at the speed of its own bits ([`Finding::Drag`]).
     drag: bool,
     /// Whether a half-wave of it was read split where a lobe was lost ([`Finding::LostLobe`]).
@@ -1214,6 +1216,7 @@ fn chunk_at(
         end,
         mid_sync,
         asymmetric: read.asymmetric,
+        near: read.near,
         drag: read.drag,
         restored: false,
     })
@@ -1952,6 +1955,9 @@ fn written(
                 }
                 if !chunk.asymmetric.is_empty() {
                     findings.push(Finding::Asymmetric { block, bits: chunk.asymmetric.len() });
+                }
+                if !chunk.near.is_empty() {
+                    findings.push(Finding::NearThreshold { block, bits: chunk.near });
                 }
                 if chunk.restored {
                     findings.push(Finding::LostLobe { block });
