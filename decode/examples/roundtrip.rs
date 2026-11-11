@@ -18,7 +18,10 @@
 //! plays straight on and a pulse sequence on the other side that play the same half-waves, each
 //! within one sample period of the rendering, are one signal, lined up first and taken out of the
 //! streams: files write a loader's marker or mid-sync as bits or as pulses, and neither carries
-//! the stream's bytes. A decode that reads a stream whole and a few bits more where a pause
+//! the stream's bytes. Nor do files agree where a marker written as pulses ends and the bytes
+//! begin: a stream whose bits do not line up as they are is tried behind the last bits of the
+//! pulse sequence that plays straight into it, pairs of two halves of its 0 or its 1, on either
+//! side. A decode that reads a stream whole and a few bits more where a pause
 //! follows has read the pause's closing half-wave: a note, not a difference.
 //!
 //! Every line of the report is one of:
@@ -109,7 +112,8 @@ fn run() -> Result<bool, String> {
     for w in &tape.warnings {
         println!("tape warning: {w}");
     }
-    let carrying = streams(&tape.blocks, &[]);
+    let tolerance = TSTATES_PER_SEC.div_ceil(o.rate);
+    let carrying = streams(&tape.blocks, &[], tolerance);
     println!(
         "tape: {} blocks, {} streams carrying bytes, TZX {}.{}",
         tape.blocks.len(),
@@ -164,7 +168,7 @@ fn run() -> Result<bool, String> {
 
     // A half-wave read off the rendering is measured in whole samples, so the decoder's length and
     // the file's nominal one may lie a sample period apart: 80 T at 44.1 kHz.
-    let differences = report(&tape.blocks, &got, TSTATES_PER_SEC.div_ceil(o.rate));
+    let differences = report(&tape.blocks, &got, tolerance);
     println!(
         "roundtrip: {} ({seconds:.1} s of recording, rendered in {rendered:.2} s, decoded in {decoded:.2} s)",
         match differences {
@@ -177,21 +181,27 @@ fn run() -> Result<bool, String> {
 }
 
 /// A stream of bits on the tape: the block at `first` and the pure data blocks up to `last`
-/// that play straight on behind it, their bits joined.
+/// that play straight on behind it, their bits joined, and `lead`, the bits the pulse sequence in
+/// front of a pure data block's stream ends in ([`bits_behind`]).
 struct Stream {
     first: usize,
     last: usize,
     bits: Vec<bool>,
+    lead: Vec<bool>,
 }
 
 /// The tape's streams ([`Stream`]): each block that carries bytes, with every pure data block
 /// behind it that follows with no pause, nothing that plays coming between, at the same bit
 /// timings: a flag at another speed in front of its bytes, as ZetaLoad's, is a block of its own
 /// to the loader and to the decoder. The blocks in `signal` (sorted) play as one signal with a
-/// block on the other side ([`signal_pairs`]) and carry none of a stream's bytes.
-fn streams(tape: &[Block], signal: &[usize]) -> Vec<Stream> {
+/// block on the other side ([`signal_pairs`]) and carry none of a stream's bytes. A pure data
+/// block that opens a stream straight behind a pulse sequence has the bits that sequence's last
+/// pairs play at its timings for its `lead` ([`bits_behind`]), a half within `tolerance` T-states.
+fn streams(tape: &[Block], signal: &[usize], tolerance: u32) -> Vec<Stream> {
     let mut out: Vec<Stream> = Vec::new();
     let mut open = false;
+    // The pulse sequence that played last, while nothing else has played since.
+    let mut pulses: Option<&[u16]> = None;
     let timings = |b: &Block| match &b.body {
         Body::Turbo { zero, one, .. } | Body::PureData { zero, one, .. } => Some((*zero, *one)),
         _ => None,
@@ -200,11 +210,21 @@ fn streams(tape: &[Block], signal: &[usize]) -> Vec<Stream> {
         let as_signal = signal.binary_search(&i).is_ok();
         let Some(bits) = bits_of(b).filter(|_| !as_signal) else {
             // A tone, a pulse sequence or a signal plays; groups, texts and the like do not.
-            open &= !as_signal
-                && !matches!(
+            let plays = as_signal
+                || matches!(
                     b.body,
                     Body::PureTone { .. } | Body::PulseSeq { .. } | Body::Pause { .. } | Body::Csw { .. }
                 );
+            open &= !plays;
+            if plays {
+                // Paired as a signal or not: a lead is only tried where the bits do not line up,
+                // and the pairing goes by half-waves alone, so it may take one part's marker
+                // for another's.
+                pulses = match &b.body {
+                    Body::PulseSeq { pulses } => Some(pulses),
+                    _ => None,
+                };
+            }
             continue;
         };
         match out.last_mut() {
@@ -216,11 +236,34 @@ fn streams(tape: &[Block], signal: &[usize]) -> Vec<Stream> {
                 s.bits.extend(bits);
                 s.last = i;
             }
-            _ => out.push(Stream { first: i, last: i, bits }),
+            _ => {
+                let lead = match (pulses, &b.body) {
+                    (Some(p), Body::PureData { zero, one, .. }) => bits_behind(p, *zero, *one, tolerance),
+                    _ => Vec::new(),
+                };
+                out.push(Stream { first: i, last: i, bits, lead });
+            }
         }
+        pulses = None;
         open = pause_of(b) == Some(0);
     }
     out
+}
+
+/// The bits the last pairs of `pulses` play at a pure data block's `zero` and `one`: each pair two
+/// halves within `tolerance` T-states of one of them, back from the end to the first that is not.
+fn bits_behind(pulses: &[u16], zero: u16, one: u16, tolerance: u32) -> Vec<bool> {
+    let near = |p: u16, t: u16| u32::from(p.abs_diff(t)) <= tolerance;
+    let mut bits = Vec::new();
+    for pair in pulses.rchunks_exact(2) {
+        match (pair[0], pair[1]) {
+            (a, b) if near(a, zero) && near(b, zero) => bits.push(false),
+            (a, b) if near(a, one) && near(b, one) => bits.push(true),
+            _ => break,
+        }
+    }
+    bits.reverse();
+    bits
 }
 
 /// The bits a block plays, for the blocks that carry bytes: its last byte to `used_bits`.
@@ -418,15 +461,25 @@ fn report(tape: &[Block], got: &Decoded, tolerance: u32) -> usize {
         v.sort_unstable();
         v
     };
-    let carrying = streams(tape, &sorted(|p| p.0));
-    let decoded = streams(&got.blocks, &sorted(|p| p.1));
+    let carrying = streams(tape, &sorted(|p| p.0), tolerance);
+    let decoded = streams(&got.blocks, &sorted(|p| p.1), tolerance);
     let read: Vec<usize> = decoded.iter().map(|s| s.first).collect();
     // The bits a decode reads behind a stream it reads whole, where it does.
+    // The two as they are, or either one behind the last `k` bits of its lead, where the files
+    // end a marker `k` bits apart.
     let behind = |x: usize, y: usize| {
-        let (s, d) = (&carrying[x].bits, &decoded[y].bits);
-        let more = d.len().checked_sub(s.len())?;
-        (d.starts_with(s) && (more == 0 || more <= BEHIND_MOST && pause_behind(tape, carrying[x].last) > 0))
-            .then_some(more)
+        let (s, d) = (&carrying[x], &decoded[y]);
+        let pause = pause_behind(tape, s.last) > 0;
+        let fits = |sk: usize, dk: usize| {
+            let (sl, dl) = (&s.lead[s.lead.len() - sk..], &d.lead[d.lead.len() - dk..]);
+            let (n, m) = (sl.len() + s.bits.len(), dl.len() + d.bits.len());
+            let more = m.checked_sub(n)?;
+            let alike = sl.iter().chain(&s.bits).eq(dl.iter().chain(&d.bits).take(n));
+            (alike && (more == 0 || more <= BEHIND_MOST && pause)).then_some(more)
+        };
+        fits(0, 0)
+            .or_else(|| (1..=d.lead.len()).find_map(|k| fits(0, k)))
+            .or_else(|| (1..=s.lead.len()).find_map(|k| fits(k, 0)))
     };
     // The longest common run of streams read back with their bytes, then the stretches between
     // one pair and the next paired off in order as readings of other bytes.
@@ -578,11 +631,32 @@ mod tests {
             vec![p, pure(714, 1428, 8, 0, &[1, 2, 3]), pulses(&sync), pure(714, 1428, 8, 1000, &[4, 5])];
         let pairs = signal_pairs(&tape, &read, 80);
         assert_eq!(pairs, [(0, 0), (2, 2)]);
-        let joined = streams(&tape, &[]);
+        let joined = streams(&tape, &[], 80);
         assert_eq!(joined.len(), 3, "the marker joins the bytes behind it");
-        let apart = streams(&tape, &[0, 2]);
+        let apart = streams(&tape, &[0, 2], 80);
         assert_eq!(apart.iter().map(|s| (s.first, s.last)).collect::<Vec<_>>(), [(1, 1), (3, 3)]);
         assert_eq!(signal_pairs(&tape, &read, 20), [(2, 2)], "a half-wave past the tolerance");
+    }
+
+    #[test]
+    fn a_pulse_sequences_last_bits_open_the_stream_it_plays_into() {
+        // An end pair and a marker as pulses, then the bytes: one file ends the marker at
+        // `111011` and starts the bytes behind it, the other ends it a bit earlier, at `11101`,
+        // and its bytes start with that `1`. Both play the same stream.
+        let (end, one, zero) = ([3150, 3150], [1130, 1130], [565, 565]);
+        let six: Vec<u16> = [&end[..], &one, &one, &one, &zero, &one, &one].concat();
+        let five: Vec<u16> = [&end[..], &one, &one, &one, &zero, &one].concat();
+        let late = vec![pulses(&six), pure(565, 1130, 7, 1000, &[0xFF, 0xFF, 0xFE])];
+        let early = vec![pulses(&five), pure(565, 1130, 8, 1000, &[0xFF, 0xFF, 0xFF])];
+        let (a, b) = (streams(&late, &[], 80), streams(&early, &[], 80));
+        assert_eq!((a.len(), a[0].first, a[0].lead.len(), b[0].lead.len()), (1, 1, 6, 5));
+        let lead: Vec<bool> = a[0].lead[5..].iter().chain(&a[0].bits).copied().collect();
+        assert_eq!(lead, b[0].bits, "the late file's bytes behind its marker's last bit");
+        // The end pair is no bit, and a tone between leaves the stream no lead.
+        assert!(bits_behind(&end, 565, 1130, 80).is_empty());
+        let tone = Block::new(Body::PureTone { pulse_len: 2168, count: 2 });
+        let toned = vec![pulses(&six), tone, late[1].clone()];
+        assert!(streams(&toned, &[], 80)[0].lead.is_empty());
     }
 
     #[test]
