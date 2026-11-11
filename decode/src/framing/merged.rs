@@ -59,7 +59,7 @@ pub const WIDTH: f64 = 0.35;
 /// How near a pulse past [`WIDTH`] must come to the leader's halves of its parity to be pilot
 /// (`Boundary::pilot`): the most hiss as loud as the slicer reads through moves a half, as
 /// [`WIDTH`] has it.
-const KIND_WIDTH: f64 = 0.1125;
+pub(super) const KIND_WIDTH: f64 = 0.1125;
 
 /// How many bit pairs `Boundary::fit` weighs: past a ROM header's leading run of equal bits, the
 /// 0x00 flag and type, 16 bits that pair alike at either phase, and its name's first character,

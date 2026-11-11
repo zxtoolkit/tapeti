@@ -11,6 +11,7 @@
 //! saver's 0 and 1 bits, and reads the same pilot once more by the ROM's loop at the pace those
 //! bits give ([`Measured::scheme`]).
 
+use super::merged::KIND_WIDTH;
 use super::{rom_pulse, Bits, RawBlock, Scheme, BYTE_PULSES, GLITCH_MOST, ROM, ZERO_PAIR_MOST};
 use crate::pulses::Pulse;
 
@@ -23,7 +24,8 @@ use crate::pulses::Pulse;
 pub const TWO_CLASSES: f64 = 1.6;
 
 /// The most pairs shorter than a bit that one click leaves: it adds two edges inside a half, so
-/// the pair holding its first piece and the one holding the rest.
+/// the pair holding its first piece and the one holding the rest. A class of so few pairs at
+/// either end is no class: hiss can leave a single pair long among a block's 0 bits too.
 const CLICK_PAIRS: usize = 2;
 
 /// A block's timings measured from its own pulses: the saver's half-waves, in T-states.
@@ -50,25 +52,63 @@ pub struct Measured {
 /// (`Bits::pair`).
 pub fn measure(pulses: &[Pulse], b: &RawBlock) -> Option<Measured> {
     let (at, second) = b.sync?;
-    let (sync1, _) = rom_pulse(pulses, at)?;
     let (sync2, start) = rom_pulse(pulses, second)?;
+    let own = || classes(pulses, b, rom_pulse(pulses, at)?.0, sync2, start);
+    // The saver's first sync pulse where the sync loop took it for more pilot (`sync_in_front`):
+    // the sync pair is that pulse and the one the loop took for the first, and the bits begin
+    // at the pulse it took for the second.
+    let in_front = || {
+        let front = sync_in_front(pulses, at, b.pilot_half)?;
+        classes(pulses, b, front, rom_pulse(pulses, at)?.0, second)
+    };
+    in_front().or_else(own)
+}
+
+/// The pulse in front of `at`, the one the ROM's sync loop took for its first sync pulse, where
+/// it is the saver's first sync pulse: longer than any first sync pulse the loop takes
+/// ([`Scheme::pilot_pulse`]), so taken for more pilot, and under the leader's pilot half by more
+/// than hiss as loud as the slicer reads through moves a half ([`KIND_WIDTH`]), so no half of it.
+///
+/// A loader's sync loop may take a longer first sync pulse than the ROM's 1,048 T: 1,050 to
+/// 1,368 T, behind a second of 241 to 525 T, on 128K releases' blocks. The ROM's loop takes that
+/// pulse for pilot and the short second for its first sync pulse, and the first data half for its
+/// second, and reads every bit from its second half and the next bit's first: half a bit out, so
+/// that no two classes of pair lie there to measure, or the wrong ones.
+fn sync_in_front(pulses: &[Pulse], at: usize, pilot_half: f64) -> Option<f64> {
+    let t = pulses.get(at.checked_sub(1)?)?.tstates;
+    let speed = ROM.speed(pilot_half);
+    // A pilot pulse long or short by a merged lobe or a click lies over the pilot, or within the
+    // hiss of it, or pairs as no bits do behind it, and measures nothing at this phase.
+    (ROM.pilot_pulse(t / speed.0) && t < (1.0 - KIND_WIDTH) * pilot_half).then_some(t)
+}
+
+/// The two classes of the bits the ROM's bit loop reads from pulse `start` on, behind a sync
+/// pair of `sync1` and `sync2`, as [`measure`] has them.
+///
+/// Where the pairs under the band's bottom are one class, a 0 bit shorter than any the ROM's
+/// saver writes (`ROM_ZERO_PAIR_LEAST`), the pairs over it count as the longer class, up to the
+/// shortest pair a lost lobe leaves ([`Scheme::merged_pair_least`]): a saver whose 1 bit is more
+/// than twice its 0, 1,392 to 1,461 T against 615 T, or whose 1 pair lies in the ROM's band.
+fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize) -> Option<Measured> {
     let speed = ROM.speed(b.pilot_half);
     // A pair counts from [`GLITCH_MOST`], under which two pulses are a glitch the bit loop folds
     // into the half before them: savers write 0 bits shorter than any the ROM loads at every
     // phase (425 T a half).
     let (least, most) = (speed.of(GLITCH_MOST), speed.of(ZERO_PAIR_MOST));
     let mut bits = Bits::new(pulses, start, b.pilot_half, &ROM);
-    let mut pairs = Vec::new();
+    let (mut pairs, mut over) = (Vec::new(), Vec::new());
     let mut bit = 0;
     // Pairs, not half-waves: one kind of edge late, as a worn head gives it, parts every bit's
     // halves without moving their sum, while a lost lobe or a click, which take or add two edges,
     // leave the pairs behind them in step.
     while let Some(pair) = bits.pair(bit, false) {
-        // It counts to [`ZERO_PAIR_MOST`]. Over it lie a 1 bit the ROM reads as one, whose block is
-        // the ROM's to read, and the pair holding a merged pulse, which would move the midpoint
-        // past the 1 bits.
+        // It counts to [`ZERO_PAIR_MOST`]. Over it lie a 1 bit the ROM reads as one, or by the
+        // phase, and the pair holding a merged pulse, which would move the midpoint past the 1
+        // bits: those are kept apart, and count only behind 0 bits no ROM saver writes.
         if pair >= least && pair < most {
             pairs.push(pair);
+        } else if pair >= most && pair < speed.of(ROM.merged_pair_least()) {
+            over.push(pair);
         }
         bit += 1;
     }
@@ -76,19 +116,33 @@ pub fn measure(pulses: &[Pulse], b: &RawBlock) -> Option<Measured> {
         return None;
     }
     pairs.sort_by(f64::total_cmp);
+    let two = |short: &[f64], long: &[f64]| {
+        // Each class must hold more than the pairs one click leaves ([`CLICK_PAIRS`]): a floor
+        // under the ROM's 0 pairs would otherwise take a click's for a class of their own.
+        if short.len() <= CLICK_PAIRS || long.len() <= CLICK_PAIRS {
+            return None;
+        }
+        let (zero, one) = (median(short) / 2.0, median(long) / 2.0);
+        (one > TWO_CLASSES * zero).then_some(Measured { pilot: b.pilot_half, sync1, sync2, zero, one })
+    };
     let mid = (pairs[0] + pairs[pairs.len() - 1]) / 2.0;
     let (short, long) = pairs.split_at(pairs.partition_point(|&t| t <= mid));
-    // The shorter class must hold more than the pairs one click leaves shorter than a bit, which a
-    // floor under the ROM's 0 pairs would otherwise take for a class of their own.
-    if short.len() <= CLICK_PAIRS || long.is_empty() {
-        return None;
-    }
-    let (zero, one) = (median(short) / 2.0, median(long) / 2.0);
-    if one <= TWO_CLASSES * zero {
-        return None;
-    }
-    Some(Measured { pilot: b.pilot_half, sync1, sync2, zero, one })
+    // The ROM reads such a block's 1 bits as 1s or by the phase, and its 0 bits as 0s; but a 1 that
+    // long against its 0 is a pilot's half at the speed the ROM's 2:1 bit loop takes the bits to
+    // run at, so two 0xFF bytes end its reading as the next block's pilot (`tone_at`).
+    two(short, long).or_else(|| {
+        over.sort_by(f64::total_cmp);
+        // One class under the band, its pairs within the two classes' ratio of each other.
+        let one_class = pairs[pairs.len() - 1] <= TWO_CLASSES * pairs[0];
+        let zeros = one_class && median(&pairs) < speed.of(ROM_ZERO_PAIR_LEAST);
+        zeros.then(|| two(&pairs, &over)).flatten()
+    })
 }
+
+/// The shortest 0 bit's pair the ROM's saver writes that hiss can leave: its 1,710 T less as far
+/// as hiss as loud as the slicer reads through moves a half ([`KIND_WIDTH`]), 1,517.6 T. A ROM
+/// block's 0 pairs lie in the ROM saver's own, and its blocks stay the ROM's to read.
+const ROM_ZERO_PAIR_LEAST: f64 = (1.0 - KIND_WIDTH) * 2.0 * ROM.zero;
 
 /// The median of `sorted`, which is not empty: the middle value, or the mean of the two.
 fn median(sorted: &[f64]) -> f64 {
@@ -111,8 +165,18 @@ impl Measured {
     /// The pilot, sync and leader fields stay the ROM's, whose lock took them. The saver writes no
     /// ROM headers and no checksum, and bits past the last whole byte are kept as read.
     pub fn scheme(&self) -> Scheme {
-        let k = (self.zero + self.one) / ROM.speed(self.pilot).of(ROM.zero + ROM.one);
+        let speed = ROM.speed(self.pilot);
+        let k = (self.zero + self.one) / speed.of(ROM.zero + ROM.one);
+        // A measured first sync pulse longer than any the ROM's sync loop takes is taken here, up to
+        // the midpoint between it and the pilot half: the leader checked the pilot's pairs, and the
+        // pulse lies under them by more than the hiss moves a half (`sync_in_front`).
+        let sync_most_reads = if ROM.pilot_pulse(self.sync1 / speed.0) {
+            ((self.sync1 + self.pilot) / 2.0 / speed.0 - ROM.sync_from_leader_c) / ROM.read
+        } else {
+            ROM.sync_most_reads
+        };
         Scheme {
+            sync_most_reads,
             zero: k * ROM.zero,
             one: k * ROM.one,
             one_above: k * ROM.one_above,
@@ -231,19 +295,63 @@ mod tests {
     }
 
     #[test]
-    fn a_one_pair_at_the_bottom_of_the_roms_band_measures_nothing() {
-        // 2 × 1,239 = 2,478 T, the bottom of the band: the ROM reads the pair as a 0 at every
-        // phase only under it.
+    fn a_one_pair_from_the_bottom_of_the_roms_band_on_counts_behind_0s_no_rom_saver_writes() {
+        // 2 × 1,239 = 2,478 T, the bottom of the band: under it the ROM reads a pair as a 0 at
+        // every phase, from it on by the phase, and over the band as a 1.
         assert_eq!(ZERO_PAIR_MOST, 2478.0);
         const { assert!(ZERO_PAIR_MOST < ONE_ABOVE) };
-        assert_eq!(measured(&block(2400, [667, 735], 564, 1239, &bytes(300))).1, None);
-        let (b, m) = measured(&block(2400, [667, 735], 564, 1238, &bytes(300)));
-        assert!(b.data.iter().all(|&v| v == 0));
-        assert_eq!(m.map(|m| m.one), Some(1238.0));
-        // At a slower speed the band scales with it.
+        for one in [1238, 1239, 1250, 1459] {
+            let (b, m) = measured(&block(2400, [667, 735], 564, one, &bytes(300)));
+            assert_eq!(m.map(|m| (m.zero, m.one)), Some((564.0, f64::from(one as u32))), "{one}");
+            if one < 1239 {
+                assert!(b.data.iter().all(|&v| v == 0));
+            }
+        }
+        // Behind 0 bits as long as the ROM's saver's that hiss shortened, 1,517.6 T a pair, or
+        // the saver's own, the bits over the band are the ROM's to read.
+        assert_eq!(ROM_ZERO_PAIR_LEAST, 1517.625);
+        assert!(measured(&block(2400, [667, 735], 758, 1600, &bytes(300))).1.is_some());
+        for (zero, one) in [(759, 1600), (855, 1710)] {
+            assert_eq!(measured(&block(2400, [667, 735], zero, one, &bytes(300))).1, None, "{zero}");
+        }
+        // At a slower speed both bounds scale with it.
         let slow: Vec<u64> =
             block(2400, [667, 735], 564, 1239, &bytes(300)).iter().map(|t| t * 11 / 10).collect();
         assert!(measured(&slow).1.is_some());
+        let slow: Vec<u64> =
+            block(2400, [667, 735], 855, 1710, &bytes(300)).iter().map(|t| t * 11 / 10).collect();
+        assert_eq!(measured(&slow).1, None);
+    }
+
+    #[test]
+    fn a_first_sync_pulse_the_roms_loop_takes_for_pilot_is_the_sync_pairs_first() {
+        // A first sync pulse past the ROM's 1,048 T, under the pilot by more than hiss moves a half,
+        // with a short second: the ROM takes the second for its first sync pulse and the first data
+        // half for its second, half a bit out. The bits are measured from behind the saver's pair.
+        for (sync, zero, one) in
+            [([1050, 403], 571, 1144), ([1368, 241], 625, 1250), ([1050, 525], 576, 1121)]
+        {
+            let (b, m) = measured(&block(2400, sync, zero, one, &bytes(300)));
+            assert_eq!(b.sync.map(|(at, _)| at), Some(1 + 2400 + 1), "the ROM's sync loop, {sync:?}");
+            let want = Measured {
+                pilot: 2168.0,
+                sync1: f64::from(sync[0] as u32),
+                sync2: f64::from(sync[1] as u32),
+                zero: f64::from(zero as u32),
+                one: f64::from(one as u32),
+            };
+            assert_eq!(m, Some(want));
+            // The scheme's sync loop takes it, and reads the bits from behind the pair.
+            let s = m.unwrap().scheme();
+            assert!(!s.pilot_pulse(f64::from(sync[0] as u32)) && s.pilot_pulse(2168.0 * 0.9));
+        }
+        // A pulse within the hiss of the pilot's half is pilot, and the pair the ROM took stands:
+        // a sync of 2,068 / 2,386 T, taken for pilot, leaves the first bit's halves as its sync.
+        let (_, m) = measured(&block(2400, [2068, 2386], 582, 1164, &bytes(300)));
+        assert_eq!(m.map(|m| (m.sync1, m.sync2)), Some((582.0, 582.0)));
+        // The ROM's own first sync pulse is the sync loop's, and the scheme's window the ROM's.
+        let (_, m) = measured(&block(2400, [667, 735], 564, 1129, &bytes(300)));
+        assert_eq!(m.unwrap().scheme().sync_most_reads, ROM.sync_most_reads);
     }
 
     #[test]

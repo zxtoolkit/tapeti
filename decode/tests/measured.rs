@@ -259,6 +259,102 @@ fn the_reading_holds_off_speed_and_under_wobble() {
     }
 }
 
+// ---- a sync and bits the ROM's loops frame wrongly ---------------------------------------
+
+/// A turbo block of `n` bytes behind the pilot of `pilot` T-states, a sync of `sync` and bits
+/// at `zero` and `one`, its flag 0x88 and bytes 40 to 42 and 500 and 501 0xFF where it holds
+/// them.
+fn framed_wrongly(pilot: u16, sync: [u16; 2], zero: u16, one: u16, n: usize) -> Block {
+    let mut data = vec![0x88];
+    data.extend(bytes(n - 1, 3));
+    for k in [40, 41, 42, 500, 501].into_iter().filter(|&k| k < n) {
+        data[k] = 0xFF;
+    }
+    Block::new(Body::Turbo {
+        pilot,
+        sync1: sync[0],
+        sync2: sync[1],
+        zero,
+        one,
+        pilot_len: 3219,
+        used_bits: 8,
+        pause: 1000,
+        data,
+    })
+}
+
+#[test]
+fn a_first_sync_pulse_the_rom_takes_for_pilot_is_measured_as_the_saver_s() {
+    // A first sync pulse past the ROM's 1,048 T and a short second: the ROM's loop takes the
+    // first for pilot, the second for its first sync pulse and the first data half for its
+    // second, and reads every bit half a bit out, as 0x00 bytes whose checksum holds.
+    for block in [
+        framed_wrongly(2083, [1050, 403], 571, 1144, 3000),
+        framed_wrongly(2179, [1368, 241], 625, 1250, 3000),
+        framed_wrongly(2066, [1050, 420], 575, 1123, 13),
+    ] {
+        let tape = vec![block];
+        let got = decode(&tape, Loaders::Recognised);
+        whole(&got, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
+        assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
+        no_problem(&got);
+        let rom = decode(&tape, Loaders::Only(By::Rom));
+        assert!(rom.blocks.iter().all(zeros), "{:?}", rom.blocks);
+    }
+}
+
+#[test]
+fn a_1_bit_more_than_twice_the_0_reads_on_past_two_0xff_bytes() {
+    // A 1 bit 2.26 to 2.37 times the 0: under the ROM's bit loop, which takes its 1 for twice its
+    // 0, two 0xFF bytes sum to a pilot at the speed the bits seem to run at, and the ROM's
+    // reading ends at the first of them. The 1 pairs lie past the bottom of the ROM's band.
+    for (zero, one) in [(615, 1459), (617, 1392)] {
+        let tape = vec![framed_wrongly(2165, [714, 714], zero, one, 3000)];
+        let got = decode(&tape, Loaders::Recognised);
+        whole(&got, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
+        assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
+        no_problem(&got);
+        // The ROM's reading of the first ends at the first 0xFF byte of the run.
+        if one == 1459 {
+            let rom = decode(&tape, Loaders::Only(By::Rom));
+            let Body::Standard { data, .. } = &rom.blocks[0].body else { panic!("{:?}", rom.blocks[0]) };
+            assert_eq!(data.len(), 40);
+        }
+    }
+}
+
+#[test]
+fn a_recording_of_blocks_the_rom_frames_wrongly_reads_whole() {
+    let tape = vec![
+        framed_wrongly(2179, [1368, 241], 625, 1250, 3000),
+        framed_wrongly(2165, [714, 714], 615, 1459, 3000),
+    ];
+    let x = render(&tape);
+    for (what, worn) in [("clean", x.clone()), ("hiss", hiss(&x, 20, 7)), ("wow", wow(&x, 44100, 0.10, 1.0))]
+    {
+        let got = decode_wav(&worn);
+        assert_eq!(measured(&got).0.len(), 2, "{what}: {:?}", got.findings);
+        // Every byte, and at most a few bits more where the pause's first half-wave was read.
+        let (read, want) = (bytes_of(&got.blocks), bytes_of(&tape));
+        assert_eq!(read.len(), want.len(), "{what}: {:?}", got.findings);
+        for (k, (r, w)) in read.iter().zip(&want).enumerate() {
+            let more = match &got.blocks[k].body {
+                Body::Turbo { used_bits, .. } if *used_bits < 8 => 1,
+                _ => 0,
+            };
+            assert!(r.starts_with(w) && r.len() == w.len() + more, "{what}, block {k}: {:?}", got.findings);
+        }
+        // The bits as the tape has them, within a sample, where it runs at one speed.
+        for (g, w) in got.blocks.iter().zip(&tape).filter(|_| what != "wow") {
+            let (Body::Turbo { zero, one, .. }, Body::Turbo { zero: z, one: o, .. }) = (&g.body, &w.body)
+            else {
+                panic!("{:?}", g.body)
+            };
+            assert!(zero.abs_diff(*z) <= 80 && one.abs_diff(*o) <= 80, "{what}: {:?}", g.body);
+        }
+    }
+}
+
 // ---- what shuts the route ---------------------------------------------------------------------
 
 #[test]
