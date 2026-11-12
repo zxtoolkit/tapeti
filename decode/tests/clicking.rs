@@ -383,6 +383,53 @@ fn a_marker_reads_where_a_loader_compares_it_and_not_one_bit_off() {
     assert_eq!(read_by(&got).0, [(8, Some(false))], "{:?}", got.blocks);
 }
 
+#[test]
+fn a_76h_marker_reads_at_seven_bits_and_a_1dh_part_behind_10_keeps_its_five() {
+    // `76h` at 7 bits, a SpeedLock 1 loader's compare, is `1Dh`'s five bits and `10`: each reads
+    // whole where the other's tape puts `10` behind `11101`, the bytes two bits off, and the check
+    // decides.
+    let seventy_six = Marker { seed: 0x02, value: 0x76 };
+    assert!(MARKERS.contains(&seventy_six));
+    let two_late = |d: &[u8]| d.windows(2).fold(0u8, |x, w| x ^ (w[0] << 2 | w[1] >> 6));
+    let two_early = |d: &[u8]| {
+        let mut x = d[0] >> 2;
+        for w in d.windows(2) {
+            x ^= w[0] << 6 | w[1] >> 2;
+        }
+        x
+    };
+    let opening = |first: u8, holds: &dyn Fn(&[u8]) -> bool| {
+        (40..)
+            .map(|seed| {
+                let mut b = payload(seed, 300);
+                b[0] = first | (b[0] & 0x3F);
+                with_parity(&b)
+            })
+            .find(|d| holds(d))
+            .unwrap()
+    };
+    // A `76h` tape whose bytes open `10`: at 5 bits the bytes read two bits early, their check
+    // failing.
+    let data = opening(0x80, &|d| two_early(d) != 0);
+    let tape = [
+        part(&group_name(1, 1), seventy_six, &[(data.clone(), 8, 1500)]),
+        part(&group_name(1, 2), seventy_six, &[(block(41, 200), 8, 1000)]),
+    ]
+    .concat();
+    for loaders in [Loaders::Recognised, Loaders::Only(By::SpeedLock)] {
+        let got = decode(&tape, loaders);
+        same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{loaders:?}: {e}"));
+        assert_eq!(read_by(&got).0, [(8, Some(true)), (18, Some(true))], "{loaders:?}");
+    }
+    // A `1Dh` tape whose bytes open `10`: `76h` reads whole behind it, the bytes two bits late, their
+    // check failing.
+    let data = opening(0x80, &|d| two_late(d) != 0);
+    let tape = part(&group_name(1, 1), MARKERS[0], &[(data, 8, 1500)]);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap();
+    assert_eq!(read_by(&got).0, [(8, Some(true))]);
+}
+
 /// A part as `part` writes one, behind a train of bursts of `counts` halves.
 fn part_behind(counts: &[u16], m: Marker, chunks: &[(Vec<u8>, u8, u16)]) -> Vec<Block> {
     let mut out = part(&group_name(1, 1), m, chunks);

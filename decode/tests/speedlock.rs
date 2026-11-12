@@ -181,7 +181,7 @@ fn a_marker_is_read_whole_at_the_width_its_seed_gives() {
         let width = m.width() as usize;
         assert_eq!(marker(&bits(&[m.value << (8 - width)], width), m.seed), (m.value, width), "{m:?}");
     }
-    assert_eq!(MARKERS.map(|m| m.width()), [5, 6, 7, 7, 7, 7, 7, 8]);
+    assert_eq!(MARKERS.map(|m| m.width()), [5, 6, 7, 7, 7, 7, 7, 7, 8]);
     // A prefix of `7Ch` at five bits, and a ROM block's flag `FFh` read on from its sync at seven,
     // are no marker.
     let values = MARKERS.map(|m| m.value);

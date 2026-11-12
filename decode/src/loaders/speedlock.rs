@@ -147,14 +147,16 @@ impl Marker {
 
 /// The markers the loaders compare, each a release's loader's `LD L` and `CP L`.
 ///
-/// `1Dh` at 5 bits (seed `08h`), `3Ah` at 6 (`04h`), `74h`, `78h`, `7Ah`, `7Bh` and `7Ch` at 7
-/// (`02h`), and `CBh` at 8 (`01h`). A marker is read whole at its width: `11111` is no marker,
+/// `1Dh` at 5 bits (seed `08h`), `3Ah` at 6 (`04h`), `74h`, `76h`, `78h`, `7Ah`, `7Bh` and `7Ch` at
+/// 7 (`02h`), and `CBh` at 8 (`01h`). A marker is read whole at its width: `11111` is no marker,
 /// though it opens `7Ch`'s seven bits. A marker no loader compares is no marker either, however
-/// close: the bits of a tape whose marker is one only a bit off do not load.
-pub const MARKERS: [Marker; 8] = [
+/// close: the bits of a tape whose marker is one only a bit off do not load. The width says
+/// nothing of the version: SpeedLock 1's loaders compare `1Dh`, `3Ah`, `74h`, `76h` and `7Ch`.
+pub const MARKERS: [Marker; 9] = [
     Marker { seed: 0x08, value: 0x1D },
     Marker { seed: 0x04, value: 0x3A },
     Marker { seed: 0x02, value: 0x74 },
+    Marker { seed: 0x02, value: 0x76 },
     Marker { seed: 0x02, value: 0x78 },
     Marker { seed: 0x02, value: 0x7A },
     Marker { seed: 0x02, value: 0x7B },
@@ -1001,15 +1003,20 @@ pub(crate) fn leads(pulses: &[Pulse], from: usize, until: usize, cancel: &Atomic
 /// bursts are of many counts: 6 bits first, then 5, then the rest ([`marker_order`]). The
 /// constants nest (`11101` opens `111010`, which opens `1110100`), so a 6-bit marker reads whole at
 /// 5 bits too and at 7 where the first data bit is 0, each framing the bytes a bit off; the block's
-/// check decides between them ([`part`]). `CBh` opens with none of the others, and the 7-bit
-/// constants other than `74h` open with none of the shorter ones.
-const MARKER_ORDER: [Marker; 8] =
-    [MARKERS[1], MARKERS[0], MARKERS[7], MARKERS[2], MARKERS[6], MARKERS[3], MARKERS[4], MARKERS[5]];
+/// check decides between them ([`part`]). `76h` opens with `1Dh`'s five bits and `10`, so a 5-bit
+/// tape whose data opens so reads whole at 7 too, two bits late. `CBh` opens with none of the
+/// others, and the other 7-bit constants with none of the shorter ones.
+const MARKER_ORDER: [Marker; 9] = [
+    MARKERS[1], MARKERS[0], MARKERS[8], MARKERS[2], MARKERS[7], MARKERS[4], MARKERS[5], MARKERS[6],
+    MARKERS[3],
+];
 
 /// [`MARKER_ORDER`] behind a train whose bursts are mostly of one count: the markers of 7 bits
 /// first.
-const ONE_COUNT_ORDER: [Marker; 8] =
-    [MARKERS[2], MARKERS[6], MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[1], MARKERS[0], MARKERS[7]];
+const ONE_COUNT_ORDER: [Marker; 9] = [
+    MARKERS[2], MARKERS[7], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[3], MARKERS[1], MARKERS[0],
+    MARKERS[8],
+];
 
 /// The order a clicking part's marker is read in, by its train: the 7-bit markers first where its
 /// bursts are mostly of one count, more than half of them alike the one in front, else the 6-bit
