@@ -355,6 +355,38 @@ fn a_recording_of_blocks_the_rom_frames_wrongly_reads_whole() {
     }
 }
 
+#[test]
+fn a_1_pair_about_the_band_s_bottom_is_measured_however_the_samples_part_it() {
+    // A 1 bit of 1,262 T against a 0 of 631: its pair, 2,524 T, lies just over the band's bottom,
+    // and at 44.1 kHz a whole number of samples puts one or two of a short block's 1 pairs under
+    // it, among the 0s.
+    let at = |zero: u16, one: u16, pause: u16, data: Vec<u8>| {
+        Block::new(Body::Turbo {
+            pilot: 2165,
+            sync1: 714,
+            sync2: 714,
+            zero,
+            one,
+            pilot_len: 3251,
+            used_bits: 8,
+            pause,
+            data,
+        })
+    };
+    let long = checksummed([vec![0x88], bytes(600, 4)].concat());
+    let tape = vec![
+        at(631, 1262, 1, checksummed(vec![0x88, 0xB1])),
+        at(617, 1234, 1, long.clone()),
+        at(631, 1262, 1, checksummed(vec![0x88, 0xB2])),
+        at(617, 1234, 1000, long),
+    ];
+    for got in [decode_wav(&render(&tape)), decode(&tape, Loaders::Recognised)] {
+        assert_eq!(bytes_of(&got.blocks), bytes_of(&tape), "{:?}", got.findings);
+        assert_eq!(measured(&got).0.len(), 4, "{:?}", got.findings);
+        no_problem(&got);
+    }
+}
+
 // ---- what shuts the route ---------------------------------------------------------------------
 
 #[test]

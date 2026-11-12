@@ -85,8 +85,9 @@ fn sync_in_front(pulses: &[Pulse], at: usize, pilot_half: f64) -> Option<f64> {
 /// The two classes of the bits the ROM's bit loop reads from pulse `start` on, behind a sync
 /// pair of `sync1` and `sync2`, as [`measure`] has them.
 ///
-/// Where the pairs under the band's bottom are one class, a 0 bit shorter than any the ROM's
-/// saver writes (`ROM_ZERO_PAIR_LEAST`), the pairs over it count as the longer class, up to the
+/// Where the pairs under the band's bottom are no two classes, and those under the midpoint of the
+/// shortest and the band's bottom are a 0 bit shorter than any the ROM's saver writes
+/// (`ROM_ZERO_PAIR_LEAST`), every pair over that midpoint counts as the longer class, up to the
 /// shortest pair a lost lobe leaves ([`Scheme::merged_pair_least`]): a saver whose 1 bit is more
 /// than twice its 0, 1,392 to 1,461 T against 615 T, or whose 1 pair lies in the ROM's band.
 fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize) -> Option<Measured> {
@@ -131,11 +132,14 @@ fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize)
     // long against its 0 is a pilot's half at the speed the ROM's 2:1 bit loop takes the bits to
     // run at, so two 0xFF bytes end its reading as the next block's pilot (`tone_at`).
     two(short, long).or_else(|| {
-        over.sort_by(f64::total_cmp);
-        // One class under the band, its pairs within the two classes' ratio of each other.
-        let one_class = pairs[pairs.len() - 1] <= TWO_CLASSES * pairs[0];
-        let zeros = one_class && median(&pairs) < speed.of(ROM_ZERO_PAIR_LEAST);
-        zeros.then(|| two(&pairs, &over)).flatten()
+        // The 0s are the pairs under the midpoint of the shortest and the band's bottom, the 1s every
+        // pair over it, under the band or over it: where the 1 pair lies about the band's bottom, a
+        // whole number of samples puts a few of them under it.
+        let split = (pairs[0] + most) / 2.0;
+        let (zeros, under) = pairs.split_at(pairs.partition_point(|&t| t <= split));
+        let mut ones: Vec<f64> = under.iter().chain(&over).copied().collect();
+        ones.sort_by(f64::total_cmp);
+        (median(zeros) < speed.of(ROM_ZERO_PAIR_LEAST)).then(|| two(zeros, &ones)).flatten()
     })
 }
 

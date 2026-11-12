@@ -2193,11 +2193,14 @@ fn by_loader(
             // The loader read its very bytes, more than one value, under a checksum that holds, as
             // Injectaload's windows, which hold the ROM's pairs, do.
             let alike = proof > Proof::None && !repeated && t.image().is_some_and(|d| d.starts_with(&r.data));
-            // The timing never decides for a measured reading (`measured_reading`), whose scheme is
-            // fitted to the bits it reads: where its 1 bits lie over the bottom of the ROM's band the ROM
-            // reads the same bytes, and its reading prevails where they prove themselves.
+            // A measured scheme (`measured_reading`) is fitted to the bits it reads, so the timing does
+            // not tell its saver from the ROM's: where the ROM reads a block past chance, as it can
+            // where the measured 1 bits lie over the bottom of its band, the block is the ROM's.
             let measured = t.findings.iter().any(|f| matches!(f, Finding::Measured { .. }));
-            if alike && !measured && saved_by(pulses, &r, &t.scheme) {
+            if measured && proof >= Proof::Verified {
+                return Some(rom_reading(r, expected));
+            }
+            if alike && saved_by(pulses, &r, &t.scheme) {
                 return Some(t);
             }
             // A header the ROM honours, as Alkatraz's and Excelerator's program headers, named with

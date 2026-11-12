@@ -626,13 +626,20 @@ fn merge_unit(
         ) => (true, m == n && u == v && o == p),
         _ => (false, false),
     };
+    // A block measured from the same bits, where the ROM was in force, gives way to a named
+    // loader's that ranks as high or higher: the measured scheme is fitted to whatever bits it
+    // reads, and says nothing of whose saver wrote them either.
+    let measured =
+        |i: usize| base.findings.iter().any(|f| matches!(f, Finding::Measured { block, .. } if *block == i));
+    let loaders =
+        |i: usize| donor.findings.iter().any(|f| matches!(f, Finding::ReadBy { block, .. } if *block == i));
+    let same = single.is_some_and(|b| data == Some(b)) && read(&donor.blocks[j]).is_some();
     // The very bytes read by the loader in force and by the ROM are the loader's: the ROM also reads
     // bits of its own shape, as Paul Owens' are, in a reading that never saw the signature, and
     // nothing in its reading says whose saver wrote them.
-    let by_loader = tie
-        && single.is_some_and(|b| data == Some(b))
-        && read(&donor.blocks[j]).is_some()
-        && standard(&base.blocks[run.start]).is_some();
+    let by_loader = same
+        && (tie && standard(&base.blocks[run.start]).is_some()
+            || measured(run.start) && loaders(j) && there >= here);
     let by_votes = by_votes && !by_loader;
     // Where `base` read on into an overrun starting inside the donor's signal, the donor's tail
     // replaces it whole, overrun included, when it ranks higher or ties with a copier's stray
@@ -648,26 +655,27 @@ fn merge_unit(
     // Over a lower rank: raw signal only over silence between blocks; a block past chance, or a
     // turbo loader's, where its bytes tell it from a read of the run that proves nothing
     // (`told_apart`). At one rank: only the same block read otherwise, as many bytes long.
-    let enters = (there > here || takes_overrun || by_loader)
-        && match there {
-            Rank::Unproven => here == Rank::Silence && before.is_some() && run.end < base.blocks.len(),
-            Rank::Proven { .. } | Rank::Read { .. } if tie => {
-                takes_overrun
-                    || by_loader
-                    || single.is_some_and(|b| data.is_some_and(|d| d.len() == b.len() && d != b))
-            }
-            Rank::Proven { proof, .. } => {
-                proof >= Proof::Verified
-                    && failed_here().is_none_or(|(i, failed)| {
-                        base.proof_of(i, proof::of(failed)) >= Proof::Checksum
-                            || data.is_some_and(|d| told_apart(failed, d))
-                    })
-            }
-            Rank::Read { .. } => {
-                failed_here().is_none_or(|(_, failed)| data.is_some_and(|d| told_apart(failed, d)))
-            }
-            Rank::Silence => false,
-        };
+    let enters = by_loader
+        || (there > here || takes_overrun)
+            && match there {
+                Rank::Unproven => here == Rank::Silence && before.is_some() && run.end < base.blocks.len(),
+                Rank::Proven { .. } | Rank::Read { .. } if tie => {
+                    takes_overrun
+                        || by_loader
+                        || single.is_some_and(|b| data.is_some_and(|d| d.len() == b.len() && d != b))
+                }
+                Rank::Proven { proof, .. } => {
+                    proof >= Proof::Verified
+                        && failed_here().is_none_or(|(i, failed)| {
+                            base.proof_of(i, proof::of(failed)) >= Proof::Checksum
+                                || data.is_some_and(|d| told_apart(failed, d))
+                        })
+                }
+                Rank::Read { .. } => {
+                    failed_here().is_none_or(|(_, failed)| data.is_some_and(|d| told_apart(failed, d)))
+                }
+                Rank::Silence => false,
+            };
     if !enters {
         return;
     }
