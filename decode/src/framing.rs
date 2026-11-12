@@ -418,7 +418,7 @@ fn pilot_runs_on(pulses: &[Pulse], at: usize, pilot_half: f64, through_ones: boo
     match look_for_pilot(pulses, at, pilot_half, through_ones, scheme) {
         Look::Found(_) => true,
         Look::Stopped(_) => false,
-        Look::Ended(ones) => ones,
+        Look::Ended(no_one) => no_one.is_none(),
     }
 }
 
@@ -429,8 +429,9 @@ pub(super) enum Look {
     /// None does, and the look stopped at this pulse: a pair that reads as no 1 bit, at an even
     /// count of half-waves from where it began, or the first behind the byte.
     Stopped(usize),
-    /// It went on through the 1s to the recording's end, and whether they were 1s to the end.
-    Ended(bool),
+    /// It went on through the 1s to the recording's end; the first pair from where it began, at an
+    /// even count, that reads as no 1 bit, where one does: the 1s ran to the end where none does.
+    Ended(Option<usize>),
 }
 
 /// [`pilot_runs_on`], saying where the look found a pilot run or stopped.
@@ -438,9 +439,10 @@ pub(super) enum Look {
 /// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
 /// an even count from where it began, so a look through the 1s from a later pulse at the same
 /// parity reads the same pairs on to the same pulse and ends there the same way: where it found
-/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it. A
-/// caller that looks from every pulse of a long run of 1s need not read the run again from each
-/// ([`merged`]).
+/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it;
+/// where it went on to the recording's end, from any, and through 1s to the end as well unless the
+/// first pair it read as no 1 bit lies at or behind that pulse. A caller that looks from every
+/// pulse of a long run of 1s need not read the run again from each ([`merged`]).
 pub(super) fn look_for_pilot(
     pulses: &[Pulse],
     at: usize,
@@ -458,7 +460,7 @@ pub(super) fn look_for_pilot(
     let mut k = 0;
     loop {
         if through_ones && at + k + TONE_RUN > pulses.len() {
-            return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).all(one));
+            return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).find(|&k| !one(k)));
         }
         if pilot_run_at(pulses, at + k, pilot_half, scheme) {
             return Look::Found(at + k);

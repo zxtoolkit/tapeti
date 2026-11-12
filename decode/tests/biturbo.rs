@@ -204,8 +204,8 @@ use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
 use tapeti_decode::loaders::biturbo::{
-    BITURBO_AT, BITURBO_III_BORDER, BITURBO_II_AT, BITURBO_II_BORDER, BITURBO_II_PIECES, BITURBO_PIECES,
-    TAIL_OTHER, TAIL_SCREEN,
+    calls, Call, BITURBO_AT, BITURBO_III_BORDER, BITURBO_II_AT, BITURBO_II_BORDER, BITURBO_II_PIECES,
+    BITURBO_PIECES, TAIL_OTHER, TAIL_SCREEN,
 };
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -732,6 +732,33 @@ fn a_header_whose_code_reaches_no_routine_opens_no_part() {
     assert!(matches!(&got.blocks[3].body, Body::Standard { .. }));
     assert_eq!(proof_bytes(&got.blocks[3]), proof_bytes(&tape[3]));
     no_problem(&got);
+}
+
+/// A header whose stub copies 0x2000 bytes of `JR NZ,+0` to `8000h`: a branch on a flag the reader
+/// does not follow at every instruction, both ways landing on the next.
+fn branching_everywhere() -> Vec<u8> {
+    part_header(b"G.B. MAX", 0x8000, &[0x20, 0x00].repeat(0x1000), 0x2100)
+}
+
+/// `calls` of [`branching_everywhere`] on a thread of `stack` bytes, or of the default size.
+fn calls_on_a_thread(stack: Option<usize>) -> Option<Vec<Call>> {
+    let h = branching_everywhere();
+    let b = std::thread::Builder::new();
+    let b = match stack {
+        Some(s) => b.stack_size(s),
+        None => b,
+    };
+    b.spawn(move || calls(&h).map(|c| c.calls)).unwrap().join().unwrap()
+}
+
+#[test]
+fn code_that_branches_at_every_instruction_is_no_part_on_a_512k_stack() {
+    assert_eq!(calls_on_a_thread(Some(512 * 1024)), None);
+}
+
+#[test]
+fn code_that_branches_at_every_instruction_is_no_part_on_the_default_stack() {
+    assert_eq!(calls_on_a_thread(None), None);
 }
 
 #[test]

@@ -106,7 +106,8 @@ pub(super) fn bits_start(
     let to = anchor.min(pulses.len().saturating_sub(1));
     // How the last look through the 1s from a pulse of each parity ended ([`super::look_for_pilot`]);
     // a later pulse of that parity ends it the same way. The sync loop reads on through a block that
-    // is all pilot to it, and every pair of a slow one can read as a 1 bit.
+    // is all pilot to it, and every pair of a slow one can read as a 1 bit, on to the recording's
+    // end where the recording ends inside the block.
     let mut looked: [Option<Look>; 2] = [None, None];
     for b in from..=to {
         if b < anchor && boundary.pilot(b) {
@@ -116,14 +117,18 @@ pub(super) fn bits_start(
         let runs_on = match looked[at % 2] {
             Some(Look::Found(k)) if at <= k => true,
             Some(Look::Stopped(k)) if at + BYTE_PULSES <= k => false,
-            _ => match super::look_for_pilot(pulses, at, pilot_half, true, scheme) {
-                Look::Ended(ones) => ones,
-                look => {
-                    let found = matches!(look, Look::Found(_));
-                    looked[at % 2] = Some(look);
-                    found
-                }
-            },
+            Some(Look::Ended(None)) => true,
+            Some(Look::Ended(Some(k))) if at <= k => false,
+            _ => {
+                let look = super::look_for_pilot(pulses, at, pilot_half, true, scheme);
+                let runs_on = match look {
+                    Look::Found(_) => true,
+                    Look::Stopped(_) => false,
+                    Look::Ended(no_one) => no_one.is_none(),
+                };
+                looked[at % 2] = Some(look);
+                runs_on
+            }
         };
         if runs_on {
             continue;

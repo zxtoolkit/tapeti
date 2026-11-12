@@ -2317,7 +2317,8 @@ fn saved_by(pulses: &[Pulse], rom: &RawBlock, own: &Scheme) -> bool {
 
 /// Places `segment`, which ends at `end`, after the blocks read so far. A pause-shaped segment is
 /// the last block's pause; any other is sorted, its first `keep` pulses kept as signal. A gap too
-/// short to round to a millisecond is kept with the signal, since a pause of 0 ms is no pause.
+/// short to round to a millisecond is kept with the signal beside it, since a pause of 0 ms is no
+/// pause; with none beside it, it is no block either, and goes into the pause in front as a gap.
 /// Before any block, a gap is the lead-in, left out and reported. How many pulses went into
 /// gaps that are not a plain pause.
 ///
@@ -2350,10 +2351,14 @@ fn settle(
     }
     let mut collapsed = 0;
     let mut parts: Vec<Part> = Vec::new();
-    for part in sort(segment, keep, stage) {
+    let sorted = sort(segment, keep, stage);
+    let signal_at = |i: Option<usize>| matches!(i.and_then(|i| sorted.get(i)), Some(Part::Signal(_)));
+    for (i, part) in sorted.iter().enumerate() {
         let part = match part {
-            Part::Gap(r) if ms(length(&r)) == 0 => Part::Signal(r),
-            part => part,
+            Part::Gap(r) if ms(length(r)) == 0 && (signal_at(i.checked_sub(1)) || signal_at(Some(i + 1))) => {
+                Part::Signal(r.clone())
+            }
+            part => part.clone(),
         };
         match (parts.last_mut(), part) {
             (Some(Part::Signal(r)), Part::Signal(n)) => r.end = n.end,

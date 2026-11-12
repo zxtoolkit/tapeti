@@ -336,6 +336,22 @@ fn a_segment_between_blocks_with_no_blocks_shape_is_part_of_the_pause() {
 }
 
 #[test]
+fn a_few_pulses_under_a_millisecond_alone_at_the_end_are_part_of_the_pause() {
+    // Three half-waves of 566 T at the recording's end, behind a block with no pause: no block
+    // and, under a millisecond, no pause either. With no signal beside them they are not kept as
+    // signal but said, folded into the block's pause.
+    let [h, d] = code_pair(b"at the end", 20, 9);
+    let mut blocks = vec![h, d, Block::new(Body::PulseSeq { pulses: vec![566; 3] })];
+    if let Body::Standard { pause, .. } = &mut blocks[1].body {
+        *pause = 0;
+    }
+    let got = decode(&of_blocks(&blocks).unwrap());
+    blocks.pop();
+    assert_eq!(got.blocks, blocks, "{:?}", got.findings);
+    assert_eq!(got.findings, [Finding::Collapsed { block: 1, pulses: 3, pilot: false }]);
+}
+
+#[test]
 fn a_block_shaped_segment_between_blocks_is_kept_as_it_is() {
     // A turbo block the ROM cannot read: a tone with a payload.
     let turbo = Block::new(Body::Turbo {

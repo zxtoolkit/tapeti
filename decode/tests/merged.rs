@@ -6,10 +6,12 @@
 //! one.
 
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 use tapeti_core::audio::TSTATES_PER_SEC;
 use tapeti_core::types::Body;
-use tapeti_decode::entry::{decode_pulses, Decoded, Finding};
+use tapeti_decode::entry::{decode_pulses, decode_pulses_as, Decoded, Finding};
 use tapeti_decode::framing::{ASK, DECIDE, WIDTH};
+use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::pulses::Pulse;
 
 const PILOT: f64 = 2168.0;
@@ -480,6 +482,44 @@ fn a_seam_that_fits_no_merge_is_never_asked_as_one() {
             !got.blocks.iter().any(|b| matches!(&b.body, Body::Standard { data, .. } if *data == bytes)),
             "{before}: {:?}",
             got.blocks
+        );
+    }
+}
+
+/// How long a decode of `lengths` under `loaders` takes.
+fn decode_time(loaders: Loaders, lengths: &[f64]) -> Duration {
+    let began = Instant::now();
+    decode_pulses_as(loaders, &placed(lengths), TSTATES_PER_SEC, &mut |_| {}, &AtomicBool::new(false))
+        .unwrap();
+    began.elapsed()
+}
+
+#[test]
+fn a_run_of_1_bits_to_the_recordings_end_is_looked_through_once() {
+    // A ROM block cut by the recording's end: 0x00 bytes, a run of 48 1 bits, then 0x01 bytes to
+    // the end. To G.B. Max's loop the run is a leader cut short, its pace 1,710 T a half, and
+    // every pair behind it reads as a 1 bit at that pace from one of the two phases, a 0 bit's
+    // and a 1 bit's halves summed across the bits: a stretch of 1s that runs on to the
+    // recording's end. Every pulse the sync loop passed before it stopped is where the pilot may
+    // end, and each asks whether the pilot runs on behind it: looked through from each, the run
+    // was read again to the end, thousands of times.
+    let mut bytes = vec![0xFF];
+    bytes.extend([0x00; 200]);
+    bytes.extend([0xFF; 6]);
+    bytes.extend([0x01; 6000]);
+    let mut ends = vec![3_500_000.0];
+    ends.extend(block(&bytes));
+    ends.pop();
+    // The same with a few pulses behind it that read as no 1 bit, so near the end that a look reads
+    // on to it all the same.
+    let mut clicks = ends.clone();
+    clicks.extend([300.0; 5]);
+    for (what, lengths) in [("the recording's end", &ends), ("a few short pulses", &clicks)] {
+        let rom = decode_time(Loaders::Only(Loader::Rom), lengths);
+        let gb_max = decode_time(Loaders::Only(Loader::GbMax), lengths);
+        assert!(
+            gb_max <= rom * 20 + Duration::from_millis(500),
+            "1s to {what}: {gb_max:?} under G.B. Max's scheme, {rom:?} under the ROM's"
         );
     }
 }

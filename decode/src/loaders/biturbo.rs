@@ -140,6 +140,14 @@ pub const SCREEN_END: u8 = 0x9B;
 /// longest list of loads, with its screen fill and texts, takes a few hundred.
 const STEPS: usize = 4096;
 
+/// The most branches the reader follows one inside another, each taken both ways; past it there is
+/// no part. The walk takes a frame of the stack for each, so this, not [`STEPS`], is what keeps it
+/// within a small thread's stack: code that branches at every instruction nests as deep as it
+/// runs. The deepest list of loads, type 3's with its 128K test, its screen fill and its print
+/// loop, nests four; the bound leaves sixteen times that, and at some 3.5 KB a frame in an
+/// unoptimised build takes under half of a 512 KB stack.
+const FORKS: usize = 64;
+
 impl Routine {
     /// The routine whose loops stand at `at` in `image`, if one does: its pieces at their offsets
     /// from where it is entered.
@@ -441,6 +449,9 @@ impl Reader<'_> {
                     let key = (taken, not);
                     if let Some(known) = self.seen.get(&key) {
                         return known.clone();
+                    }
+                    if path.len() >= FORKS {
+                        return Outcome::Fails;
                     }
                     path.push(key.0.clone());
                     let one = self.walk(key.1.clone(), path);
