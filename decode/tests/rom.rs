@@ -12,7 +12,7 @@ use common::bounds::{holds, short_halves, Frame, Quantity, ROM as SAVER};
 use common::rom::{agrees, loads, Loader, Loop};
 use common::{jitter, pulses, speed, wobble};
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::framing::{ONE_ABOVE, ROM, ZERO_PAIR_MOST};
+use tapeti_decode::framing::{ONE_ABOVE, ONE_PAIR_LEAST, ROM, ZERO_PAIR_MOST};
 use tapeti_decode::pulses::of_blocks;
 
 /// How many of the 59 phases something holds at.
@@ -180,6 +180,8 @@ fn a_bit_is_a_one_from_28_reads_and_runs_out_at_80_by_its_position() {
         f64::from([900, 889, 888, 885].map(|c| c + 59 * 27).into_iter().min().unwrap())
     );
     assert!(rom_bounds().contains(&(Quantity::ZeroPair, ZERO_PAIR_MOST, ZERO_PAIR_MOST + 1.0)));
+    // The top of the band: the flag's first bit's, from which a pair reads as a 1 at every phase.
+    assert!(rom_bounds().contains(&(Quantity::OnePair, ONE_PAIR_LEAST, ONE_PAIR_LEAST - 1.0)));
 }
 
 fn standard(data: Vec<u8>) -> Block {

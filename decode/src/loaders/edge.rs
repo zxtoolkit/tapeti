@@ -100,24 +100,52 @@ pub fn table(data: &[u8]) -> Option<Vec<Entry>> {
 /// `None` where no block carries it, every entry has its block, a block is not the length of its
 /// entry or not read whole, or a standard block stands where the next entry's would.
 pub fn asks(blocks: &[Block]) -> Option<usize> {
+    match stand(blocks)? {
+        Stand::Asks(len) => Some(len),
+        Stand::Cut | Stand::Over => None,
+    }
+}
+
+/// Whether the routine's part ended short of its table, so that the blocks behind are still its
+/// saver's.
+///
+/// That is behind a block not read whole at its entry's length, entries left, or behind a block
+/// that names the routine but whose table cannot be read: those blocks are read without an entry
+/// to pair them with.
+pub fn cut(blocks: &[Block]) -> bool {
+    matches!(stand(blocks), Some(Stand::Cut))
+}
+
+/// Where the routine named last among a decode's blocks stands.
+enum Stand {
+    /// The next entry asks this many bytes.
+    Asks(usize),
+    /// A block was not read whole at its entry, or the table cannot be read.
+    Cut,
+    /// Every entry has its block, or a standard block stands in an entry's place: the game loads
+    /// on through the ROM.
+    Over,
+}
+
+fn stand(blocks: &[Block]) -> Option<Stand> {
     let named = |b: &Block| proof::standard(b).is_some_and(|d| recognise(d) == Some(Signature::Edge));
     let start = blocks.iter().rposition(named)?;
-    let table = table(proof::standard(&blocks[start])?)?;
+    let Some(table) = table(proof::standard(&blocks[start])?) else { return Some(Stand::Cut) };
     let mut next = table.iter();
     for b in &blocks[start + 1..] {
         match &b.body {
             Body::Turbo { data, used_bits, .. } => {
-                let entry = next.next()?;
+                let Some(entry) = next.next() else { return Some(Stand::Over) };
                 if *used_bits < 8 || data.len() != entry.tape_len() {
-                    return None;
+                    return Some(Stand::Cut);
                 }
             }
-            Body::Standard { .. } | Body::PureData { .. } => return None,
+            Body::Standard { .. } | Body::PureData { .. } => return Some(Stand::Over),
             // Pauses and raw signal lie between the blocks.
             _ => {}
         }
     }
-    next.next().map(|e| e.tape_len())
+    Some(next.next().map_or(Stand::Over, |e| Stand::Asks(e.tape_len())))
 }
 
 #[cfg(test)]

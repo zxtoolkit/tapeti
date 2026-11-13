@@ -50,18 +50,45 @@ pub struct Measured {
 /// proves nothing either way, can start half a bit early behind a sync pair off the ROM's own. The
 /// bits are the pairs the ROM's bit loop reads from behind that pair to where it stops
 /// (`Bits::pair`).
+///
+/// Where the pulse in front of that pair may be the saver's first sync pulse (`sync_in_front`),
+/// the bits are read from both places, half a bit apart, and the one in step with them is kept.
+/// The saver writes a bit as two equal halves, so in step every pair is one bit's, and half a bit
+/// out a pair holds the halves of two bits, one of each class wherever a 0 and a 1 meet: a pair
+/// between the classes ([`Classes::astride`]). Runs of equal bits pair alike at either phase and
+/// can leave two classes half a bit out as well, so whether the bits are two classes cannot tell
+/// the two readings apart; the pairs astride can. Where both hold as many, the sync loop's own
+/// pair stands.
 pub fn measure(pulses: &[Pulse], b: &RawBlock) -> Option<Measured> {
     let (at, second) = b.sync?;
     let (sync2, start) = rom_pulse(pulses, second)?;
-    let own = || classes(pulses, b, rom_pulse(pulses, at)?.0, sync2, start);
-    // The saver's first sync pulse where the sync loop took it for more pilot (`sync_in_front`):
-    // the sync pair is that pulse and the one the loop took for the first, and the bits begin
-    // at the pulse it took for the second.
-    let in_front = || {
-        let front = sync_in_front(pulses, at, b.pilot_half)?;
-        classes(pulses, b, front, rom_pulse(pulses, at)?.0, second)
-    };
-    in_front().or_else(own)
+    let own = classes(pulses, b, rom_pulse(pulses, at)?.0, sync2, start);
+    // The saver's first sync pulse where the sync loop took it for more pilot: the sync pair is
+    // that pulse and the one the loop took for the first, and the bits begin at the pulse it took
+    // for the second.
+    let in_front = sync_in_front(pulses, at, b.pilot_half)
+        .and_then(|front| classes(pulses, b, front, rom_pulse(pulses, at)?.0, second));
+    // The bits are read from both places, half a bit apart, and the one in step with them is kept,
+    // by the pairs astride. Where both hold as many, the sync loop's own pair stands.
+    match (own, in_front) {
+        // A pair kept from in front is the saver's, in its order, and is written the other way round
+        // ([`Measured::written_sync`]).
+        (Some(own), Some(front)) if front.astride < own.astride => Some(front.measured),
+        (own, front) => own.or(front).map(|c| c.measured),
+    }
+}
+
+/// The two classes of a block's bits, and how many of its pairs lie between them.
+struct Classes {
+    measured: Measured,
+    /// The pairs nearer the sum of a 0 half and a 1 half than either class's pair: a 0 and a 1
+    /// read as one pair, half a bit out.
+    ///
+    /// The saver writes a bit as two equal halves, so in step every pair is one bit's, and half a
+    /// bit out a pair holds the halves of two bits, one of each class wherever a 0 and a 1 meet.
+    /// Runs of equal bits pair alike at either phase and can leave two classes half a bit out as
+    /// well, so whether the bits are two classes cannot tell the two readings apart; these can.
+    astride: usize,
 }
 
 /// The pulse in front of `at`, the one the ROM's sync loop took for its first sync pulse, where
@@ -90,7 +117,7 @@ fn sync_in_front(pulses: &[Pulse], at: usize, pilot_half: f64) -> Option<f64> {
 /// (`ROM_ZERO_PAIR_LEAST`), every pair over that midpoint counts as the longer class, up to the
 /// shortest pair a lost lobe leaves ([`Scheme::merged_pair_least`]): a saver whose 1 bit is more
 /// than twice its 0, 1,392 to 1,461 T against 615 T, or whose 1 pair lies in the ROM's band.
-fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize) -> Option<Measured> {
+fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize) -> Option<Classes> {
     let speed = ROM.speed(b.pilot_half);
     // A pair counts from [`GLITCH_MOST`], under which two pulses are a glitch the bit loop folds
     // into the half before them: savers write 0 bits shorter than any the ROM loads at every
@@ -131,16 +158,24 @@ fn classes(pulses: &[Pulse], b: &RawBlock, sync1: f64, sync2: f64, start: usize)
     // The ROM reads such a block's 1 bits as 1s or by the phase, and its 0 bits as 0s; but a 1 that
     // long against its 0 is a pilot's half at the speed the ROM's 2:1 bit loop takes the bits to
     // run at, so two 0xFF bytes end its reading as the next block's pilot (`tone_at`).
-    two(short, long).or_else(|| {
-        // The 0s are the pairs under the midpoint of the shortest and the band's bottom, the 1s every
-        // pair over it, under the band or over it: where the 1 pair lies about the band's bottom, a
-        // whole number of samples puts a few of them under it.
-        let split = (pairs[0] + most) / 2.0;
-        let (zeros, under) = pairs.split_at(pairs.partition_point(|&t| t <= split));
-        let mut ones: Vec<f64> = under.iter().chain(&over).copied().collect();
-        ones.sort_by(f64::total_cmp);
-        (median(zeros) < speed.of(ROM_ZERO_PAIR_LEAST)).then(|| two(zeros, &ones)).flatten()
-    })
+    two(short, long)
+        .or_else(|| {
+            // The 0s are the pairs under the midpoint of the shortest and the band's bottom, the 1s every
+            // pair over it, under the band or over it: where the 1 pair lies about the band's bottom, a
+            // whole number of samples puts a few of them under it.
+            let split = (pairs[0] + most) / 2.0;
+            let (zeros, under) = pairs.split_at(pairs.partition_point(|&t| t <= split));
+            let mut ones: Vec<f64> = under.iter().chain(&over).copied().collect();
+            ones.sort_by(f64::total_cmp);
+            (median(zeros) < speed.of(ROM_ZERO_PAIR_LEAST)).then(|| two(zeros, &ones)).flatten()
+        })
+        .map(|measured| {
+            // Nearer a 0 half and a 1 half's sum than either class's pair.
+            let (zero, one) = (measured.zero, measured.one);
+            let (low, high) = (1.5 * zero + 0.5 * one, 0.5 * zero + 1.5 * one);
+            let astride = pairs.iter().chain(&over).filter(|&&t| t > low && t < high).count();
+            Classes { measured, astride }
+        })
 }
 
 /// The shortest 0 bit's pair the ROM's saver writes that hiss can leave: its 1,710 T less as far
@@ -331,11 +366,14 @@ mod tests {
     fn a_first_sync_pulse_the_roms_loop_takes_for_pilot_is_the_sync_pairs_first() {
         // A first sync pulse past the ROM's 1,048 T, under the pilot by more than hiss moves a half,
         // with a short second: the ROM takes the second for its first sync pulse and the first data
-        // half for its second, half a bit out. The bits are measured from behind the saver's pair.
-        for (sync, zero, one) in
+        // half for its second. Runs of equal bits pair into two classes half a bit out as well.
+        let runs = [bytes(300), vec![0x0F; 300], [0x00, 0xFF].repeat(150)];
+        for ((sync, zero, one), data) in
             [([1050, 403], 571, 1144), ([1368, 241], 625, 1250), ([1050, 525], 576, 1121)]
+                .into_iter()
+                .flat_map(|t| runs.iter().map(move |d| (t, d)))
         {
-            let (b, m) = measured(&block(2400, sync, zero, one, &bytes(300)));
+            let (b, m) = measured(&block(2400, sync, zero, one, data));
             assert_eq!(b.sync.map(|(at, _)| at), Some(1 + 2400 + 1), "the ROM's sync loop, {sync:?}");
             let want = Measured {
                 pilot: 2168.0,
@@ -356,6 +394,22 @@ mod tests {
         // The ROM's own first sync pulse is the sync loop's, and the scheme's window the ROM's.
         let (_, m) = measured(&block(2400, [667, 735], 564, 1129, &bytes(300)));
         assert_eq!(m.unwrap().scheme().sync_most_reads, ROM.sync_most_reads);
+    }
+
+    #[test]
+    fn a_short_last_pilot_pulse_in_front_of_the_roms_own_sync_is_pilot() {
+        // The pilot's last pulse 1,900 T, under its half by more than hiss moves one: read as the
+        // first sync pulse, the bits behind it would be half a bit out, and runs of equal bits
+        // would still pair into two classes. The bits behind the ROM's own pair are in step.
+        for data in [bytes(300), vec![0x0F; 300], [0x00, 0xFF].repeat(150)] {
+            let mut v = block(2400, [667, 735], 564, 1129, &data);
+            assert_eq!(v[2400], 2168);
+            v[2400] = 1900;
+            let (b, m) = measured(&v);
+            assert_eq!(b.sync.map(|(at, _)| at), Some(1 + 2400), "the ROM's sync loop");
+            let want = Measured { pilot: 2168.0, sync1: 667.0, sync2: 735.0, zero: 564.0, one: 1129.0 };
+            assert_eq!(m.map(|m| Measured { pilot: 2168.0, ..m }), Some(want), "{:02X?}", &data[..2]);
+        }
     }
 
     #[test]

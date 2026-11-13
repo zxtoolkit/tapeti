@@ -124,7 +124,7 @@ use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
+use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
 use tapeti_decode::framing::SHORT_LEADER_PAIRS;
 use tapeti_decode::pulses::of_blocks;
 use tapeti_decode::waveform::filter::Filter;
@@ -478,6 +478,95 @@ fn a_standard_block_between_groups_is_the_roms_and_the_part_goes_on_behind_it() 
     }
 }
 
+/// The tape of [`a_standard_block_between_groups_is_the_roms_and_the_part_goes_on_behind_it`] with
+/// a game's own block of 1,536 bytes between the groups, `pause` ms behind it.
+fn between_groups(pause: u16) -> Vec<Block> {
+    let mut tape = front(POLI_37);
+    tape.extend(group_of(POLI_37, 1, 3, 1927, 8, 3000, 60));
+    tape.push(standard(framed(0xFF, &payload(60, 1534)), pause));
+    tape.extend(group_of(POLI_37, 2, 3, 1927, 8, 3000, 70));
+    tape
+}
+
+/// Where the between-groups block's pilot starts in `t`: the third run of a data block's pilot
+/// (the BASIC block's, the loader block's, then that one's).
+fn between_pilot(t: &[u64]) -> usize {
+    let runs: Vec<_> = pilot_runs(t).into_iter().filter(|&(_, n)| (3000..4000).contains(&n)).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    runs[2].0
+}
+
+#[test]
+fn a_click_in_the_pilot_of_a_standard_block_between_groups_leaves_it_the_roms() {
+    // The click splits the pilot's 21st half-wave in three, the sum unchanged, or four pulses stand in
+    // front of the tone: the loader's lock, which counts one leader pair, lies in front of the ROM's on
+    // the same tone, both readings' bytes beginning at one pulse: one pilot, the longer block proving itself.
+    let tape = between_groups(1000);
+    let t = lengths(&of_blocks(&tape).unwrap());
+    let s = between_pilot(&t);
+    let mut clicked = t.clone();
+    clicked.splice(s + 19..s + 20, [800, 300, 1068]);
+    let mut noise = t.clone();
+    noise.splice(s..s, [2168, 2168, 700, 700]);
+    for (what, l) in [("click", clicked), ("noise", noise)] {
+        let got = decode_lengths(&l);
+        same(&got, &tape).unwrap_or_else(|e| panic!("{what}: {e}\n{:?}", got.findings));
+    }
+}
+
+#[test]
+fn a_standard_block_between_groups_whose_checksum_fails_is_still_the_roms_whole_block() {
+    // One data bit flipped, the parity byte as saved: the loader's 37 bytes fail their parity, and
+    // the ROM's reading runs on to the block's end. With no pause in front of the next group's
+    // tone the ROM's reading stops at that tone all the same.
+    for pause in [1000, 0] {
+        let mut tape = between_groups(pause);
+        let Body::Standard { data, .. } = &mut tape[9].body else { unreachable!() };
+        data[500] ^= 0x10;
+        let want = data.clone();
+        let got = decode(&tape, Loaders::Recognised);
+        let at =
+            got.blocks.iter().position(|b| matches!(&b.body, Body::Standard { data, .. } if *data == want));
+        let at = at.unwrap_or_else(|| panic!("{pause}: {:?}\n{:?}", got.blocks, got.findings));
+        assert!(got.findings.contains(&Finding::BadChecksum { block: at }), "{pause}: {:?}", got.findings);
+        assert_eq!(
+            read_by(&got).0.iter().filter(|&&(_, c)| c == Some(true)).count(),
+            6,
+            "{pause}: {:?}",
+            got.findings
+        );
+    }
+}
+
+#[test]
+fn a_standard_block_between_groups_with_a_lost_lobe_stays_the_roms() {
+    // Two half-waves of a 0 bit 500 bytes in run together into one: the ROM's reading is a bit out
+    // of step from there, fails its checksum and stops; what is left of the block is said lost, no
+    // sub-block of 37 bytes is cut out of it, and the group behind reads whole.
+    let tape = between_groups(1000);
+    let mut t = lengths(&of_blocks(&tape).unwrap());
+    let s = between_pilot(&t);
+    let sync = (s..t.len() - 1).find(|&i| t[i] == 667 && t[i + 1] == 735).unwrap();
+    let at = (sync + 2 + 16 * 500..).find(|&i| t[i] == 855 && t[i + 1] == 855).unwrap();
+    t.splice(at..at + 2, [1710]);
+    let got = decode_lengths(&t);
+    // The standard block between the groups: behind the first group's three sub-blocks.
+    let first = read_by(&got).0[2].0;
+    let at = (first + 1..got.blocks.len()).find(|&i| matches!(got.blocks[i].body, Body::Standard { .. }));
+    let at = at.unwrap_or_else(|| panic!("{:?}\n{:?}", got.blocks, got.findings));
+    assert!(got.findings.contains(&Finding::BadChecksum { block: at }), "{:?}", got.findings);
+    assert!(
+        got.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Lost { block: Some(b), what: Loss::Rest, .. } if *b == at)),
+        "{:?}",
+        got.findings
+    );
+    let read = read_by(&got).0;
+    assert_eq!(read.len(), 6, "{:?}", got.findings);
+    assert!(read.iter().all(|&(_, c)| c == Some(true)), "{:?}", got.findings);
+}
+
 #[test]
 fn a_rom_header_behind_the_part_hands_the_tape_back() {
     let mut tape = front(DINA);
@@ -575,6 +664,90 @@ fn a_dropout_inside_a_sub_block_is_read_on_behind_it_and_the_next_sub_block_read
         "{:?}",
         got.findings
     );
+}
+
+/// Where each run of the ROM's pilot half-waves (2,168 T) starts in `t`, and how long it is.
+fn pilot_runs(t: &[u64]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let s = i;
+        while i < t.len() && t[i] == 2168 {
+            i += 1;
+        }
+        if i > s {
+            runs.push((s, i - s));
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// `t` with six pulses in front of the pilot starting at `s`, behind the pause: an unchecked pair,
+/// a leader pair and a sync pair, a whole lock to the routine, which then reads the pilot behind
+/// as 1 bits. Two ways: the noise behind the pulse that ends the pause, which holds the pilot's
+/// first half-wave, and that half-wave split off behind the noise.
+fn with_locking_noise(t: &[u64], s: usize) -> [Vec<u64>; 2] {
+    let noise = [2168, 2168, 2168, 2168, 700, 700];
+    let mut merged = t.to_vec();
+    merged.splice(s..s, noise);
+    let mut split = t.to_vec();
+    let mut between = vec![t[s - 1] - 2168];
+    between.extend(noise);
+    between.push(2168);
+    split.splice(s - 1..s, between);
+    [merged, split]
+}
+
+/// Whether Dinaload read a block of exactly `bytes` with its parity holding.
+fn read_clean(got: &Decoded, bytes: &[u8]) -> bool {
+    read_by(got).0.iter().any(|&(b, c)| c == Some(true) && bytes_of(&got.blocks[b]) == Some(bytes))
+}
+
+fn decode_lengths(t: &[u64]) -> Decoded {
+    decode_pulses_as(Loaders::Recognised, &pulses(t), 3_500_000, &mut |_| {}, &AtomicBool::new(false))
+        .unwrap()
+}
+
+#[test]
+fn a_whole_false_lock_in_front_of_a_23_half_wave_pilot_gives_way_to_the_sub_block_behind() {
+    // The false lock reads the pilot's pairs as 1s, the flag `FFh` among them, and on to the length
+    // asked through the sub-block's own bits; its parity fails, and the lock behind it holds.
+    let mut tape = front(DINA);
+    tape.extend([group(DINA.stem(), 1), turbo(saved(DINA, 150), 3220, 8), turbo(saved(DINA, 151), 23, 1000)]);
+    tape.push(group_end());
+    let t = lengths(&of_blocks(&tape).unwrap());
+    let runs: Vec<_> = pilot_runs(&t).into_iter().filter(|&(_, n)| (20..=24).contains(&n)).collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let sub_blocks = [saved(DINA, 150), saved(DINA, 151)];
+    for noisy in with_locking_noise(&t, runs[0].0) {
+        let got = decode_lengths(&noisy);
+        assert!(read_clean(&got, &saved(DINA, 151)), "{:?}\n{:?}", got.blocks, got.findings);
+        for b in &got.blocks {
+            if let Body::Turbo { data, .. } = &b.body {
+                assert!(sub_blocks.contains(data), "{:?}", got.findings);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_false_lock_whose_flag_fails_in_front_of_a_13_half_wave_pilot_leaves_the_sub_block_behind() {
+    // Behind 13 half-waves the false lock's flag reads `FEh`, and the pilot and its sync lie inside
+    // that byte's sixteen pulses: the search goes on from behind the false lock's sync.
+    let mut tape = front(DINA);
+    tape.extend(group_of(DINA, 1, 3, 3220, 8, 1000, 160));
+    let t = lengths(&of_blocks(&tape).unwrap());
+    let tone = pilot_runs(&t).into_iter().find(|&(_, n)| n > 3000 && n < 3300).unwrap().0;
+    let (s, _) = pilot_runs(&t).into_iter().find(|&(at, n)| at > tone && (11..=13).contains(&n)).unwrap();
+    for noisy in with_locking_noise(&t, s) {
+        let got = decode_lengths(&noisy);
+        assert_eq!(read_by(&got).0.len(), 3, "{:?}\n{:?}", got.blocks, got.findings);
+        for seed in 160..163 {
+            assert!(read_clean(&got, &saved(DINA, seed)), "{seed}: {:?}", got.findings);
+        }
+    }
 }
 
 #[test]

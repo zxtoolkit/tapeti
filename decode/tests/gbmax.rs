@@ -136,6 +136,17 @@ fn the_signature_is_the_routines_edge_routine_and_its_bit_loops_compare() {
     assert_eq!(Loaders::all().last(), Some(&Loaders::Only(By::GbMax)));
 }
 
+#[test]
+fn a_block_carrying_the_routine_and_biturbo_s_text_is_named_by_the_routine() {
+    // `G.B. MAX` at 0x49, where Biturbo's part headers carry it, names Biturbo alone; with the
+    // routine behind it, 40 bytes Biturbo's routines do not hold, the block is G.B. Max's.
+    let text: (usize, &[u8]) = (0x49, b"G.B. MAX");
+    assert_eq!(recognise(&basic(&[text])), Some(Signature::Biturbo));
+    let at = 0x81;
+    let both = basic(&[text, (at + GB_MAX_EDGE_AT, &GB_MAX_EDGE), (at + GB_MAX_COMPARE_AT, &GB_MAX_COMPARE)]);
+    assert_eq!((recognise(&both), gb_max_routine(&both)), (Some(Signature::GbMax), Some(at)));
+}
+
 // ---- the reading -------------------------------------------------------------------------
 
 use std::sync::atomic::AtomicBool;

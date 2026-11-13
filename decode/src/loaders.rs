@@ -1037,6 +1037,11 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     if placed(&SOFTLOCK_CODE) {
         return Some(Signature::Softlock);
     }
+    // In front of Biturbo's text, which G.B. Max's plain loader may carry too: the routine is 40
+    // bytes Biturbo's routines do not hold.
+    if gb_max_routine(data).is_some() {
+        return Some(Signature::GbMax);
+    }
     let (text, within, longer) = BITURBO_TEXT;
     let head = &data[..data.len().min(within + text.len())];
     if (data.len() > longer && head.windows(text.len()).any(|w| w == text)) || placed(&BITURBO_II_TEXTS) {
@@ -1050,9 +1055,6 @@ pub fn recognise(data: &[u8]) -> Option<Signature> {
     }
     if edge::routine(data).is_some() {
         return Some(Signature::Edge);
-    }
-    if gb_max_routine(data).is_some() {
-        return Some(Signature::GbMax);
     }
     dinaload::stream(data).map(|s| s.signature)
 }

@@ -450,6 +450,55 @@ fn a_sub_block_followed_by_1_bits_stops_at_its_length() {
     assert!(matches!(got.blocks.last().map(|b| &b.body), Some(Body::GroupEnd)), "{:?}", got.blocks.last());
 }
 
+#[test]
+fn a_headerless_rom_block_behind_group_1_whose_first_bytes_are_0_is_the_roms() {
+    // Behind the group's end the walk probes for group 2 at 0x10B bytes. A standard block of 1,000
+    // bytes of filler, and one of 1,000 0x00 bytes, whose bytes 2 to 0x109 a group's first sub-block's
+    // check holds over: the ROM's reading runs on past the ask and proves itself.
+    for body in [payload(77, 1000), vec![0x00; 1000]] {
+        let mut d = vec![0xFF];
+        d.extend(&body);
+        d.push(d.iter().fold(0, |x, &b| x ^ b));
+        let mut t = front([0x15, 0xFF]);
+        t.extend(group_1());
+        t.push(standard(d.clone(), 1000));
+        let got = decode(&t, Loaders::Recognised);
+        same(&got, &t).unwrap_or_else(|e| panic!("{:02x?}: {e}\n{:?}", &body[..4], got.findings));
+    }
+}
+
+#[test]
+fn a_rom_header_behind_a_chain_broken_off_follows_the_groups_end() {
+    // Group 1 whole, then broken off behind its second sub-block: a ROM header and its block behind
+    // either, the header's pause 1 s, and 3 s. The header is the ROM's, honoured, and stands behind
+    // the group's end with no false `Short`.
+    for (count, pause) in [(4, 1000), (2, 1000), (2, 3000)] {
+        let mut t = front([0x15, 0xFF]);
+        let mut chain: Vec<Block> = group_1().into_iter().take(1 + count).collect();
+        if let Some(Body::Turbo { pause: p, .. }) = chain.last_mut().map(|b| &mut b.body) {
+            *p = 1000;
+        }
+        t.extend(chain);
+        let header = header(3, "next", 0x200);
+        t.push(Block::new(match header.body {
+            Body::Standard { data, .. } => Body::Standard { data, pause },
+            _ => unreachable!(),
+        }));
+        let mut d = vec![0xFF];
+        d.extend(payload(30, 0x200));
+        d.push(d.iter().fold(0, |x, &b| x ^ b));
+        t.push(standard(d, 1000));
+        let got = decode(&t, Loaders::Recognised);
+        let blocks = without_signal(&got);
+        let at = blocks
+            .iter()
+            .rposition(|b| matches!(b.body, Body::Standard { ref data, .. } if data.len() == 19));
+        let at = at.unwrap_or_else(|| panic!("{count}, {pause}: {:?}", got.blocks));
+        assert!(matches!(blocks[at - 1].body, Body::GroupEnd), "{count}, {pause}: {:?}", blocks);
+        assert!(!got.findings.iter().any(Finding::is_problem), "{count}, {pause}: {:?}", got.findings);
+    }
+}
+
 /// Where a sub-block of [`with_a_run`] holds two `FF` bytes in a row.
 const RUN: usize = 0x80;
 

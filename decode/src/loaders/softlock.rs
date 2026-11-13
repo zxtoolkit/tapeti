@@ -296,6 +296,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
         blocks,
         findings,
         lock: lock.lock,
+        bits_from: lock.lock,
         end: at,
         bits_end: at,
         pilot_half: lock.pilot_half,

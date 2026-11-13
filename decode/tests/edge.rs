@@ -511,6 +511,32 @@ fn a_block_cut_by_the_recordings_end_is_the_loaders_as_far_as_it_goes_and_ends_t
 }
 
 #[test]
+fn the_block_behind_a_block_cut_short_is_read_by_the_routines_saver_s_timings() {
+    // A splice 100 bytes into the first block: 20 bytes' pulses become one of 10,000 T, too long
+    // a gap to read on through. The part ends at that block, and the game's block behind it is
+    // still the routine's saver's, read by the row.
+    let t = tape(&[SCREEN, GAME], 250, 1000, 10);
+    let mut l = lengths(&of_blocks(&t).unwrap());
+    let sync = (0..l.len() - 1).filter(|&i| l[i] == 667 && l[i + 1] == 735).nth(2).unwrap();
+    let at = sync + 2 + 16 * 100;
+    l.splice(at..at + 320, [10_000]);
+    let got = decode_pulses_as(
+        Loaders::Recognised,
+        &common::pulses(&l),
+        3_500_000,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let game = bytes_of(&t[3]).unwrap();
+    let at = got.blocks.iter().position(
+        |b| matches!(&b.body, Body::Turbo { data, zero: 550, one: 1100, used_bits: 8, .. } if data == game),
+    );
+    let at = at.unwrap_or_else(|| panic!("{:?}\n{:?}", got.blocks, got.findings));
+    assert!(read_by(&got).0.contains(&(at, Some(true))), "{:?}", got.findings);
+}
+
+#[test]
 fn a_standard_block_in_an_entrys_place_is_the_roms_and_ends_the_part() {
     // A ROM block a byte longer than the second entry, and one as long: the loader's lock reads its
     // pairs as 1 bits, bytes of 0xFF to the length asked or short of it, and the ROM's reading
@@ -524,6 +550,75 @@ fn a_standard_block_in_an_entrys_place_is_the_roms_and_ends_the_part() {
         same(&got, &t).unwrap_or_else(|e| panic!("{extra}: {e}\n{:?}", got.findings));
         assert_eq!(read_by(&got).0, vec![(2, Some(true))], "{extra}: {:?}", got.findings);
         no_problem(&got);
+    }
+}
+
+#[test]
+fn a_standard_block_shorter_than_its_entry_is_the_roms_and_ends_the_part() {
+    // The loader reads the ROM's pairs as 1 bits and stops short of the entry with the block; the
+    // ROM's reading proves itself at the ROM's saver's timing.
+    let mut t = front(&routine_at(0xFF00, 0xFFC7, &[SCREEN, GAME], 0x6100), 0xFF00);
+    t.push(turbo(saved(&payload(60, 300)), 250, 0));
+    t.push(standard(framed(0xFF, &payload(61, 900)), 1000));
+    let got = decode(&t, Loaders::Recognised);
+    same(&got, &t).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
+    assert_eq!(read_by(&got).0, vec![(2, Some(true))], "{:?}", got.findings);
+    no_problem(&got);
+}
+
+#[test]
+fn a_rom_header_named_with_control_codes_in_an_entrys_place_is_the_roms() {
+    // A printable name, then one opening with `INK 2` (`Proof::Trivial`, but a header the ROM
+    // honours), the header's pause 1 s and 3 s: the header and the block it asks for are the ROM's.
+    for (name, pause) in [("demo", 1000), ("\x10\x02demo", 1000), ("\x10\x02demo", 3000)] {
+        let mut t = front(&routine_at(0xFF00, 0xFFC7, &[SCREEN, GAME], 0x6100), 0xFF00);
+        let Body::Standard { data: header, .. } = rom_header(3, name, 0x200, 0x8000).body else {
+            unreachable!()
+        };
+        t.push(standard(header, pause));
+        t.push(standard(framed(0xFF, &payload(30, 0x200)), 1000));
+        let got = decode(&t, Loaders::Recognised);
+        same(&got, &t).unwrap_or_else(|e| panic!("{name:?}, {pause}: {e}\n{:?}", got.findings));
+        assert!(turbo_blocks(&got).is_empty(), "{name:?}, {pause}: {:?}", got.blocks);
+    }
+}
+
+/// `data` at the ROM's timings behind `pilot` half-waves, as a turbo block writes it.
+fn rom_timed(data: Vec<u8>, pilot: u16) -> Block {
+    Block::new(Body::Turbo {
+        pilot: 2168,
+        sync1: 667,
+        sync2: 735,
+        zero: 855,
+        one: 1710,
+        pilot_len: pilot,
+        used_bits: 8,
+        pause: 1000,
+        data,
+    })
+}
+
+#[test]
+fn under_edge_alone_a_rom_block_behind_a_short_pilot_is_the_roms() {
+    // A leader the ROM's lock calls short and Edge's row's takes whole: the ROM's reading of a header
+    // behind 160 or 300 half-waves, or of a headerless block proving itself behind 300 (100 pairs or
+    // more, where it stands on its own proof), is not Edge's bytes, the row reading the ROM's pairs as 1s.
+    let Body::Standard { data: header, .. } = rom_header(3, "demo", 0x200, 0x8000).body else {
+        unreachable!()
+    };
+    let block = framed(0xFF, &payload(40, 0x200));
+    for (pilot, first) in [(160, header.clone()), (300, header.clone()), (300, block.clone())] {
+        {
+            let t = [rom_timed(first.clone(), pilot), standard(block.clone(), 1000)];
+            let got = decode(&t, Loaders::Only(By::Edge));
+            let read: Vec<&Block> = read_blocks(&got);
+            assert!(
+                matches!(read.first().map(|b| &b.body), Some(Body::Standard { data, .. }) if *data == first),
+                "{pilot}: {:?}\n{:?}",
+                got.blocks,
+                got.findings
+            );
+        }
     }
 }
 

@@ -2194,6 +2194,7 @@ fn written(
         blocks,
         findings,
         lock,
+        bits_from: lock,
         end,
         bits_end: end,
         pilot_half,

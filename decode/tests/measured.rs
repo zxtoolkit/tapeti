@@ -19,9 +19,10 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, tape_band, Channels, Decoded, Finding};
+use tapeti_decode::framing::{measure, next_block, ROM};
 use tapeti_decode::loaders::speedlock::{group_name, Marker, MARKERS};
 use tapeti_decode::loaders::{Loader as By, Loaders};
-use tapeti_decode::pulses::{of_blocks, Pulse};
+use tapeti_decode::pulses::{from_tstates, of_blocks, Pulse};
 use tapeti_decode::waveform::filter::Filter;
 
 fn checksummed(mut data: Vec<u8>) -> Vec<u8> {
@@ -304,6 +305,66 @@ fn a_first_sync_pulse_the_rom_takes_for_pilot_is_measured_as_the_saver_s() {
 }
 
 #[test]
+fn a_short_last_pilot_pulse_in_front_of_the_rom_s_own_sync_is_not_taken_for_the_sync() {
+    // The pilot's last pulse 1,900 T, under its half by more than hiss moves one, in front of the
+    // ROM's own sync pair: read from behind it as a sync pair's first, the bits would be half a
+    // bit out, and 0x0F's runs would still pair into two classes.
+    let data = vec![0x0F; 300];
+    let mut v = vec![350_000];
+    v.extend(std::iter::repeat_n(2168, 2400));
+    v.extend([667, 735]);
+    for &byte in &data {
+        for k in (0..8).rev() {
+            let half = if byte >> k & 1 == 1 { 1129 } else { 564 };
+            v.extend([half, half]);
+        }
+    }
+    v.push(3_500_000);
+    for (what, last) in [("clean", 2168), ("last pilot pulse 1,900 T", 1900)] {
+        v[2400] = last;
+        let got = decode_on(&from_tstates(&v), Loaders::Recognised);
+        let Some(Body::Turbo { sync1, sync2, zero, one, data: read, .. }) =
+            got.blocks.first().map(|b| &b.body)
+        else {
+            panic!("{what}: {:?}", got.blocks)
+        };
+        assert_eq!((*sync1, *sync2, *zero, *one), (667, 735, 564, 1129), "{what}");
+        assert_eq!(read, &data, "{what}");
+        assert_eq!(got.blocks.len(), 1, "{what}: {:?}", got.blocks);
+        assert_eq!(measured(&got).0.len(), 1, "{what}: {:?}", got.findings);
+        no_problem(&got);
+    }
+}
+
+#[test]
+fn a_trailing_pair_behind_a_measured_block_the_rom_reads_too_leaves_it_measured() {
+    // A second-frame block whose check byte does not fold it to 0, then two pulses of 2,300 T and
+    // silence: the ROM's loop, whose timeout is longer than the measured scheme's below the ROM's
+    // speed, reads one pair more, and that says nothing of whose block it is.
+    let mut data = vec![0x88];
+    data.extend(bytes(299, 3));
+    assert!(data.windows(2).all(|w| w != [0xFF, 0xFF]) && data.iter().fold(0, |x, &d| x ^ d) != 0);
+    for tail in [&[][..], &[2300, 2300][..]] {
+        let mut v = vec![350_000];
+        v.extend(std::iter::repeat_n(2165, 3219));
+        v.extend([714, 714]);
+        for &byte in &data {
+            for k in (0..8).rev() {
+                let half = if byte >> k & 1 == 1 { 1459 } else { 615 };
+                v.extend([half, half]);
+            }
+        }
+        v.extend(tail);
+        v.push(3_500_000);
+        let got = decode_on(&from_tstates(&v), Loaders::Recognised);
+        assert_eq!(got.blocks.len(), 1, "{tail:?}: {:?}", got.blocks);
+        assert_eq!(measured(&got).0.len(), 1, "{tail:?}: {:?}", got.findings);
+        let read = bytes_of(&got.blocks);
+        assert!(read[0].starts_with(&data) && read[0].len() <= data.len() + 1, "{tail:?}: {:?}", got.blocks);
+    }
+}
+
+#[test]
 fn a_1_bit_more_than_twice_the_0_reads_on_past_two_0xff_bytes() {
     // A 1 bit 2.26 to 2.37 times the 0: under the ROM's bit loop, which takes its 1 for twice its
     // 0, two 0xFF bytes sum to a pilot at the speed the bits seem to run at, and the ROM's
@@ -387,6 +448,83 @@ fn a_1_pair_about_the_band_s_bottom_is_measured_however_the_samples_part_it() {
     }
 }
 
+/// The data of every turbo block of `got`, in order.
+fn turbo_data(got: &Decoded) -> Vec<Vec<u8>> {
+    got.blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            Body::Turbo { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_measured_block_whose_bytes_up_to_two_0xff_check_out_reads_whole() {
+    // The ROM's reading ends at the first of two 0xFF bytes; where the bytes in front of them
+    // fold to 0, its checksum holds, and it is still the first bytes of the measured block.
+    let block = framed_wrongly(2165, [714, 714], 615, 1459, 3000);
+    let with = |data: &[u8]| {
+        let mut b = block.clone();
+        if let Body::Turbo { data: d, .. } = &mut b.body {
+            *d = data.to_vec();
+        }
+        b
+    };
+    let Body::Turbo { data, .. } = &block.body else { unreachable!() };
+    let mut data = data.clone();
+    let got = decode(&[with(&data)], Loaders::Recognised);
+    assert_eq!(turbo_data(&got), [data.clone()], "{:?}", got.findings);
+    assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
+    let rom = decode(&[with(&data)], Loaders::Only(By::Rom));
+    let Body::Standard { data: cut, .. } = &rom.blocks[0].body else { panic!("{:?}", rom.blocks[0]) };
+    let n = cut.len();
+    assert_eq!(&cut[..], &data[..n], "the ROM reads the block's first {n} bytes");
+
+    data[20] ^= data[..n].iter().fold(0, |x, &d| x ^ d);
+    assert_eq!(data[..n].iter().fold(0, |x, &d| x ^ d), 0);
+    let got = decode(&[with(&data)], Loaders::Recognised);
+    assert_eq!(turbo_data(&got), [data], "{:?}", got.findings);
+    assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
+}
+
+#[test]
+fn a_click_among_bits_whose_1_pair_lies_over_the_rom_s_band_is_still_measured() {
+    // A 0 half of 615 T split into 50, 500 and 65 T among bits whose 1 pair lies over the ROM's
+    // band: pairs of 550 and 680 T lie beside the 0s', and the classes are still the saver's two.
+    let Body::Turbo { data, .. } = framed_wrongly(2165, [714, 714], 615, 1459, 3000).body else {
+        unreachable!()
+    };
+    let mut clean = vec![350_000];
+    clean.extend(std::iter::repeat_n(2165, 3219));
+    clean.extend([714, 714]);
+    for &byte in &data {
+        for k in (0..8).rev() {
+            let half = if byte >> k & 1 == 1 { 1459 } else { 615 };
+            clean.extend([half, half]);
+        }
+    }
+    clean.push(3_500_000);
+    // The first half of byte 1's first bit, a 0.
+    let at = 1 + 3219 + 2 + 16;
+    assert_eq!((data[1] >> 7, clean[at], clean[at + 1]), (0, 615, 615));
+    let mut click = clean.clone();
+    click.splice(at..at + 1, [50, 500, 65]);
+    for (what, v) in [("clean", clean), ("a click", click)] {
+        let p = from_tstates(&v);
+        let b = next_block(&p, 0, None, &ROM, &AtomicBool::new(false)).expect("the ROM locks");
+        let m = measure(&p, &b).unwrap_or_else(|| panic!("{what}: nothing measured"));
+        assert!((m.zero - 615.0).abs() <= 10.0 && (m.one - 1459.0).abs() <= 10.0, "{what}: {m:?}");
+        let got = decode_on(&p, Loaders::Recognised);
+        assert_eq!(measured(&got).0.len(), 1, "{what}: {:?}", got.findings);
+        // The click adds a pair, a 0 bit, so the bytes in front of it are all that read as saved.
+        let read = turbo_data(&got);
+        assert!(read.len() == 1 && read[0][0] == data[0], "{what}: {:?}", got.blocks);
+        let Body::Turbo { zero, one, .. } = &got.blocks[0].body else { unreachable!() };
+        assert!(zero.abs_diff(615) <= 10 && one.abs_diff(1459) <= 10, "{what}: {:?}", got.blocks[0]);
+    }
+}
+
 // ---- what shuts the route ---------------------------------------------------------------------
 
 #[test]
@@ -429,6 +567,41 @@ fn a_short_leader_shuts_the_route() {
     let got = decode(&tape, Loaders::Recognised);
     assert_eq!(measured(&got), (vec![(0, Some(By::Alkatraz))], vec![]), "{:?}", got.findings);
     assert!(got.findings.contains(&Finding::RawSignal { block: 1 }), "{:?}", got.findings);
+}
+
+#[test]
+fn a_short_leader_between_two_measured_blocks_stays_raw_signal() {
+    // The measured scheme's lock from behind the first block finds the short leader before the
+    // ROM's lock on the third block's pilot: that is not the pilot measured, and is not read at
+    // its timings.
+    let (a, c) = (bytes(3000, 1), bytes(1500, 3));
+    let tape = vec![turbo(a.clone()), turbo_at(564, 1129, 137, 8, 1000, bytes(2000, 2)), turbo(c.clone())];
+    let got = decode(&tape, Loaders::Recognised);
+    assert_eq!(bytes_of(&got.blocks), [a, c], "{:?}", got.blocks);
+    assert_eq!(measured(&got).0.iter().map(|m| m.0).collect::<Vec<_>>(), [0, 2], "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::RawSignal { block: 1 }), "{:?}", got.findings);
+}
+
+#[test]
+fn a_rom_block_behind_a_short_leader_between_two_measured_blocks_is_no_turbo_block() {
+    // A ROM-timed block whose checksum fails, behind 137 pilot pulses, between two measured
+    // blocks: it is not written at the third block's timings.
+    let (a, c) = (bytes(3000, 1), bytes(1500, 3));
+    let mut rom = vec![0xFF];
+    rom.extend(bytes(300, 5));
+    rom.push(rom.iter().fold(0x5A, |x, &d| x ^ d));
+    let tape = vec![turbo(a.clone()), turbo_at(855, 1710, 137, 8, 1000, rom), turbo(c.clone())];
+    let got = decode(&tape, Loaders::Recognised);
+    let turbo_data: Vec<_> = got
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            Body::Turbo { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turbo_data, [a, c], "{:?}", got.blocks);
+    assert_eq!(measured(&got).0.len(), 2, "{:?}", got.findings);
 }
 
 // ---- the shapes of a joint with no pause --------------------------------------------------

@@ -206,10 +206,17 @@ pub(crate) fn next_sub_block(
     cancel: &AtomicBool,
 ) -> Option<(RawBlock, bool)> {
     let mut start = from;
+    // A whole reading whose parity fails, kept while the locks inside its pulses are tried.
+    let mut failed: Option<RawBlock> = None;
     loop {
         // The routine's lock is a search, an unchecked pair and one leader pair, the ROM's sync loop and
         // the ROM's bits ([`DINALOAD`]), found by `next_block`.
-        let b = next_block(pulses, start, Some(len), &DINALOAD, cancel)?;
+        let Some(b) = next_block(pulses, start, Some(len), &DINALOAD, cancel) else {
+            return failed.map(|f| (f, true));
+        };
+        if let Some(f) = failed.take_if(|f| b.lock >= f.end) {
+            return Some((f, true));
+        }
         // In bytes nobody read a 1 bit is a leader pair to it and the next 0 a sync, so a lock counts only
         // by what it reads behind it, as the routine takes it: the flag `FFh`, which its head compares
         // (`LD A,FFh`), and the bytes to the length.
@@ -217,16 +224,24 @@ pub(crate) fn next_sub_block(
         // The length its `LD DE,count` asks, which noise does not supply and the pause behind a
         // sub-block cuts short.
         if flag && b.data.len() == len && !b.short && b.used_bits == 8 {
-            return Some((b, true));
+            // Four pulses of noise at a pilot's length and a pair at a sync's in front of a sub-block's
+            // pilot are a whole lock too, and its pilot's pairs read as 1s supply the flag: where the
+            // parity fails, a lock inside the reading's pulses whose parity holds is the sub-block's.
+            if proof::of(&b.data) != proof::Proof::None {
+                return Some((b, true));
+            }
+            start = bytes_from(&b).max(start + 1);
+            failed.get_or_insert(b);
+            continue;
         }
         // A sub-block cut by the recording's end is the tape's last, as far as it goes.
-        if flag && b.end + BYTE_PULSES > pulses.len() {
+        if flag && failed.is_none() && b.end + BYTE_PULSES > pulses.len() {
             return Some((b, false));
         }
         // No `FFh` first byte: the lock fails as the routine fails, at the flag, and the search goes on
-        // behind that byte's pairs. Bits that stop short of the length before the recording's end are no
-        // lock either: it goes on from where they stopped.
-        let behind = if flag { b.end } else { bytes_from(&b) + BYTE_PULSES };
+        // behind its sync, where a short pilot of 11 to 15 half-waves and its sync fit inside the flag's
+        // sixteen pulses; behind bits that stop short of the length before the recording's end, from there.
+        let behind = if flag { b.end } else { bytes_from(&b) };
         // A genuine sub-block read whole lies in neither run of pairs, since its own pairs would have been
         // read to the length.
         start = behind.max(start + 1);

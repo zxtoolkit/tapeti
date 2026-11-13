@@ -1320,3 +1320,29 @@ fn block_1_reads_behind_a_click_in_its_pilot_that_looks_like_a_sync_and_a_flag()
     assert_eq!(in_group(&got, GROUP_1), vec![p.block_1.as_slice()], "{:?}", got.findings);
     assert_eq!(in_group(&got, GROUP_2).first(), Some(&p.block_2.as_slice()), "{:?}", got.findings);
 }
+
+#[test]
+fn block_2_stands_where_a_stretch_flag_reads_wrong() {
+    // The first stretch's flag `B6h` for `B4h`: the routine stops there, and the part is cut short
+    // behind Block 2. The ROM reads ZetaLoad's bits as 0s, so its reading running on past the cut
+    // keeps nothing, and Block 2 stands as the routine read it.
+    let p = part(300, &[40, 24], &[0x10, 0x10], 5);
+    let tape = |stretch_flag_1: u8| {
+        let mut tape = front();
+        tape.extend(written_as(&p, Written { stretch_flag_1, ..Written::default() }, 1000, 2000));
+        let mut rom = vec![0xFF];
+        rom.extend(payload(77, 200));
+        rom.push(rom.iter().fold(0, |x, &b| x ^ b));
+        tape.push(Block::new(Body::Standard { pause: 1000, data: rom }));
+        tape
+    };
+    for flag in [0xB4, 0xB6] {
+        let got = decode(&tape(flag), Loaders::Recognised);
+        assert_eq!(
+            in_group(&got, GROUP_2).first(),
+            Some(&p.block_2.as_slice()),
+            "{flag:02X}: {:?}",
+            got.findings
+        );
+    }
+}

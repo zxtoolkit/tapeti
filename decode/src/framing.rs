@@ -92,6 +92,13 @@ pub const ONE_ABOVE: f64 = 2510.0;
 /// turbo loader's, read by timings measured from its own pulses ([`measure`]).
 pub const ZERO_PAIR_MOST: f64 = 2478.0;
 
+/// The top of the ROM's threshold band: a pair from it on reads as a 1 at every position and every
+/// phase, the flag's first bit's ([`ONE_ABOVE`]).
+///
+/// A scheme whose 0 pair lies under [`ZERO_PAIR_MOST`] and whose 1 pair from here on writes bits
+/// the ROM reads to the same bytes.
+pub const ONE_PAIR_LEAST: f64 = 2552.0;
+
 /// A loader's timings and the constants of its leader, sync and bit loops, as one scheme: what the readers
 /// here read by.
 ///

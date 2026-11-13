@@ -228,24 +228,50 @@ impl Ask {
 /// to a routine ([`calls`]), and where every call has its block. It is also `None` where the part
 /// ended, at a block short of a call's length or at a standard block, the ROM's, in a call's place.
 pub(crate) fn asks(blocks: &[Block]) -> Option<Ask> {
+    match stand(blocks)? {
+        Stand::Asks(ask) => Some(ask),
+        Stand::Cut | Stand::Over => None,
+    }
+}
+
+/// Whether the part ended at a block short of its call's length, calls left: the blocks behind
+/// are still the routine's saver's, read without a call to pair them with.
+pub(crate) fn cut(blocks: &[Block]) -> bool {
+    matches!(stand(blocks), Some(Stand::Cut))
+}
+
+/// Where the part named last among a decode's blocks stands.
+enum Stand {
+    /// The next call.
+    Asks(Ask),
+    /// A block was short of its call.
+    Cut,
+    /// Every call has its block, the code cannot be followed, or a standard block stands in a
+    /// call's place: the menu loads on through the ROM.
+    Over,
+}
+
+fn stand(blocks: &[Block]) -> Option<Stand> {
     let named = |b: &Block| proof::standard(b).is_some_and(|d| recognise(d) == Some(Signature::Biturbo));
     let start = blocks.iter().rposition(named)?;
-    let Calls { routine, calls } = calls(proof::standard(&blocks[start])?)?;
+    let Some(Calls { routine, calls }) = calls(proof::standard(&blocks[start])?) else {
+        return Some(Stand::Over);
+    };
     let mut next = calls.iter();
     for b in &blocks[start + 1..] {
         match &b.body {
             Body::Turbo { data, used_bits, .. } => {
-                let call = next.next()?;
+                let Some(call) = next.next() else { return Some(Stand::Over) };
                 if *used_bits < 8 || data.len() < usize::from(call.len) + FRAME {
-                    return None;
+                    return Some(Stand::Cut);
                 }
             }
-            Body::Standard { .. } | Body::PureData { .. } => return None,
+            Body::Standard { .. } | Body::PureData { .. } => return Some(Stand::Over),
             // Pauses and raw signal lie between a part's blocks.
             _ => {}
         }
     }
-    next.next().map(|&call| Ask { routine, call })
+    Some(next.next().map_or(Stand::Over, |&call| Stand::Asks(Ask { routine, call })))
 }
 
 /// What a part header's code loads ([`Calls`]), from the header's standard block, flag and check
