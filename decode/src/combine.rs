@@ -381,13 +381,19 @@ enum Rank {
         /// How many readings alike.
         alike: usize,
     },
-    /// A block by its proof; `clear`, `asymmetric`, `peak` and `alike` are as for `Read`. A checksum
+    /// A block by its proof, then read whole; `clear`, `asymmetric`, `peak` and `alike` are as for `Read`. A checksum
     /// is blind to one bit wrong in two bytes and holds by chance over a reading a bit out one time
     /// in 256, so the fields tell apart two readings that both check out.
     Proven {
         proof: Proof,
+        /// Read with no half-wave split where a lobe was lost ([`Finding::LostLobe`],
+        /// `framing/lobe.rs`). A split is kept where it makes the loader's check hold, which it does
+        /// by chance one time in 256 on a block that fails for another reason; a reading that needed
+        /// no split needed no chance.
+        unsplit: bool,
         /// The ROM's own sync pair, over a form of it where the two readings differ in most of
         /// their bytes ([`Finding::MergedSync`]).
+        /// The forms: a sync pair merged into a neighbour or past the ROM's window (`framing/merged.rs`).
         rom_sync: bool,
         clear: bool,
         asymmetric: std::cmp::Reverse<usize>,
@@ -404,8 +410,8 @@ impl Rank {
             Rank::Read { asymmetric, peak, alike, .. } => {
                 Rank::Read { clear: false, asymmetric, peak, alike }
             }
-            Rank::Proven { proof, rom_sync, asymmetric, peak, alike, .. } => {
-                Rank::Proven { proof, rom_sync, clear: false, asymmetric, peak, alike }
+            Rank::Proven { proof, unsplit, rom_sync, asymmetric, peak, alike, .. } => {
+                Rank::Proven { proof, unsplit, rom_sync, clear: false, asymmetric, peak, alike }
             }
             rank => rank,
         }
@@ -472,7 +478,7 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
         }
     }
     // SpeedLock's parts are named again as one decode's.
-    crate::loaders::speedlock::name_parts(&mut base.blocks);
+    crate::loaders::speedlock::name_parts(&mut base.blocks, &base.findings);
 }
 
 /// The blocks of `d` that are read as one: from a group's start at `j` to its end, the part a
@@ -617,9 +623,9 @@ fn merge_unit(
     let (tie, by_votes) = match (here, there) {
         _ if part => (false, false),
         (
-            Rank::Proven { proof: a, rom_sync: s, clear: m, asymmetric: u, peak: o, .. },
-            Rank::Proven { proof: b, rom_sync: t, clear: n, asymmetric: v, peak: p, .. },
-        ) if a == b => (true, s == t && m == n && u == v && o == p),
+            Rank::Proven { proof: a, unsplit: w, rom_sync: s, clear: m, asymmetric: u, peak: o, .. },
+            Rank::Proven { proof: b, unsplit: x, rom_sync: t, clear: n, asymmetric: v, peak: p, .. },
+        ) if a == b => (true, w == x && s == t && m == n && u == v && o == p),
         (
             Rank::Read { clear: m, asymmetric: u, peak: o, .. },
             Rank::Read { clear: n, asymmetric: v, peak: p, .. },
@@ -1331,6 +1337,7 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof, readings: &[&Decoded]) -> Rank {
     let (asymmetric, peak, alike) = ties_of(d, i, readings);
     Rank::Proven {
         proof,
+        unsplit: !d.findings.contains(&Finding::LostLobe { block: i }),
         rom_sync: !d.findings.contains(&Finding::MergedSync { block: i }),
         clear: true,
         asymmetric,

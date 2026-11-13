@@ -753,7 +753,7 @@ fn block_from(
         drag,
         pace,
         ..
-    } = read_bytes(pulses, bits, expected, pilot_half, scheme);
+    } = read_bytes(pulses, bits, expected, false, pilot_half, scheme);
     let mut lost = None;
     if let Some(n) = expected.filter(|_| short && gate == expected && !bytes.is_empty()) {
         if let Some(on) = read_on(pulses, &bytes, remainder, end, n, pilot_half, pace, scheme) {
@@ -1547,20 +1547,26 @@ pub(crate) fn read_from(
     scheme: &Scheme,
 ) -> Read {
     let pulses = until.map_or(pulses, |u| &pulses[..u.min(pulses.len())]);
-    read_bytes(pulses, Start::At(at), None, pilot_half, scheme)
+    read_bytes(pulses, Start::At(at), None, false, pilot_half, scheme)
 }
 
 /// `expected` bytes from pulse `at` on by `scheme`, at the speed `pilot_half` measures, or fewer
 /// where the bit loop stops first ([`Read::short`]): for a reader whose lock is its own and whose
 /// loader's code says how many bytes it loads.
+///
+/// `runs_on` says that the saver wrote more behind the asked length with no gap between: the
+/// next piece of a stream the loader reads in several calls. The last bit then has no closing
+/// half-wave and no gap behind it, and is read by its pair as every other bit is; otherwise as a
+/// block's last ([`Bits::final_bit`]).
 pub(crate) fn read_asked(
     pulses: &[Pulse],
     at: usize,
     expected: usize,
+    runs_on: bool,
     pilot_half: f64,
     scheme: &Scheme,
 ) -> Read {
-    read_bytes(pulses, Start::At(at), Some(expected), pilot_half, scheme)
+    read_bytes(pulses, Start::At(at), Some(expected), runs_on, pilot_half, scheme)
 }
 
 /// `n` bits from pulse `at` on, each a pair read by `scheme`'s bit loop as a bit inside a byte
@@ -1582,7 +1588,8 @@ pub(crate) fn read_bits(
     Some((out, bits.at))
 }
 
-/// Bytes from `start` until the bit loop stops ([`Bits::pair`]) or `expected` bytes are read.
+/// Bytes from `start` until the bit loop stops ([`Bits::pair`]) or `expected` bytes are read,
+/// with `runs_on` whether the signal goes on behind them ([`read_asked`]).
 ///
 /// Every bit is read at the speed the pilot measured. Where drag slowed the block past it
 /// ([`SPEED_BITS`]), the checksum fails, and some pair lies between the threshold at the pilot's
@@ -1594,12 +1601,13 @@ fn read_bytes(
     pulses: &[Pulse],
     start: Start,
     expected: Option<usize>,
+    runs_on: bool,
     pilot_half: f64,
     scheme: &Scheme,
 ) -> Read {
-    let read = read_at(pulses, start, expected, pilot_half, false, scheme);
+    let read = read_at(pulses, start, expected, runs_on, pilot_half, false, scheme);
     if read.departs && !proof::xor_ok(&read.bytes) {
-        let again = read_at(pulses, start, expected, pilot_half, true, scheme);
+        let again = read_at(pulses, start, expected, runs_on, pilot_half, true, scheme);
         let same = again.end == read.end
             && again.bytes.len() == read.bytes.len()
             && again.remainder.map(|(_, n, at)| (n, at)) == read.remainder.map(|(_, n, at)| (n, at));
@@ -1621,26 +1629,29 @@ fn read_at(
     pulses: &[Pulse],
     start: Start,
     expected: Option<usize>,
+    runs_on: bool,
     pilot_half: f64,
     at_bits: bool,
     scheme: &Scheme,
 ) -> Read {
-    let read = read_gated(pulses, start, expected, pilot_half, scheme.headers, at_bits, scheme);
+    let read = read_gated(pulses, start, expected, runs_on, pilot_half, scheme.headers, at_bits, scheme);
     if scheme.headers
         && read.bytes.len() == HEADER_LEN
         && read.bytes[0] == 0x00
         && proof::asks(&read.bytes).is_none()
     {
-        return read_gated(pulses, start, expected, pilot_half, false, at_bits, scheme);
+        return read_gated(pulses, start, expected, runs_on, pilot_half, false, at_bits, scheme);
     }
     read
 }
 
 /// [`read_at`], with `header_gate` whether a 0x00 flag stops the block at 19 bytes.
+#[allow(clippy::too_many_arguments)]
 fn read_gated(
     pulses: &[Pulse],
     start: Start,
     expected: Option<usize>,
+    runs_on: bool,
     pilot_half: f64,
     header_gate: bool,
     at_bits: bool,
@@ -1682,7 +1693,10 @@ fn read_gated(
         if gate.is_some_and(|n| bytes.len() >= n) {
             break;
         }
-        let last = gate.is_some_and(|n| bytes.len() + 1 == n) && bit % 8 == 7;
+        // The asked length's last bit, where the signal runs on, is any other bit; a header's
+        // 19 are no ask, and the saver closes them.
+        let last =
+            gate.is_some_and(|n| bytes.len() + 1 == n) && bit % 8 == 7 && !(runs_on && gate == expected);
         let before_gap = bits.last_before_gap(bit);
         let Some(one) = before_gap.or_else(|| {
             if last {

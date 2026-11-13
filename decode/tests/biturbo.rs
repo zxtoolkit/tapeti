@@ -603,6 +603,55 @@ fn a_block_the_saver_wrote_longer_than_its_call_reads_to_its_check_byte() {
     assert!(got.findings.iter().any(|f| matches!(f, Finding::Overrun { .. })), "{:?}", got.findings);
 }
 
+/// Where the screen of [`with_a_run`] holds two `FF` bytes in a row.
+const RUN: usize = 0x100;
+
+/// [`type2_part`] with two `FF` bytes in a row at [`RUN`] of the screen's payload.
+fn with_a_run(seed: u64) -> Vec<Block> {
+    let mut tape = type2_part(seed);
+    let mut screen = payload(seed, 0x300);
+    screen[RUN..RUN + 2].copy_from_slice(&[0xFF, 0xFF]);
+    tape[2] = turbo(BITS, 3230, 0, framed(0xFF, &screen));
+    tape
+}
+
+fn decode_lengths(l: &[u64]) -> Decoded {
+    decode_pulses_as(Loaders::Recognised, &common::pulses(l), 3_500_000, &mut |_| {}, &AtomicBool::new(false))
+        .unwrap()
+}
+
+#[test]
+fn a_dropout_inside_a_parts_block_is_said_and_its_check_does_not_hold() {
+    let t = with_a_run(1);
+    let l = common::lengths(&of_blocks(&t).unwrap());
+    // Undamaged, both blocks are Biturbo's with their checks holding, and nothing is a problem.
+    let got = decode_lengths(&l);
+    let turbos = turbo_blocks(&got);
+    assert_eq!(turbos.len(), 2, "{:?}", got.findings);
+    assert_eq!(read_by(&got).0, vec![(turbos[0], Some(true)), (turbos[1], Some(true))], "{:?}", got.findings);
+    no_problem(&got);
+
+    // The screen's bits begin behind its sync pair, 714 / 714, the flag first. The 32 pulses of
+    // the two `FF` bytes' 16 bits become one gap as long as all of them.
+    let sync = (0..l.len() - 1).position(|i| l[i] == 714 && l[i + 1] == 714).unwrap();
+    let at = sync + 2 + 16 * (1 + RUN);
+    assert_eq!(&l[at..at + 32], &[833; 32], "{:?}", &l[at - 4..at + 36]);
+    let gap: u64 = l[at..at + 32].iter().sum();
+    assert_eq!(gap, 26_656);
+    let mut cut = l.clone();
+    cut.splice(at..at + 32, [gap]);
+    let got = decode_lengths(&cut);
+    let screen = turbo_blocks(&got)[0];
+    // The two bytes were never read: the gap is said, and the check cannot hold over them.
+    assert!(
+        got.findings.iter().any(|f| matches!(f, Finding::Dropout { block, .. } if *block == screen)),
+        "no Dropout on block {screen}: {:?}",
+        got.findings
+    );
+    let checked = read_by(&got).0.iter().find(|&&(b, _)| b == screen).map(|&(_, c)| c);
+    assert_ne!(checked, Some(Some(true)), "{:?}", got.findings);
+}
+
 #[test]
 fn a_part_of_type_1_loads_one_block_where_the_screens_call_is_nopped() {
     let mut tape = front("part 1", two_slots(slot(0x4000, 0x1B00, false), slot(0x4000, 0x800, true), 0x4100));

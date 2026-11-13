@@ -378,7 +378,7 @@ impl Boundary<'_> {
     /// and what they prove ([`proof::of`]): nothing where they do not end at a byte, or run
     /// short of what the header asked.
     fn reading(&self, start: Start) -> (Proof, Vec<u8>) {
-        let read = read_bytes(self.pulses, start, self.expected, self.pilot_half, self.scheme);
+        let read = read_bytes(self.pulses, start, self.expected, false, self.pilot_half, self.scheme);
         if read.short || !read.whole {
             return (Proof::None, read.bytes);
         }

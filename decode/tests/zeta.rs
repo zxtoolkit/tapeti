@@ -687,11 +687,13 @@ fn the_text_its_basic_loader_prints_names_it() {
 
 use common::degrade::{hiss, wow};
 use std::sync::atomic::AtomicBool;
-use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
+use tapeti_core::audio::{
+    encode_wav, playback_order, render_tape, tape_duration, FlowOptions, RenderOptions,
+};
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
 use tapeti_decode::loaders::zeta::{self, BLOCK_1_LEN, GROUP_1, GROUP_2, TABLE_AT};
-use tapeti_decode::pulses::of_blocks;
+use tapeti_decode::pulses::{from_tstates, of_blocks};
 use tapeti_decode::waveform::filter::Filter;
 
 fn standard(data: Vec<u8>, pause: u16) -> Block {
@@ -778,21 +780,41 @@ fn data(bytes: Vec<u8>, pause: u16) -> Block {
 
 /// The part as the files in circulation write it, `flag_1` the first block's flag.
 fn written(p: &Part, flag_1: u8, pause_1: u16, pause_2: u16) -> Vec<Block> {
-    let mut v = vec![
-        Block::new(Body::GroupStart { name: GROUP_1.into() }),
-        tone(1612),
+    written_as(p, Written { flag_1, ..Written::default() }, pause_1, pause_2)
+}
+
+/// How a part is written: Block 1's pilot as its pieces, each block's flag and the first
+/// stretch's.
+struct Written {
+    pilot_1: Vec<Block>,
+    flag_1: u8,
+    flag_2: u8,
+    stretch_flag_1: u8,
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        Written { pilot_1: vec![tone(1612)], flag_1: 0xD0, flag_2: 0xD0, stretch_flag_1: 0xB4 }
+    }
+}
+
+/// The part as the files in circulation write it, with `f`'s changes.
+fn written_as(p: &Part, f: Written, pause_1: u16, pause_2: u16) -> Vec<Block> {
+    let mut v = vec![Block::new(Body::GroupStart { name: GROUP_1.into() })];
+    v.extend(f.pilot_1);
+    v.extend([
         sync(),
-        flag(flag_1, 5),
+        flag(f.flag_1, 5),
         data(p.block_1.clone(), pause_1),
         Block::new(Body::GroupEnd),
         Block::new(Body::GroupStart { name: GROUP_2.into() }),
         tone(1604),
         sync(),
-        flag(0xD0, 5),
+        flag(f.flag_2, 5),
         data(p.block_2.clone(), 0),
-    ];
-    for s in &p.stretches {
-        v.push(flag(0xB4, 7));
+    ]);
+    for (i, s) in p.stretches.iter().enumerate() {
+        v.push(flag(if i == 0 { f.stretch_flag_1 } else { 0xB4 }, 7));
         v.push(data(s.clone(), 0));
     }
     v.push(data(vec![p.tail], pause_2));
@@ -944,20 +966,22 @@ fn an_entry_of_another_page_is_walked_alike() {
 #[test]
 fn a_block_flag_of_another_value_is_read_by_no_one_as_zetaload() {
     // The routine searches on behind a flag that is not its own, so the reader reads nothing
-    // there and whatever else reads the pilot stands.
+    // there and the pilot is the row's, as the game's own blocks are.
     let p = part(300, &[40], &[0x10], 9);
     let mut tape = front();
     tape.extend(written(&p, 0xC8, 1000, 2000));
     let got = decode(&tape, Loaders::Recognised);
-    // The first pilot is read by the ROM, as a block of nothing it can use; the routine, still
+    // The first pilot is read by the row, its parity failing and said to; the routine, still
     // asking for Block 1, takes the next pilot for it, 176 bytes of Block 2.
     let ids: Vec<u8> = got.blocks.iter().map(|b| b.id()).collect();
-    assert!(matches!(got.blocks[2].body, Body::Standard { .. } | Body::Csw { .. }), "{ids:?}");
+    assert!(matches!(got.blocks[2].body, Body::Turbo { .. }), "{ids:?}");
+    assert!(got.findings.contains(&Finding::BadChecksum { block: 2 }), "{:?}", got.findings);
     let groups = got.blocks.iter().filter(|b| matches!(b.body, Body::GroupStart { .. })).count();
     assert_eq!(groups, 1, "{ids:?}");
     let (read, _) = read_by(&got);
-    assert_eq!(read.len(), 1, "{:?}", got.findings);
-    assert!(matches!(&got.blocks[read[0].0].body, Body::PureData { data, .. } if data.len() == BLOCK_1_LEN));
+    assert_eq!(read.len(), 2, "{:?}", got.findings);
+    assert_eq!(read[0], (2, Some(false)), "{:?}", got.findings);
+    assert!(matches!(&got.blocks[read[1].0].body, Body::PureData { data, .. } if data.len() == BLOCK_1_LEN));
 }
 
 #[test]
@@ -1012,6 +1036,44 @@ fn a_table_that_runs_off_block_1_asks_for_nothing_behind_it() {
         .collect();
     assert_eq!(groups, vec![GROUP_1], "{:?}", got.findings);
     assert_eq!(zeta::table(&plain), None);
+}
+
+#[test]
+fn a_pilot_broken_by_a_long_pulse_is_played_for_as_long_as_it_was() {
+    let p = part(300, &[40, 24], &[0x10, 0x10], 5);
+    let whole = {
+        let mut tape = front();
+        tape.extend(written(&p, 0xD0, 1000, 2000));
+        tape
+    };
+    // Block 1's pilot of 1,612 halves broken at its 400th by a pulse of 30,000 T.
+    let at = whole.iter().position(|b| matches!(b.body, Body::PureTone { count: 1612, .. })).unwrap();
+    let mut broken = whole.clone();
+    broken.splice(at..=at, [tone(400), Block::new(Body::PulseSeq { pulses: vec![30_000] }), tone(1211)]);
+    for (what, tape) in [("whole", whole), ("broken at half-wave 400", broken)] {
+        let got = decode(&tape, Loaders::Recognised);
+        let group = got
+            .blocks
+            .iter()
+            .position(|b| matches!(&b.body, Body::GroupStart { name } if name == GROUP_1))
+            .unwrap_or_else(|| panic!("{what}: no {GROUP_1}: {:?}", got.findings));
+        let bytes: Vec<&[u8]> = got.blocks[group + 1..]
+            .iter()
+            .take_while(|b| !matches!(b.body, Body::GroupEnd))
+            .filter_map(|b| match &b.body {
+                Body::PureData { data, used_bits: 8, .. } => Some(data.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bytes, vec![p.block_1.as_slice()], "{what}: {:?}", got.findings);
+        // The pulses in front of the break are the pilot's, not the pause's in front as well.
+        let (a, b) = (tape_duration(&tape).0, tape_duration(&got.blocks).0);
+        assert!(
+            (a - b).abs() < 0.015,
+            "{what}: the tape plays {a:.4} s, the decode {b:.4} s: {:?}",
+            got.findings
+        );
+    }
 }
 
 /// `blocks` as the Spectrum plays them, a square wave of ±0.5 at 44.1 kHz.
@@ -1110,4 +1172,151 @@ fn the_games_own_blocks_behind_the_part_are_the_rows_until_a_rom_header() {
     assert!(matches!(got.blocks[last].body, Body::Turbo { .. }), "{:?}", got.blocks[last].body);
     assert!(read_by(&got).0.contains(&(last, Some(false))), "{:?}", got.findings);
     assert!(got.findings.contains(&Finding::BadChecksum { block: last }));
+}
+
+#[test]
+fn a_one_bit_with_unequal_halves_at_the_end_of_block_2_reads_as_a_one() {
+    // Block 1 calls for 300 bytes of Block 2 and names no stretch; Block 2's last bit is a 1 with
+    // the check byte straight behind it.
+    let p = (5..).map(|seed| part(300, &[], &[], seed)).find(|p| p.block_2[299] & 1 == 1).unwrap();
+    let mut tape = front();
+    tape.extend(written(&p, 0xD0, 1000, 2000));
+    let pulses = of_blocks(&tape).unwrap();
+    let n = of_blocks(&tape[..tape.len() - 2]).unwrap().len();
+    assert_eq!([pulses[n - 2].tstates, pulses[n - 1].tstates], [1129.0, 1129.0]);
+    let got = decode(&tape, Loaders::Recognised);
+    same(&got, &tape).unwrap_or_else(|e| panic!("clean: {e}\n{:?}", got.findings));
+    assert!(read_by(&got).0.iter().all(|&(_, c)| c == Some(true)), "clean: {:?}", got.findings);
+
+    // The pair's halves 380 T apart, the sum unchanged: the bit loop reads a 1 by the pair, and so
+    // does the routine, which reads the check byte with no gap in front of it.
+    let mut lengths: Vec<u64> = pulses.iter().map(|p| p.tstates as u64).collect();
+    (lengths[n - 2], lengths[n - 1]) = (749, 1509);
+    let p = from_tstates(&lengths);
+    let got =
+        decode_pulses_as(Loaders::Recognised, &p, 3_500_000, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    same(&got, &tape).unwrap_or_else(|e| panic!("749/1509: {e}\n{:?}", got.findings));
+    let read = read_by(&got).0;
+    assert_eq!(read.len(), 3, "749/1509: {:?}", got.findings);
+    assert!(read.iter().all(|&(_, c)| c == Some(true)), "749/1509: {:?}", got.findings);
+}
+
+/// Whether `got` holds a turbo block of `want`'s bytes that ZetaLoad read with its check holding.
+fn read_as_body(got: &Decoded, want: &Block) -> bool {
+    let Body::Turbo { data: want, .. } = &want.body else { unreachable!() };
+    let (read, _) = read_by(got);
+    got.blocks.iter().enumerate().any(|(i, b)| {
+        matches!(&b.body, Body::Turbo { data, .. } if data == want) && read.contains(&(i, Some(true)))
+    })
+}
+
+/// The whole-byte Pure Data blocks inside the first group named `name`.
+fn in_group<'a>(got: &'a Decoded, name: &str) -> Vec<&'a [u8]> {
+    let Some(at) =
+        got.blocks.iter().position(|b| matches!(&b.body, Body::GroupStart { name: n } if n == name))
+    else {
+        return Vec::new();
+    };
+    got.blocks[at + 1..]
+        .iter()
+        .take_while(|b| !matches!(b.body, Body::GroupEnd))
+        .filter_map(|b| match &b.body {
+            Body::PureData { data, used_bits: 8, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_later_sides_body_blocks_are_read_as_the_games_own_under_zetaload_alone() {
+    let bodies = [body_block(0x11, 300, 20, 1000), body_block(0x13, 200, 22, 1000)];
+    // Behind a part, under the forced pick, the body blocks are the row's.
+    let p = part(200, &[24], &[0x10], 13);
+    let mut tape = front();
+    tape.extend(written(&p, 0xD0, 1000, 1500));
+    tape.extend(bodies.clone());
+    let got = decode(&tape, Loaders::Only(By::Zeta));
+    for b in &bodies {
+        assert!(read_as_body(&got, b), "behind a part: {:?}", got.findings);
+    }
+    // A recording of nothing but those blocks, a later side: the routine asks for Block 1 at
+    // every pilot and reads none, and the row reads each.
+    let got = decode(&bodies, Loaders::Only(By::Zeta));
+    for b in &bodies {
+        assert!(read_as_body(&got, b), "on their own: {:?}", got.findings);
+    }
+}
+
+#[test]
+fn a_body_block_behind_a_block_2_that_did_not_read_is_still_the_games_own() {
+    let p = part(200, &[24], &[0x10], 13);
+    let body = body_block(0x11, 300, 20, 1000);
+    let tape = |flag_2: u8| {
+        let mut tape = front();
+        tape.extend(written_as(&p, Written { flag_2, ..Written::default() }, 1000, 1500));
+        tape.push(body.clone());
+        tape
+    };
+    let got = decode(&tape(0xD0), Loaders::Recognised);
+    assert!(read_as_body(&got, &body), "Block 2 whole: {:?}", got.findings);
+    // Block 2's five-bit flag of another value: the routine reads no Block 2 there, and goes on
+    // asking for it at the body block's pilot.
+    let got = decode(&tape(0xC8), Loaders::Recognised);
+    assert_eq!(in_group(&got, GROUP_1), vec![p.block_1.as_slice()], "{:?}", got.findings);
+    assert!(read_as_body(&got, &body), "Block 2's flag C8: {:?}", got.findings);
+}
+
+#[test]
+fn stretches_lost_behind_a_stretch_flag_that_reads_wrong_are_said_to_be_lost() {
+    // Stretches so long that the ROM's reading of the pilot is no standard block, with no byte of
+    // 00 or FF, so that no run of their bits looks like a tone and makes them raw signal.
+    let mut p = part(300, &[40_000, 30_000], &[0x10, 0x10], 5);
+    for b in p.stretches.iter_mut().flatten() {
+        *b = match *b {
+            0x00 => 0x01,
+            0xFF => 0xFE,
+            b => b,
+        };
+    }
+    p.tail = xor(p.block_2.iter().chain(p.stretches.iter().flatten()).copied());
+    let tape = |stretch_flag_1: u8| {
+        let mut tape = front();
+        tape.extend(written_as(&p, Written { stretch_flag_1, ..Written::default() }, 1000, 2000));
+        let mut rom = vec![0xFF];
+        rom.extend(payload(77, 200));
+        rom.push(xor(rom.iter().copied()));
+        tape.push(standard(rom, 1000));
+        tape
+    };
+    let lost =
+        |got: &Decoded| got.findings.iter().any(|f| matches!(f, Finding::Lost { what: Loss::Rest, .. }));
+    let got = decode(&tape(0xB4), Loaders::Recognised);
+    let lens: Vec<usize> = in_group(&got, GROUP_2).iter().map(|d| d.len()).collect();
+    assert_eq!(lens, vec![300, 40_000, 30_000, 1], "{:?}", got.findings);
+    assert!(!lost(&got), "{:?}", got.findings);
+    // The first stretch's flag 1 0 1 1 0 1 1: the routine restarts from Block 1, and the
+    // stretches behind are lost to it.
+    let got = decode(&tape(0xB6), Loaders::Recognised);
+    assert!(lost(&got), "{:?}", got.findings);
+}
+
+#[test]
+fn block_1_reads_behind_a_click_in_its_pilot_that_looks_like_a_sync_and_a_flag() {
+    let p = part(300, &[40, 24], &[0x10, 0x10], 5);
+    let tape = |pilot_1: Vec<Block>| {
+        let mut tape = front();
+        tape.extend(written_as(&p, Written { pilot_1, ..Written::default() }, 1000, 2000));
+        tape
+    };
+    // At half-wave 200 a pair the sync loop takes, then 20 pulses of 1,300 T (a flag of 1s), then
+    // the pilot going on: the routine counts the leader again behind the flag it refuses.
+    let spliced = vec![
+        tone(200),
+        Block::new(Body::PulseSeq { pulses: vec![700, 700] }),
+        Block::new(Body::PulseSeq { pulses: vec![1300; 20] }),
+        tone(1400),
+    ];
+    let got = decode(&tape(spliced), Loaders::Recognised);
+    assert_eq!(in_group(&got, GROUP_1), vec![p.block_1.as_slice()], "{:?}", got.findings);
+    assert_eq!(in_group(&got, GROUP_2).first(), Some(&p.block_2.as_slice()), "{:?}", got.findings);
 }

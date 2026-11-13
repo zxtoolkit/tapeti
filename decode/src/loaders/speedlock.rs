@@ -525,13 +525,13 @@ pub(crate) struct Ahead {
     pub behind: Behind,
 }
 
-/// [`Ahead`] of `blocks`, with the ROM blocks a decode of the same pulses looked for behind parts'
-/// bytes so far, `behind`.
-pub(crate) fn ahead(blocks: &[Block], behind: &Behind) -> Ahead {
+/// [`Ahead`] of `blocks` and what the decode said of them, `findings`, with the ROM blocks a
+/// decode of the same pulses looked for behind parts' bytes so far, `behind`.
+pub(crate) fn ahead(blocks: &[Block], findings: &[Finding], behind: &Behind) -> Ahead {
     Ahead {
         walk: walk_from(blocks),
-        count: count_from(blocks),
-        marker: marker_from(blocks),
+        count: count_from(blocks, findings),
+        marker: marker_from(blocks, findings),
         behind: behind.clone(),
     }
 }
@@ -546,24 +546,52 @@ pub(crate) fn ahead(blocks: &[Block], behind: &Behind) -> Ahead {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Behind(Rc<RefCell<HashMap<usize, Option<RawBlock>>>>);
 
-/// The blocks of the last clicking part of the program `blocks` end in, from its group's start;
-/// `None` past a ROM header, which begins another program.
-fn last_part(blocks: &[Block]) -> Option<&[Block]> {
+/// Where the last part of the program `blocks` end in starts: its group's start; `None` past a
+/// ROM header, which begins another program.
+fn last_group(blocks: &[Block]) -> Option<usize> {
     let header =
         |b: &Block| matches!(&b.body, Body::Standard { data, .. } if data.len() == 19 && data[0] == 0x00);
     let group = |b: &Block| matches!(&b.body, Body::GroupStart { name } if parse_group_name(name).is_some());
     let start = blocks.iter().rposition(|b| header(b) || group(b))?;
-    (!header(&blocks[start])).then(|| &blocks[start..])
+    (!header(&blocks[start])).then_some(start)
+}
+
+/// The blocks of the last part of the program `blocks` end in, from its group's start, where the
+/// decode said its check held on every block of data it checks (`findings`); `None` past a ROM
+/// header, which begins another program, or where the part proved nothing.
+///
+/// What a part hands the next, the count its last burst held and the marker it compared, is the
+/// loader's only where the part is the loader's: a part whose check fails was read under a framing
+/// or a marker that may be none the loader took (a burst that lost a half, a marker read a bit off
+/// through a lost lobe), and carried, it would keep the next part from the framing and marker that
+/// are its own.
+fn last_part<'b>(blocks: &'b [Block], findings: &[Finding]) -> Option<&'b [Block]> {
+    let start = last_group(blocks)?;
+    let end = blocks[start..]
+        .iter()
+        .position(|b| matches!(b.body, Body::GroupEnd))
+        .map_or(blocks.len(), |e| start + e);
+    let mut checks = findings.iter().filter_map(|f| match f {
+        Finding::ReadBy { block, loader: Loader::SpeedLock, checked: Some(holds) }
+            if (start..end).contains(block) =>
+        {
+            Some(*holds)
+        }
+        _ => None,
+    });
+    let first = checks.next()?;
+    (first && checks.all(|holds| holds)).then(|| &blocks[start..])
 }
 
 /// The marker the last clicking part of the program `blocks` end in was read with: the Pulse
-/// Sequence behind its end pair; `None` past a ROM header or behind a composite part.
+/// Sequence behind its end pair; `None` past a ROM header, behind a composite part or behind a
+/// part whose check failed (`findings`, [`last_part`]).
 ///
 /// A clicking loader shifts the marker into `L` and compares it with one `CP` in the routine that
 /// loads every part of its program, so each part behind the first carries the first's marker
 /// ([`read_clicking`]).
-pub(crate) fn marker_from(blocks: &[Block]) -> Option<Marker> {
-    let part = last_part(blocks)?;
+pub(crate) fn marker_from(blocks: &[Block], findings: &[Finding]) -> Option<Marker> {
+    let part = last_part(blocks, findings)?;
     let end = part
         .iter()
         .position(|b| matches!(&b.body, Body::PulseSeq { pulses } if pulses[..] == [END_HALF as u16; 2]))?;
@@ -575,15 +603,16 @@ pub(crate) fn marker_from(blocks: &[Block]) -> Option<Marker> {
 }
 
 /// The halves of the last burst the loader counted in the last clicking part of the program
-/// `blocks` end in: the Pure Tone in front of its end pair, where a click lies in front of that;
-/// `None` past a ROM header, which begins another program, or behind a composite part.
+/// `blocks` end in: the Pure Tone in front of its end pair, where a click lies in front of that
+/// and its count is even; `None` past a ROM header, which begins another program, behind a
+/// composite part or behind a part whose check failed (`findings`, [`last_part`]).
 ///
 /// The first burst is the loader's lock, taken at any length; behind every click it counts the
 /// halves of one burst by `LD H,n` (or the table's entry) and then times the pair. Each part of a
 /// program is loaded by one routine, so a one-count loader's bursts behind a click hold its one
-/// count in every part ([`read_clicking`]).
-pub(crate) fn count_from(blocks: &[Block]) -> Option<usize> {
-    let part = last_part(blocks)?;
+/// count in every part ([`read_clicking`]). No loader's count is odd ([`Train::even`]).
+pub(crate) fn count_from(blocks: &[Block], findings: &[Finding]) -> Option<usize> {
+    let part = last_part(blocks, findings)?;
     let train: Vec<&Body> = part[1..]
         .iter()
         .map(|b| &b.body)
@@ -596,14 +625,15 @@ pub(crate) fn count_from(blocks: &[Block]) -> Option<usize> {
         .any(|b| matches!(b, Body::PulseSeq { pulses } if pulses[..] == [CLICK_HALF as u16; 2]));
     let ended = part[1 + train.len()..].first().is_some_and(|b| matches!(&b.body, Body::PulseSeq { .. }));
     match train[last] {
-        Body::PureTone { count, .. } if clicked && ended => Some(usize::from(*count)),
+        Body::PureTone { count, .. } if clicked && ended && count % 2 == 0 => Some(usize::from(*count)),
         _ => None,
     }
 }
 
 /// The walk the parts read so far, `blocks`, give the next composite part: that of the last
-/// SpeedLock group where it holds one block of data, Block 1 of a part to come; `None` where it
-/// holds a chain, which spent the walk, or no key fits.
+/// SpeedLock group of the program they end in where it holds one block of data, Block 1 of a part
+/// to come; `None` where it holds a chain, which spent the walk, where no key fits, or past a ROM
+/// header, which begins another program with its own Block 1 ([`last_group`]).
 ///
 /// Block 1 loads at a fixed address for SpeedLock 5 and 6 ([`Loads::Fixed`]) and where the
 /// BASIC loader's code says for 7 ([`load_address`] over the last standard block of data in
@@ -613,7 +643,7 @@ pub(crate) fn walk_from(blocks: &[Block]) -> Option<Walk> {
         Body::GroupStart { name } => parse_group_name(name).map(|(v, _)| v),
         _ => None,
     };
-    let start = blocks.iter().rposition(|b| name(b).is_some())?;
+    let start = last_group(blocks)?;
     let version = name(&blocks[start])?;
     let data: Vec<&[u8]> = blocks[start + 1..]
         .iter()
@@ -1137,7 +1167,7 @@ impl Chunk {
     /// Whether the loader's check holds over the whole bytes ([`check_holds`]). Bits behind them
     /// are never cut and never fail it: releases carry a few behind the bytes their loader checks.
     fn checked(&self) -> bool {
-        check_holds(self.whole())
+        check_holds(self.whole(), 0, TRAILING_MOST)
     }
 
     /// Its bits as `scheme`'s saver writes them at `speed`, against how long they measure from
@@ -1434,22 +1464,33 @@ fn stage_of(front: &[Pulse], pilot_half: f64) -> Option<(Stage, usize)> {
 /// there and its bytes did not read, which the decode says of the segment
 /// ([`crate::entry::Loss::Train`]). The marker is asked for as the loader asks for it: a ROM pilot
 /// that hiss broke into pieces is bursts behind click-length pairs too, and only the marker tells
-/// the saver's train from it.
+/// the saver's train from it. Each train and each lead-in is asked, as [`part`] goes on past one
+/// whose marker does not read: false starts in front of a train are bursts behind end pairs, a
+/// train to [`lock`] with no marker behind it.
 pub(crate) fn heard(pulses: &[Pulse]) -> bool {
     let never = AtomicBool::new(false);
-    let train = lock(pulses, 0, pulses.len(), &never).is_some_and(|trains| {
-        trains
+    let mut i = 0;
+    while let Some(trains) = lock(pulses, i, pulses.len(), &never) {
+        if trains
             .iter()
             .any(|t| !markers_at(pulses, t.end.end, t.pilot_half, &CLICKING, &MARKER_ORDER).is_empty())
-    });
-    train
-        || leads(pulses, 0, pulses.len(), &never).is_some_and(|leads| {
-            leads.iter().any(|l| {
-                SCHEMES.iter().any(|s| {
-                    !markers_at(pulses, l.tones.end, l.pilot_half, s, &[COMPOSITE_MARKER]).is_empty()
-                })
-            })
-        })
+        {
+            return true;
+        }
+        i = trains[0].end.start.max(i + 1);
+    }
+    i = 0;
+    while let Some(leads) = leads(pulses, i, pulses.len(), &never) {
+        if leads.iter().any(|l| {
+            SCHEMES
+                .iter()
+                .any(|s| !markers_at(pulses, l.tones.end, l.pilot_half, s, &[COMPOSITE_MARKER]).is_empty())
+        }) {
+            return true;
+        }
+        i = leads[0].tones.start.max(i + 1);
+    }
+    false
 }
 
 /// The next part from pulse `from` on whose train or lead-in starts before `until`, as one
@@ -1468,7 +1509,14 @@ pub(crate) fn part(
     cancel: &AtomicBool,
     ahead: &Ahead,
 ) -> Option<Reading> {
-    let mut i = from;
+    // Where the next train and the next lead-in are looked for from. A train that reads no part moves
+    // the first past its end pair, but not the second: a glitch of a click's length in a composite
+    // lead-in frames the runs either side as a train ([`lock`]), and the lead-in starts where it does.
+    let (mut i, mut j) = (from, from);
+    // Where the signal that may hold the next part's stage starts ([`stage_of`]): behind whatever was
+    // passed over. A train or a lead-in passed over, its marker and bytes with it, is a part that did
+    // not read or proved nothing: sixteen of its bits alike run [`TONE_RUN`] at one pace, but are no tone.
+    let mut front = from;
     let mut trains: Option<Vec<Train>> = None;
     let mut composite: Option<Vec<Lead>> = None;
     // Where a run of trains passed over starts, and where the last one's end pair ends.
@@ -1477,8 +1525,8 @@ pub(crate) fn part(
         if trains.as_ref().is_none_or(|t| t[0].lock() < i) {
             trains = lock(pulses, i, until, cancel);
         }
-        if composite.as_ref().is_none_or(|l| l[0].lock() < i) {
-            composite = leads(pulses, i, until, cancel);
+        if composite.as_ref().is_none_or(|l| l[0].lock() < j) {
+            composite = leads(pulses, j, until, cancel);
         }
         let first = |t: &Option<Vec<Train>>| t.as_ref().map_or(usize::MAX, |t| t[0].lock());
         let lead = |l: &Option<Vec<Lead>>| l.as_ref().map_or(usize::MAX, |l| l[0].lock());
@@ -1492,35 +1540,42 @@ pub(crate) fn part(
             // front, and the part's train straight behind the last, are false starts its loader reads:
             // at each end pair it reads a marker, runs out on the burst behind and searches again.
             let behind = false_starts.filter(|&(_, end)| (end..=end + 1).contains(&lock)).map(|(at, _)| at);
-            if let Some(mut reading) = read_clicking(pulses, &framings, from, proven, cancel, ahead) {
-                // They are kept as raw signal in front of the part ([`Reading::stage`]), since as a
-                // pause they would play as silence, which its search does not take as it takes them.
-                if let Some(at) = behind {
-                    reading.stage = Some(reading.stage.map_or(at, |s| s.min(at)));
+            match read_clicking(pulses, &framings, front, proven, cancel, ahead) {
+                Ok(mut reading) => {
+                    // They are kept as raw signal in front of the part ([`Reading::stage`]), since as
+                    // a pause they would play as silence, which its search does not take as it takes
+                    // them.
+                    if let Some(at) = behind {
+                        reading.stage = Some(reading.stage.map_or(at, |s| s.min(at)));
+                    }
+                    return Some(reading);
                 }
-                return Some(reading);
+                Err(read) => front = front.max(read),
             }
             false_starts = Some((behind.unwrap_or(lock), framings[0].end.end));
             i = framings[0].end.start.max(i + 1);
+            j = j.max(lock);
         } else {
             false_starts = None;
             let framings = composite.take().expect("a lead-in");
-            if let Some(reading) =
-                read_composite(pulses, &framings, from, proven, cancel, ahead.walk.as_ref(), &ahead.behind)
+            match read_composite(pulses, &framings, front, proven, cancel, ahead.walk.as_ref(), &ahead.behind)
             {
-                return Some(reading);
+                Ok(reading) => return Some(reading),
+                Err(read) => front = front.max(read),
             }
-            i = framings[0].tones.start.max(i + 1);
+            j = framings[0].tones.start.max(j + 1);
+            i = i.max(j);
         }
     }
 }
 
-/// The clicking part behind one of `framings` of a train, or none where no marker reads whole or
-/// no byte follows.
+/// The clicking part behind one of `framings` of a train; where no marker reads whole or no byte
+/// follows, or with `proven` where the part proves nothing, the pulse after what was read of it.
 ///
 /// Each framing of the train ([`lock`]) and each marker that reads whole behind its end pair
 /// ([`markers_at`]) frames the first block's bytes a bit or a half-wave apart, and the sub-blocks
 /// are read on from there ([`chain_from`]); [`clicking_choice`] picks the one that is the tape's.
+/// The signal from `from` to the train is where a stage would lie ([`stage_of`]).
 fn read_clicking(
     pulses: &[Pulse],
     framings: &[Train],
@@ -1528,17 +1583,21 @@ fn read_clicking(
     proven: bool,
     cancel: &AtomicBool,
     ahead: &Ahead,
-) -> Option<Reading> {
+) -> Result<Reading, usize> {
     let scheme = &CLICKING;
+    let train_end = framings.iter().map(|t| t.end.end).max().expect("a framing");
     // A one-count loader counts every burst behind a click by one `LD H,n` and loads every part of
     // its program through one routine, so a framing whose last burst does not hold `ahead.count`
     // ([`count_from`]), the halves the program's last clicking part was read with, is none its loader takes.
     let holds = |t: &Train| t.bursts.len() >= 2 && t.bursts.last().map(ExactSizeIterator::len) == ahead.count;
-    // Where none holds it, as behind a table of counts or another loader, all are tried; the loaders'
-    // counts are even, so a framing a half off never holds another part's by chance.
     let framings: Vec<&Train> = if framings.iter().any(holds) {
+        // The others lie a half either side of the one that holds it, at odd counts, and are not tried
+        // even where it reads nothing: a count is carried only from a part whose check held, so it is
+        // the loader's.
         framings.iter().filter(|t| holds(t)).collect()
     } else {
+        // Where none holds it, as behind a table of counts or another loader, all are tried; the
+        // loaders' counts are even, so a framing a half off never holds another part's by chance.
         framings.iter().collect()
     };
     // Where `ahead.marker`, the one the program's last clicking part was read with
@@ -1547,27 +1606,33 @@ fn read_clicking(
     let carried = ahead.marker.filter(|&m| {
         framings.iter().any(|t| !markers_at(pulses, t.end.end, t.pilot_half, scheme, &[m]).is_empty())
     });
-    let Choice { train, marker, marker_end, mut pieces, checked, own } =
-        clicking_choice(pulses, &framings, carried, scheme, cancel, &ahead.behind)?;
+    let Choice { train, mut marker, marker_end, mut pieces, checked, own } =
+        clicking_choice(pulses, &framings, carried, scheme, cancel, &ahead.behind).ok_or(train_end)?;
     let mut checked = checked;
-    // Where the check fails under the one chosen, [`restore_lobe`] reads the part again.
+    let mut marker_end = marker_end;
+    // Where the check fails under the one chosen, [`restore_lobe`] reads the part again, behind the
+    // same framing and under any marker it allows: the markers nest, so a lost bit can put the bytes
+    // in front of it back in step under a narrower one, which a whole first sub-block then chose.
     if !checked {
-        if let Some(restored) = restore_lobe(pulses, &pieces, train, |split| {
-            // The split pulses lie at other places from the first split on.
+        if let Some((restored, (m, end))) = restore_lobe(pulses, &pieces, train, |split| {
+            // The split pulses lie at other places from the first split on, all behind the marker. The
+            // check must come out clean at the end of the bytes: on a part that fails for another
+            // reason, each place it may come out clean is one more chance in 256 that a split makes it hold.
             clicking_choice(split, &framings, carried, scheme, cancel, &Behind::default())
-                .filter(|c| c.checked && (c.train.end.end, c.marker) == (train.end.end, marker))
-                .map(|c| c.pieces)
+                .filter(|c| c.checked && part_check(&c.pieces, 0) && c.train.end.end == train.end.end)
+                .map(|c| (c.pieces, (c.marker, c.marker_end)))
         }) {
             pieces = restored;
+            (marker, marker_end) = (m, end);
             checked = true;
         }
     }
     if proven && !checked && !own {
-        return None;
+        return Err(pieces_end(&pieces).unwrap_or(marker_end));
     }
     let chains = pieces.iter().filter(|p| matches!(p, Piece::Bytes { .. })).count() > 1;
     let lock = train.lock();
-    let stage = stage_of(&pulses[from..lock], train.pilot_half);
+    let stage = stage_of(&pulses[from.min(lock)..lock], train.pilot_half);
     // The version is 3 where tone runs lie in front ([`stage_of`]), 2 where a block chains, 1
     // otherwise.
     let version = if stage.is_some() {
@@ -1584,8 +1649,8 @@ fn read_clicking(
     // on every block.
     let check = if train.even() { Check::Each { part: checked } } else { Check::One(false) };
     let mut reading = written(blocks, pieces, scheme, check, lock, train.pilot_half);
-    reading.stage = stage.map(|(_, at)| from + at);
-    Some(reading)
+    reading.stage = stage.map(|(_, at)| from.min(lock) + at);
+    Ok(reading)
 }
 
 /// What a clicking part is read as under one framing of its train and one marker
@@ -1632,7 +1697,7 @@ fn clicking_choice<'t>(
                 // A framing whose last burst holds an odd count ([`Train::even`]) is an end pair framed
                 // a half off or a burst that lost a half; its marker can still read whole, and a check
                 // over bytes a bit off holds about half the time, so its check counts as failing.
-                let checked = part_check(&pieces) && train.even();
+                let checked = part_check(&pieces, TRAILING_MOST) && train.even();
                 candidates.push((train, marker, after, pieces, (checked, own, whole)));
             }
         }
@@ -1647,19 +1712,19 @@ fn clicking_choice<'t>(
 
 /// The pieces of a part whose check fails, read again with every half-wave split that is too long
 /// to be one half, where that makes the check hold; `read` reads the part from the pulses split,
-/// the pieces where its check holds.
+/// the pieces where its check holds and what else it read them under.
 ///
 /// A lobe the signal loses takes its two edges with it, and the three half-waves around it merge
 /// into one: a whole bit and a half of the bit beside it, which the bit loop pairs with the other
 /// half into one bit, so the part reads one bit short from there and its check fails. A Spectrum
 /// fed the recording loses the bit as the bit loop does, so this reads what the saver wrote, not
 /// what the loader would have read.
-fn restore_lobe(
+fn restore_lobe<T>(
     pulses: &[Pulse],
     pieces: &[Piece],
     train: &Train,
-    read: impl Fn(&[Pulse]) -> Option<Vec<Piece>>,
-) -> Option<Vec<Piece>> {
+    read: impl Fn(&[Pulse]) -> Option<(Vec<Piece>, T)>,
+) -> Option<(Vec<Piece>, T)> {
     let speed = Speed(train.pilot_half / PILOT);
     let (zero, one) = (speed.of(CLICKING.zero), speed.of(CLICKING.one));
     let kind = |t: f64| if (t - zero).abs() <= (t - one).abs() { zero } else { one };
@@ -1701,15 +1766,16 @@ fn restore_lobe(
     if splits.is_empty() {
         return None;
     }
-    // Every such half of the part's blocks of data is split at once and the part read again, a
-    // single read, so one chance in 256 of a check that holds by chance.
-    let mut found = read(&split_at(pulses, &splits))?;
+    // Every such half of the part's blocks of data is split at once and the part read again, once
+    // under each marker that reads whole: about one chance in 256 for each that the check holds by
+    // chance. So it counts only clean at the bytes' end ([`read_clicking`]), and the merge ranks it lower.
+    let (mut found, with) = read(&split_at(pulses, &splits))?;
     for &(p, _) in &splits {
         for piece in &mut found {
             piece.unsplit(p);
         }
     }
-    Some(found)
+    Some((found, with))
 }
 
 /// `pulses` with each pulse `p` of `splits`, in order, split into three of its halves in
@@ -1785,16 +1851,21 @@ impl Piece {
 /// Whether a part's check holds over its `pieces`: over the whole bytes of all its blocks of data,
 /// one parity carried from the first to the last as its loader keeps it ([`check_holds`]). A ROM block
 /// between two of them is loaded by the ROM, under its own checksum.
-fn part_check(pieces: &[Piece]) -> bool {
-    let whole: Vec<u8> = pieces
+///
+/// The bytes a saver wrote past those its loader checks lie in the last block of data: the bytes
+/// behind a mid-sync are a sub-block the loader asked for. So the check comes out clean inside
+/// that block, and a chain cut a byte or two into its last sub-block fails it. `trailing` is the
+/// most whole bytes taken to lie behind those checked ([`TRAILING_MOST`], or none).
+fn part_check(pieces: &[Piece], trailing: usize) -> bool {
+    let blocks: Vec<&[u8]> = pieces
         .iter()
         .filter_map(|p| match p {
-            Piece::Bytes { chunk, .. } => Some(chunk.whole().iter().copied()),
+            Piece::Bytes { chunk, .. } => Some(chunk.whole()),
             _ => None,
         })
-        .flatten()
         .collect();
-    check_holds(&whole)
+    let in_front = blocks.split_last().map_or(0, |(_, front)| front.iter().map(|b| b.len()).sum());
+    check_holds(&blocks.concat(), in_front, trailing)
 }
 
 /// The bytes on tape of the first part of a program SpeedLock 1 loads, its check byte included.
@@ -1835,8 +1906,9 @@ fn first_call(pulses: &[Pulse], at: usize, pieces: &mut Vec<Piece>, pilot_half: 
     {
         return;
     }
-    // The pulse the 21 bytes end at, read again as the loader reads them.
-    let head = read_asked(pulses, at, FIRST_CALL, pilot_half, scheme);
+    // The pulse the 21 bytes end at, read again as the loader reads them: the chunk goes on
+    // behind them with no gap.
+    let head = read_asked(pulses, at, FIRST_CALL, true, pilot_half, scheme);
     if head.bytes[..] != whole[..FIRST_CALL] {
         return;
     }
@@ -1877,8 +1949,9 @@ fn first_call(pulses: &[Pulse], at: usize, pieces: &mut Vec<Piece>, pilot_half: 
 pub const TRAILING_MOST: usize = 2;
 
 /// Whether a SpeedLock loader's check holds over `whole`, a block's or a part's whole bytes: their
-/// XOR comes out 0 at their end, or at most [`TRAILING_MOST`] bytes before it.
-fn check_holds(whole: &[u8]) -> bool {
+/// XOR comes out 0 at their end, or at most `trailing` bytes before it ([`TRAILING_MOST`]), past
+/// the first `in_front` bytes.
+fn check_holds(whole: &[u8], in_front: usize, trailing: usize) -> bool {
     let mut x = 0;
     let mut clean = None;
     for (k, &b) in whole.iter().enumerate() {
@@ -1887,14 +1960,15 @@ fn check_holds(whole: &[u8]) -> bool {
             clean = Some(k + 1);
         }
     }
-    clean.is_some_and(|n| whole.len() - n <= TRAILING_MOST)
+    clean.is_some_and(|n| n > in_front && whole.len() - n <= trailing)
 }
 
-/// The composite part behind one of `framings` of a lead-in, or none where no marker reads whole
-/// or no byte follows.
+/// The composite part behind one of `framings` of a lead-in; where no marker reads whole or no
+/// byte follows, or with `proven` where the part's check fails, the pulse after what was read of it.
 ///
 /// The bytes are read at both speeds ([`SCHEMES`]) with the marker ([`COMPOSITE_MARKER`]), and
-/// `walk` is the table the part's Block 1 gave ([`chain_from`]).
+/// `walk` is the table the part's Block 1 gave ([`chain_from`]). The signal from `from` to the
+/// lead-in is where a stage would lie ([`stage_of`]).
 fn read_composite(
     pulses: &[Pulse],
     framings: &[Lead],
@@ -1903,7 +1977,7 @@ fn read_composite(
     cancel: &AtomicBool,
     walk: Option<&Walk>,
     behind: &Behind,
-) -> Option<Reading> {
+) -> Result<Reading, usize> {
     struct Candidate<'a> {
         lead: &'a Lead,
         scheme: &'static Scheme,
@@ -1933,27 +2007,31 @@ fn read_composite(
                 })
             };
             // The check is one parity byte at the end of the last sub-block over all of them.
-            let checked = part_check(&pieces);
+            let checked = part_check(&pieces, TRAILING_MOST);
             let off = chunks().map(|(at, c)| c.off(pulses, at, scheme, speed)).sum::<f64>();
             candidates.push(Candidate { lead, scheme, marker_end, pieces, checked, off, walk });
         }
     }
     // The reading prevails whose check holds, then whose bits lie nearest the length its own saver
     // writes them at, as [`Loader::schemes`] readings are weighed; a tie goes to the earlier.
-    let best = candidates.into_iter().reduce(|a, b| {
-        let better = (b.checked && !a.checked) || (b.checked == a.checked && b.off < a.off);
-        if better {
-            b
-        } else {
-            a
-        }
-    })?;
+    let tones_end = framings.iter().map(|l| l.tones.end).max().expect("a framing");
+    let best = candidates
+        .into_iter()
+        .reduce(|a, b| {
+            let better = (b.checked && !a.checked) || (b.checked == a.checked && b.off < a.off);
+            if better {
+                b
+            } else {
+                a
+            }
+        })
+        .ok_or(tones_end)?;
     if proven && !best.checked {
-        return None;
+        return Err(pieces_end(&best.pieces).unwrap_or(best.marker_end));
     }
     let Candidate { lead, scheme, marker_end, pieces, checked, walk, .. } = best;
     let lock = lead.lock();
-    let stage = stage_of(&pulses[from..lock], lead.pilot_half);
+    let stage = stage_of(&pulses[from.min(lock)..lock], lead.pilot_half);
     let data: Vec<&Chunk> = pieces
         .iter()
         .filter_map(|p| match p {
@@ -1966,12 +2044,14 @@ fn read_composite(
         _ => None,
     };
     let slow = std::ptr::eq(scheme, &SCHEMES[0]);
-    // At 1 to 5's speed the version is 5 where Block 1 or `walk` carries a table ([`Walk::of`]) and 4
-    // for a Block 1 that carries none (4's loader walks none); a later part no Block 1 read ahead of
-    // is told by the stage in front ([`stage_of`]), 5 behind one tone or sweeping tones, else 4.
     let version = match (slow, stage) {
+        // At 1 to 5's speed the version is 5 where Block 1 or `walk` carries a table ([`Walk::of`]).
         (true, _) if own.is_some() || walk.is_some() => 5,
-        (true, _) if data.len() == 1 => 4,
+        // And 4 for a Block 1 that carries none (4's loader walks none) and proves itself.
+        (true, _) if data.len() == 1 && checked => 4,
+        // A later part no Block 1 read ahead of is told by the stage in front ([`stage_of`]), 5 behind
+        // one tone or sweeping tones, else 4, and so is a block whose check fails: bytes cut short or
+        // read wrong carry no table where the loader's do.
         (true, Some((Stage::Tone | Stage::Waves, _))) => 5,
         (true, _) => 4,
         // At 6 and 7's speed it is 6 behind a stage, 7 behind none.
@@ -1985,8 +2065,17 @@ fn read_composite(
     blocks.extend(lead_blocks(pulses, lead));
     blocks.push((marker_block(COMPOSITE_MARKER, scheme), lead.tones.end..marker_end));
     let mut reading = written(blocks, pieces, scheme, Check::One(checked), lock, lead.pilot_half);
-    reading.stage = stage.map(|(_, at)| from + at);
-    Some(reading)
+    reading.stage = stage.map(|(_, at)| from.min(lock) + at);
+    Ok(reading)
+}
+
+/// The pulse after the last of `pieces`, where there is one.
+fn pieces_end(pieces: &[Piece]) -> Option<usize> {
+    pieces.last().map(|p| match p {
+        Piece::Bytes { chunk, .. } | Piece::Trailing { chunk, .. } => chunk.end,
+        Piece::MidSync { pulses, .. } => pulses.end,
+        Piece::Rom { reading, .. } => reading.end,
+    })
 }
 
 /// Pulse Sequence halves for `bits` at `zero` and `one` T-states a half.
@@ -2238,9 +2327,10 @@ fn prevails(version: u8) -> (u8, u8) {
 /// stage or walks a table is the same loader in front of its blocks that do none of it. A tape of
 /// several programs (a compilation, or a side whose 48K and 128K programs load apart) may carry
 /// as many versions. Of the composite parts at 1 to 5's speed, a Block 1 that read (a part of one
-/// block of data) names its program by the table it carries or not ([`read_composite`]), over
-/// what a later part's stage says.
-pub(crate) fn name_parts(blocks: &mut [Block]) {
+/// block of data whose check held, as the decode says in `findings`) names its program by the
+/// table it carries or not ([`read_composite`]), over what a later part's stage says; one whose
+/// check failed names it no more than any other part does.
+pub(crate) fn name_parts(blocks: &mut [Block], findings: &[Finding]) {
     let split = |b: &Block| match &b.body {
         Body::GroupStart { name } => split_group_name(name).map(|(v, _, keys)| (v, keys.to_string())),
         _ => None,
@@ -2252,18 +2342,25 @@ pub(crate) fn name_parts(blocks: &mut [Block]) {
             Some(*program)
         })
         .collect();
-    // Each part's program, version and whether it holds one block of data.
+    let held = |k: usize| {
+        findings.iter().any(|f| match f {
+            Finding::ReadBy { block, loader: Loader::SpeedLock, checked } => {
+                *block == k && *checked == Some(true)
+            }
+            _ => false,
+        })
+    };
+    // Each part's program, version and whether it holds one block of data and that block's check held.
     let versions: Vec<(usize, u8, bool)> = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| {
             let (v, _) = split(b)?;
-            let data = blocks[i + 1..]
-                .iter()
-                .take_while(|b| !matches!(b.body, Body::GroupEnd))
-                .filter(|b| matches!(b.body, Body::PureData { .. }))
-                .count();
-            Some((programs[i], v, data == 1))
+            let data: Vec<usize> = (i + 1..blocks.len())
+                .take_while(|&k| !matches!(blocks[k].body, Body::GroupEnd))
+                .filter(|&k| matches!(blocks[k].body, Body::PureData { .. }))
+                .collect();
+            Some((programs[i], v, matches!(data[..], [k] if held(k))))
         })
         .collect();
     let top = |program: usize, kind: u8| {

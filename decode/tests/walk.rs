@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 AJ Banck
 
-//! SpeedLock's table walk and its key (`loaders::speedlock::Walk`): the key read off Block 1's
-//! own bytes, the first call and the table, a sub-block that lands on the table and extends it, a
+//! SpeedLock's table walk and its key (`loaders::speedlock::Walk`): the key read off Block 1's own
+//! bytes, the first call and the table, a sub-block that lands on the table and extends it, a
 //! two-byte sub-block that changes the key, the epilogue; the walk over a composite part's chain,
 //! where the table's length finds a sub-block the signal alone does not and a table that lies is
-//! not believed; SpeedLock 5 under each of its two keys; the keys in the group names and the
-//! sample tape decoded back with them.
+//! not believed; SpeedLock 5 under each of its two keys, and by the stage where its Block 1 is cut
+//! short; a walk that ends at a ROM header; the keys in the group names and the sample tape decoded
+//! back with them.
 
 mod common;
 
@@ -17,7 +18,9 @@ use tapeti_core::bits::{crypt_preset_for, encrypt_bytes};
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_pulses_as, Decoded};
-use tapeti_decode::loaders::speedlock::{keyed_name, load_address, Key, Loads, Walk, KEYS, TABLE_AT, TONES};
+use tapeti_decode::loaders::speedlock::{
+    keyed_name, load_address, parse_group_name, Key, Loads, Walk, KEYS, TABLE_AT, TONES,
+};
 use tapeti_decode::loaders::{Loader as By, Loaders};
 use tapeti_decode::pulses::of_blocks;
 
@@ -370,6 +373,109 @@ fn a_speedlock_5_part_is_named_with_the_key_its_own_bytes_give() {
             assert_eq!(groups(&got.blocks), groups(&tape), "{key:?}, stage {staged}");
             assert_eq!(crypt_preset_for(&groups(&tape)[1]), Some((key.xor, key.add)));
         }
+    }
+}
+
+/// A BASIC loader behind its header that names no loader.
+fn unsigned_basic() -> Vec<Block> {
+    let d = checksummed([vec![0xFF], payload(9, 200)].concat());
+    vec![header(0, "LOADER", d.len() - 2), standard(d, 1000)]
+}
+
+#[test]
+fn a_part_behind_a_rom_header_is_named_without_the_walk_of_the_program_in_front() {
+    // Program A, SpeedLock 5: Block 1 carrying a table, then Block 2 of the sub-blocks it calls.
+    let block_1 = image(Some((0x8000, 768)), TABLE_AT[0], &[entry(0x8300, 256)]);
+    let a_name = |n| keyed_name(5, n, &[(1, EE)]);
+    // Block 2 broken where its marker reads `110110`, no loader's: no part is read there.
+    let program_a = |broken: bool| -> Vec<Block> {
+        let subs = chain(&[whole(768, 1), whole(256, 2), whole(14, 4)], EE);
+        let mut part_2 = part(&a_name(2), Speed::Slow, &subs, 1000);
+        if broken {
+            let (zero, one) = Speed::Slow.halves();
+            let halves: Vec<u16> =
+                [1, 1, 0, 1, 1, 0].iter().flat_map(|&b| [if b == 1 { one } else { zero }; 2]).collect();
+            part_2[3] = seq(&halves);
+        }
+        let block_1 = checksummed(encrypt(&block_1, EE));
+        [unsigned_basic(), part(&a_name(1), Speed::Slow, &[(block_1, 8)], 1500), part_2].concat()
+    };
+    // Program B, SpeedLock 4: a Block 1 that carries no table, then Block 2.
+    let mut block_2: Vec<(Vec<u8>, u8)> =
+        [768, 256, 64].iter().enumerate().map(|(k, &n)| whole(n, 2 + k as u64)).collect();
+    let parity = block_2.iter().flat_map(|(d, _)| d).fold(0, |x, &d| x ^ d);
+    block_2[2].0.push(parity);
+    let program_b: Vec<Block> = [
+        unsigned_basic(),
+        part(&keyed_name(4, 1, &[]), Speed::Slow, &[(checksummed(payload(1, 256)), 8)], 1500),
+        part(&keyed_name(4, 2, &[]), Speed::Slow, &block_2, 1000),
+    ]
+    .concat();
+    let name = |v, n| keyed_name(v, n, &[]);
+    // B alone; A whole in front of B.
+    let got = decode(&program_b, Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), [name(4, 1), name(4, 2)]);
+    let tape = [program_a(false), program_b.clone()].concat();
+    let got = decode(&tape, Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), [a_name(1), a_name(2), name(4, 3), name(4, 4)]);
+    // A's Block 2 broken, so its part is passed over and A's Block 1 is the last group in front of
+    // B's: B's Block 1 is read under no walk of A's, and named 4.
+    let tape = [program_a(true), program_b.clone()].concat();
+    let got = decode(&tape, Loaders::Recognised);
+    assert_eq!(data_of(&got.blocks)[1..], data_of(&program_b)[..], "B's blocks");
+    assert_eq!(groups(&got.blocks), [a_name(1), name(4, 2), name(4, 3)]);
+}
+
+/// A decryption stage of waves: sweeps of 243 halves from 3,125 T down to a tenth of that.
+fn waves() -> Vec<Block> {
+    let sweep: Vec<u16> = (0..243).map(|k| (3125.0 - k as f64 * 2812.5 / 243.0) as u16).collect();
+    (0..6).map(|_| seq(&sweep)).collect()
+}
+
+#[test]
+fn a_speedlock_5_program_whose_block_1_is_cut_short_is_named_5_by_the_waves_in_front_of_block_2() {
+    // Block 1 carrying a table under the key, behind the first call where `opening` (else the key
+    // shows by the table's usual first entry alone), its first `cut` bytes on tape (all of them and
+    // the parity where `None`), waves, then Block 2's chain under the key.
+    let speedlock_5 = |opening: bool, cut: Option<usize>| -> Vec<Block> {
+        let (plain, lens): (_, &[usize]) = if opening {
+            (image(Some((0x8000, 768)), TABLE_AT[0], &[entry(0x8300, 256)]), &[768, 256, 14])
+        } else {
+            (image(None, TABLE_AT[1], &[entry(0x8000, 768), entry(0x8300, 256)]), &[100, 768, 256, 14])
+        };
+        let mut block_1 = checksummed(encrypt(&plain, EE));
+        if let Some(n) = cut {
+            block_1.truncate(n);
+        }
+        let subs: Vec<(Vec<u8>, u8)> =
+            lens.iter().enumerate().map(|(s, &n)| whole(n, s as u64 + 1)).collect();
+        let name = |n| keyed_name(5, n, &[(1, EE)]);
+        [
+            basic(Some(0xFE00)),
+            part(&name(1), Speed::Slow, &[(block_1, 8)], 1500),
+            waves(),
+            part(&name(2), Speed::Slow, &chain(&subs, EE), 1000),
+        ]
+        .concat()
+    };
+    let versions = |blocks: &[Block]| {
+        groups(blocks).iter().map(|g| parse_group_name(g).map(|(v, _)| v)).collect::<Vec<_>>()
+    };
+    for opening in [true, false] {
+        let tape = speedlock_5(opening, None);
+        let got = decode(&tape, Loaders::Recognised);
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "opening {opening}");
+        assert_eq!(versions(&got.blocks), [Some(5), Some(5)], "opening {opening}");
+    }
+    // Block 1's bits stop ten bytes in, or five, inside the first call: where no key fits what is
+    // left, nothing of it says whether a table is walked, and the waves in front of Block 2 are
+    // SpeedLock 5's stage.
+    for (opening, cut) in [(true, 10), (false, 10), (true, 5)] {
+        let tape = speedlock_5(opening, Some(cut));
+        let got = decode(&tape, Loaders::Recognised);
+        let what = format!("opening {opening}, cut to {cut}: {:?}", got.findings);
+        assert!(data_of(&got.blocks)[1..] == data_of(&tape)[1..], "Block 2 reads: {what}");
+        assert_eq!(versions(&got.blocks), [Some(5), Some(5)], "{what}");
     }
 }
 

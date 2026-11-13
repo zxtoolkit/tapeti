@@ -315,9 +315,10 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     let t = |x: f64| x as u16;
     // Written as the files in circulation are: a group, the pilot as a Pure Tone at the saver's half, the
     // sync pair as a Pulse Sequence, the flag as Pure Data of its bits, the bytes as Pure Data, and
-    // Block 2's stretches and check byte inside its group.
+    // Block 2's stretches and check byte inside its group. The group starts where the Pure Tone does, at
+    // `tone`: at `lock`, behind a break, the pulses in front would be the pause's as well.
     let mut blocks: Vec<(Body, Range<usize>)> = vec![
-        (Body::GroupStart { name: name.into() }, lock.lock..lock.lock),
+        (Body::GroupStart { name: name.into() }, lock.tone..lock.tone),
         (
             Body::PureTone {
                 pulse_len: t(PILOT),
@@ -337,8 +338,10 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     // A block short of its length, or a flag that reads wrong or not whole, ends the reading
     // (`Reading::cut`).
     'walk: {
-        // The bytes are read at the length asked with the data loop's.
-        let first = bytes_at(pulses, at, len, lock.pilot_half);
+        // The bytes are read at the length asked with the data loop's. Block 2 runs on into the
+        // first stretch's flag or the check byte, and each stretch into the next flag or the check
+        // byte, with no gap; Block 1 and the check byte close.
+        let first = bytes_at(pulses, at, len, !matches!(ask, Ask::Block1), lock.pilot_half);
         at = first.end;
         whole_bytes.extend(first.whole());
         cut = first.short;
@@ -355,13 +358,15 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
             let Some((bits, after)) =
                 read_bits(pulses, at, usize::from(STRETCH_FLAG_BITS), lock.pilot_half, &ZETA)
             else {
+                cut = true;
                 break 'walk;
             };
             if value(&bits) != STRETCH_FLAG_VALUE >> (8 - STRETCH_FLAG_BITS) {
+                cut = true;
                 break 'walk;
             }
             pieces.push(Piece::Flag(at..after));
-            let stretch = bytes_at(pulses, after, n, lock.pilot_half);
+            let stretch = bytes_at(pulses, after, n, true, lock.pilot_half);
             at = stretch.end;
             whole_bytes.extend(stretch.whole());
             cut = stretch.short;
@@ -370,7 +375,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
                 break 'walk;
             }
         }
-        let tail = bytes_at(pulses, at, 1, lock.pilot_half);
+        let tail = bytes_at(pulses, at, 1, false, lock.pilot_half);
         at = tail.end;
         whole_bytes.extend(tail.whole());
         cut = tail.short;
@@ -458,9 +463,9 @@ impl Bytes {
 
 /// `n` bytes from pulse `at` by the data loop at the speed `pilot_half` measures, or as many as
 /// read before the bits stopped, the bits past the last whole byte kept as a byte filled out
-/// with 0s.
-fn bytes_at(pulses: &[Pulse], at: usize, n: usize, pilot_half: f64) -> Bytes {
-    let read = read_asked(pulses, at, n, pilot_half, &ZETA_DATA);
+/// with 0s; `runs_on` as [`read_asked`] has it.
+fn bytes_at(pulses: &[Pulse], at: usize, n: usize, runs_on: bool, pilot_half: f64) -> Bytes {
+    let read = read_asked(pulses, at, n, runs_on, pilot_half, &ZETA_DATA);
     let mut data = read.bytes;
     let (mut used_bits, mut end) = (8, read.end);
     if let Some((last, bits, after)) = read.remainder {

@@ -190,9 +190,11 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     let scheme = &SOFTLOCK[0];
     // Both schemes lock alike on what a saver writes and read the stream alike, so the first's lock serves.
     let lock = next_lock(pulses, from, scheme, cancel)?;
-    // The first block is read at the copy's length.
+    // The first block is read at the copy's length. Behind it and behind each piece the code asks
+    // for, the stream goes on with no gap (the next four bytes, a sub-block, or the bits behind the
+    // title's load), so each piece's last bit is read as any other ([`read_asked`]'s `runs_on`).
     let mut first =
-        Bytes::of(read_asked(pulses, lock.bits, FIRST_BLOCK_LEN, lock.pilot_half, scheme), lock.bits);
+        Bytes::of(read_asked(pulses, lock.bits, FIRST_BLOCK_LEN, true, lock.pilot_half, scheme), lock.bits);
     // Where its bytes at `5B00` are not the walk's head the copy loads no stream there: nothing is read.
     let mut walk = Walk::new(&first.data)?;
     first.checked = Some(!first.short && proof::xor_ok(&first.data));
@@ -207,7 +209,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
             complete = true;
             break;
         }
-        let d = Bytes::of(read_asked(pulses, at, 4, lock.pilot_half, scheme), at);
+        let d = Bytes::of(read_asked(pulses, at, 4, true, lock.pilot_half, scheme), at);
         at = d.end;
         cut = d.short;
         let descriptor = d.data.first_chunk::<4>().copied().filter(|_| !d.short);
@@ -228,7 +230,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
             }
             Some(Step::Load { count, address, .. }) => {
                 let n = usize::from(count) + 1;
-                let mut sub = Bytes::of(read_asked(pulses, at, n, lock.pilot_half, scheme), at);
+                let mut sub = Bytes::of(read_asked(pulses, at, n, true, lock.pilot_half, scheme), at);
                 at = sub.end;
                 cut = sub.short;
                 sub.checked =
@@ -253,8 +255,9 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     let t = |x: f64| x as u16;
     // Written as the files in circulation are: a group, the first block a Turbo Speed block at the
     // saver's timings, each descriptor and sub-block Pure Data, the last block Pure Data with the
-    // pause, the bytes as they play.
-    let mut blocks = vec![(Body::GroupStart { name: format!("{GROUP}{}", ask.group) }, lock.lock..lock.lock)];
+    // pause, the bytes as they play. The group starts where the pilot does, whose pulses the first block
+    // counts from `tone`: at `lock`, behind a break, the pulses in front would be the pause's as well.
+    let mut blocks = vec![(Body::GroupStart { name: format!("{GROUP}{}", ask.group) }, lock.tone..lock.tone)];
     let mut findings = Vec::new();
     for (k, b) in pieces.into_iter().enumerate() {
         let block = blocks.len();

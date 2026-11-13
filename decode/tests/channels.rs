@@ -1379,6 +1379,33 @@ fn a_part_both_readings_hold_is_merged_block_of_data_by_block_of_data() {
 }
 
 #[test]
+fn a_block_of_data_read_split_where_a_lobe_was_lost_ranks_below_one_read_whole() {
+    // A split that makes a check hold may do so by chance, on a block that failed for another
+    // reason, so where two readings hold at one place the one read whole stands; over a reading
+    // whose check fails, the split one still comes in.
+    let a = program("A", &[1, 2, 3, 4]);
+    let part = |d: Vec<u8>| [a.clone(), part_blocks("SpeedLock 1 block 1", d)].concat();
+    let split = |d: Vec<u8>| {
+        let mut r = read_part(part(d), 0.0, Some(true));
+        r.findings.push(Finding::LostLobe { block: 8 });
+        r
+    };
+    let whole = read_part(part(checksummed(turbo_bytes(0))), 0.0, Some(true));
+    let chance = split(checksummed(turbo_bytes(0x40)));
+    let right = Source::Channel(Channel::Right);
+    let got = combined(&chance, &[(right, &whole)]);
+    assert_eq!(bytes(&got.blocks), bytes(&whole.blocks), "{:?}", got.findings);
+    let got = combined(&whole, &[(right, &chance)]);
+    assert_eq!(got.blocks, whole.blocks);
+    let mut bad = checksummed(turbo_bytes(0));
+    bad[5] ^= 0x10;
+    let failed = read_part(part(bad), 0.0, Some(false));
+    let repaired = split(checksummed(turbo_bytes(0)));
+    let got = combined(&failed, &[(right, &repaired)]);
+    assert_eq!(bytes(&got.blocks), bytes(&repaired.blocks), "{:?}", got.findings);
+}
+
+#[test]
 fn the_parts_of_a_merged_decode_are_named_as_one_decode_s() {
     // The base read the first part and kept the second as raw signal; the donor named its
     // second part as a chaining reading of it alone would. Merged, both are the tape's version

@@ -305,7 +305,7 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
 use tapeti_decode::loaders::softlock::{GROUP, HEAD};
-use tapeti_decode::pulses::of_blocks;
+use tapeti_decode::pulses::{from_tstates, of_blocks, Pulse};
 use tapeti_decode::waveform::filter::Filter;
 
 /// The five tails as a sub-block's load writes them at `5B1C`, stored bytes: the first block's
@@ -750,6 +750,87 @@ fn a_rom_header_behind_the_stream_hands_the_tape_back_to_the_rom() {
     same(&got, &tape).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
     check_folds(&got, &folds(&s));
     assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+}
+
+#[test]
+fn a_pilot_broken_long_before_the_lock_is_the_streams_not_the_pause_in_front() {
+    let s = walked(20);
+    let mut tape = front();
+    tape.extend(written(&s, 1, 2000));
+    let pulses = of_blocks(&tape).unwrap();
+    let decode = |p: &[Pulse]| {
+        decode_pulses_as(Loaders::Recognised, p, 3_500_000, &mut |_| {}, &AtomicBool::new(false)).unwrap()
+    };
+    let program_pause = |got: &Decoded| {
+        got.blocks.iter().find_map(|b| match &b.body {
+            Body::Standard { pause, data } if data.len() == 357 => Some(*pause),
+            _ => None,
+        })
+    };
+    let pilot_len = |got: &Decoded| {
+        got.blocks.iter().find_map(|b| match &b.body {
+            Body::Turbo { pilot_len, .. } => Some(*pilot_len),
+            _ => None,
+        })
+    };
+    let pilot_said =
+        |got: &Decoded| got.findings.iter().any(|f| matches!(f, Finding::Collapsed { pilot: true, .. }));
+
+    // Undamaged: the program keeps its 2 s, the first block its 8,300 pilot pulses.
+    let got = decode(&pulses);
+    same(&got, &tape).unwrap_or_else(|e| panic!("clean: {e}\n{:?}", got.findings));
+    check_folds(&got, &folds(&s));
+    assert!(!pilot_said(&got), "clean: {:?}", got.findings);
+
+    // Three pilot pulses 2,000 into the pilot merged into one: two edges lost, the lock well behind.
+    let k0 = of_blocks(&tape[..front().len() + 1]).unwrap().len();
+    let k = (k0..).find(|&i| pulses[i].tstates == 2165.0).unwrap() + 2000;
+    assert!(pulses[k - 5..k + 3000].iter().all(|p| p.tstates == 2165.0));
+    let mut lengths: Vec<u64> = pulses.iter().map(|p| p.tstates as u64).collect();
+    lengths.splice(k..k + 3, [3 * 2165]);
+    let got = decode(&from_tstates(&lengths));
+    // The pause in front keeps its 2 s, and the pulses in front of the merge are counted once, in
+    // the pilot.
+    let pause = program_pause(&got).unwrap_or_else(|| panic!("no program block: {:?}", got.findings));
+    let pilot = pilot_len(&got).unwrap();
+    assert!(pause.abs_diff(2000) <= 22, "program pause {pause} ms, pilot {pilot}: {:?}", got.findings);
+    assert!(!pilot_said(&got), "{:?}", got.findings);
+    let accounted = f64::from(pause) * 3500.0 + f64::from(pilot) * 2165.0;
+    assert!(
+        accounted <= 2000.0 * 3500.0 + 8300.0 * 2165.0 + 50.0 * 3500.0,
+        "{accounted} T in pause and pilot"
+    );
+    same(&got, &tape).unwrap_or_else(|e| panic!("merged: {e}\n{:?}", got.findings));
+    check_folds(&got, &folds(&s));
+}
+
+#[test]
+fn a_one_bit_with_unequal_halves_at_the_end_of_a_descriptor_reads_as_a_one() {
+    let s = walked(20);
+    let mut tape = front();
+    tape.extend(written(&s, 1, 2000));
+    let pulses = of_blocks(&tape).unwrap();
+    // The first descriptor's last bit, the top bit of its address 8000h as stored: a 1, the last
+    // pair of the four bytes behind the first block, with the sub-block's first bit straight behind.
+    assert_eq!(s.steps[0].0[3], 0x01);
+    let n = of_blocks(&tape[..front().len() + 3]).unwrap().len();
+    let sync = (0..n).rev().find(|&i| pulses[i].tstates == 714.0 && pulses[i - 1].tstates == 714.0).unwrap();
+    assert_eq!(n - (sync + 1), 2 * ((0x1C02 + 4) * 8), "the pair is the last of the 0x1C06th byte");
+    assert_eq!([pulses[n - 2].tstates, pulses[n - 1].tstates], [1346.0, 1346.0]);
+
+    let got = decode(&tape, Loaders::Recognised);
+    same(&got, &tape).unwrap_or_else(|e| panic!("clean: {e}\n{:?}", got.findings));
+    check_folds(&got, &folds(&s));
+
+    // The pair's first half 400 T shorter and its second 400 T longer, the sum unchanged: the bit
+    // loop reads a 1 by the pair, and so does the copy, which has no gap behind the four bytes.
+    let mut lengths: Vec<u64> = pulses.iter().map(|p| p.tstates as u64).collect();
+    (lengths[n - 2], lengths[n - 1]) = (946, 1746);
+    let p = from_tstates(&lengths);
+    let got =
+        decode_pulses_as(Loaders::Recognised, &p, 3_500_000, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    same(&got, &tape).unwrap_or_else(|e| panic!("946/1746: {e}\n{:?}", got.findings));
+    check_folds(&got, &folds(&s));
 }
 
 /// `blocks` as the Spectrum plays them, a square wave of ±0.5 at 44.1 kHz.

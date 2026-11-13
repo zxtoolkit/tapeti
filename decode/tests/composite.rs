@@ -2,15 +2,15 @@
 // Copyright (C) 2026 AJ Banck
 
 //! SpeedLock's composite reader (`loaders::speedlock`): synthetic tapes in the form Taper writes
-//! SpeedLock 4 to 7's parts, a lead-in, the pair in front of the tones, the seven or five tones
-//! and the marker, then the bytes at either speed, a mid-sync between sub-blocks and one parity
-//! byte over them all; decoded whole under the loader named, under the signature their BASIC
-//! loader carries and under the lead-in alone. The version named by the speed, by Block 1's table
-//! at 4 and 5's and by the stage in front, each program on its own; a glitch in the lead-in; a
-//! lead-in the ROM locks on, and the ROM's reading of a part that checks out by chance or is
-//! longer than a standard block holds; a ROM block between two sub-blocks; the sample tape decoded
-//! back; a turbo block behind a part, read by timings measured from it; and a recording at
-//! each speed, and what wears it out. The table walk and the keys are `tests/walk.rs`.
+//! SpeedLock 4 to 7's parts, a lead-in, the pair in front of the tones, the seven or five tones and
+//! the marker, then the bytes at either speed, a mid-sync between sub-blocks and one parity byte
+//! over them all; decoded whole under the loader named, under the signature their BASIC loader
+//! carries and under the lead-in alone. The version named by the speed, by Block 1's table at 4 and
+//! 5's and by the stage in front, each program on its own, a part passed over in front naming none;
+//! a glitch in the lead-in; a lead-in the ROM locks on, and the ROM's reading of a part that checks
+//! out by chance or is longer than a standard block holds; a ROM block between two sub-blocks; the
+//! sample tape decoded back; a turbo block behind a part, read by timings measured from it; and a
+//! recording at each speed, and what wears it out. The table walk and the keys are `tests/walk.rs`.
 
 mod common;
 
@@ -434,6 +434,11 @@ fn a_glitch_in_the_lead_in_is_written_as_measured_between_its_runs() {
     let tape = glitched(&[700, 300, 1168]);
     let got = decode(&tape, Loaders::Only(By::SpeedLock));
     same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap();
+    // Two, a click's length: the runs either side frame as a clicking train of two bursts, which
+    // reads no part, and the lead-in that starts where the train does is still read.
+    let tape = glitched(&[700, 300]);
+    let got = decode(&tape, Loaders::Only(By::SpeedLock));
+    same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap();
     // Thirty-four pulses still join the runs; thirty-five are as many as a ROM block of no data
     // puts between a pilot and the next, and the run in front is left out as raw signal.
     let mut long: Vec<u16> = [700, 300].repeat(17);
@@ -584,6 +589,40 @@ fn each_program_on_a_tape_is_named_by_its_own_parts() {
     let tape: Vec<Block> = [basic(true), one_tone(), block_2(2), basic(true), beeps(), block_2(5)].concat();
     let got = decode(&tape, Loaders::Recognised);
     assert_eq!(groups(&got.blocks), [group_name(5, 1), group_name(4, 2)], "{:?}", got.findings);
+}
+
+#[test]
+fn a_composite_part_passed_over_in_front_names_no_stage() {
+    let block_1 = |zeros: bool| {
+        let mut b = payload(1, 256);
+        if zeros {
+            b[..4].fill(0x00);
+        }
+        checksummed(b)
+    };
+    let tape = |b1: Vec<u8>| -> Vec<Block> {
+        [
+            basic(false),
+            part(&group_name(7, 1), SEVEN, &[b1], 1500),
+            part(&group_name(7, 2), SEVEN, &chain(2, &[768, 256, 64]), 1000),
+        ]
+        .concat()
+    };
+    let flipped = |mut d: Vec<u8>| {
+        d[100] ^= 0x10;
+        d
+    };
+    let checks = |got: &Decoded| read_by(got).0.iter().map(|r| r.1).collect::<Vec<_>>();
+    // Both parts whole, Block 1 opening `00 00 00 00`; Block 1 broken, opening otherwise.
+    let got = decode(&tape(block_1(true)), Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), names(7, 2), "{:?}", got.findings);
+    let got = decode(&tape(flipped(block_1(false))), Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), names(7, 1), "{:?}", got.findings);
+    // Block 1 broken, opening `00 00 00 00`: 32 bits of 714 T halves in front of Block 2, which are
+    // Block 1's lead-in's, tones', marker's and bytes', no stage.
+    let got = decode(&tape(flipped(block_1(true))), Loaders::Recognised);
+    assert_eq!(checks(&got), [Some(true); 3], "Block 2 is read: {:?}", got.findings);
+    assert_eq!(groups(&got.blocks), names(7, 1), "{:?}", got.findings);
 }
 
 #[test]

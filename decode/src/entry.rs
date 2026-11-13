@@ -1398,8 +1398,8 @@ fn decode_pulses_from(
         // Whether the reading is a BleepLoad or Dinaload sub-block inside its group.
         let mut sub_block = false;
         // What the SpeedLock parts read so far say of the next: the table Block 1 carries, and the
-        // count a clicking part's bursts hold.
-        let ahead = speedlock::ahead(&out.blocks, &behind);
+        // count a clicking part's bursts hold and the marker it compares, where its check held.
+        let ahead = speedlock::ahead(&out.blocks, &out.findings, &behind);
         let mut found = loop {
             // What BleepLoad's loader asks of the next sub-block, where it is in force and its walk
             // goes on; else the length a ROM header asked for, if one did.
@@ -1455,10 +1455,12 @@ fn decode_pulses_from(
                 }
                 Loader::Zeta => {
                     let ask = zeta::asks(&out.blocks, loaders == Loaders::Only(Loader::Zeta));
-                    let (own, whole) = match &ask {
-                        Some(a) => {
-                            zeta::part(pulses, search, a, cancel).map_or((None, false), |(r, w)| (Some(r), w))
-                        }
+                    let part = ask.as_ref().and_then(|a| zeta::part(pulses, search, a, cancel));
+                    // Where the routine reads no part at the pilot (its flag is not the routine's: a
+                    // later side's own blocks, or a Block 2 whose flag misread) the pilot is read by
+                    // the row, as the pilots behind a part are.
+                    let (own, whole) = match part {
+                        Some((r, w)) => (Some(r), w),
                         None => (own_reading(pulses, search, Loader::Zeta, cancel, &ahead), false),
                     };
                     // A part the routine's code asked for and read whole is the routine's at that
@@ -1661,7 +1663,7 @@ fn decode_pulses_from(
         let here = at(pulses.len());
         out.extents.push(Extent { start: here, end: here, signal_end: here });
     }
-    speedlock::name_parts(&mut out.blocks);
+    speedlock::name_parts(&mut out.blocks, &out.findings);
     if out.blocks.is_empty() {
         // The whole recording is the lead-in, and there is no first block for it to lead into.
         let lead_in = out.findings.iter().position(|f| matches!(f, Finding::LeadIn { .. }));
@@ -1809,14 +1811,19 @@ pub(crate) fn rom_reading(b: RawBlock, expected: Option<usize>) -> Reading {
 /// `loader`'s reading `b` by `scheme`, as the block it is written at ([`Loader::block_at`]). A
 /// turbo loader's block ends where its bits stop, and says how many of its last byte's bits it
 /// holds; nothing says it stopped short, and nothing asks for the next. Where its loader checks
-/// the ROM's checksum, the whole bytes say whether it holds ([`Finding::ReadBy`]).
+/// the ROM's checksum, the whole bytes say whether it holds ([`Finding::ReadBy`]). Where the block
+/// was read on behind a gap to the length its loader asked ([`RawBlock::lost`]), the gap is said
+/// ([`Finding::Dropout`]) and the check cannot hold: the gap's bits are 0s never read.
 fn turbo_reading(b: RawBlock, loader: Loader, scheme: &Scheme) -> Reading {
     let mut findings = how_read(&b);
     let whole = &b.data[..b.data.len() - usize::from(b.used_bits < 8)];
-    let checked = scheme.checksum.then(|| proof::of(whole) != Proof::None);
+    let checked = scheme.checksum.then(|| b.lost.is_none() && proof::of(whole) != Proof::None);
     findings.push(Finding::ReadBy { block: 0, loader, checked });
     if checked == Some(false) {
         findings.push(Finding::BadChecksum { block: 0 });
+    }
+    if let Some(lost) = &b.lost {
+        findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
     }
     Reading {
         scheme: *scheme,
@@ -1895,15 +1902,11 @@ fn rom_in_force(
 
 /// Dinaload's reading `b` of a sub-block its loader block asked for (`stream`), `whole` at the
 /// length asked or cut by the recording's end: a turbo block at the ROM's timings
-/// ([`turbo_reading`]) with the parity's verdict, in its group ([`grouped`]). Over a gap the
-/// block was read on behind ([`RawBlock::lost`]) the parity cannot hold: its bits are 0s never
-/// read. A sub-block cut by the recording's end stopped short ([`Loss::Rest`]).
+/// ([`turbo_reading`]) with the parity's verdict, in its group ([`grouped`]). A sub-block cut by
+/// the recording's end stopped short ([`Loss::Rest`]).
 fn dinaload_reading(b: RawBlock, stream: dinaload::Stream, whole: bool, blocks: &[Block]) -> Reading {
-    let (read, lost) = (b.data.len(), b.lost.clone());
+    let read = b.data.len();
     let mut r = turbo_reading(b, Loader::Dinaload, &DINALOAD);
-    if let Some(gap) = lost {
-        lost_behind(&mut r, gap);
-    }
     if !whole {
         r.findings.push(Finding::Short { block: 0, expected: stream.len, read });
         r.cut = true;
@@ -1911,31 +1914,14 @@ fn dinaload_reading(b: RawBlock, stream: dinaload::Stream, whole: bool, blocks: 
     grouped(r, dinaload::group_stem(stream.signature), blocks)
 }
 
-/// Says of `r`, a loader's reading of one block read on behind the gap `lost` of its bits
-/// ([`RawBlock::lost`]), that its check cannot hold: the gap's bits are 0s never read.
-fn lost_behind(r: &mut Reading, lost: std::ops::Range<usize>) {
-    for f in &mut r.findings {
-        if let Finding::ReadBy { checked, .. } = f {
-            *checked = Some(false);
-        }
-    }
-    if !r.findings.contains(&Finding::BadChecksum { block: 0 }) {
-        r.findings.push(Finding::BadChecksum { block: 0 });
-    }
-    r.findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
-}
-
 /// Edge's reading `b` of the block its routine's table asked `len` bytes for: a turbo block at
-/// the saver's timings with the parity's verdict ([`turbo_reading`]), which cannot hold over a
-/// gap the block was read on behind ([`lost_behind`]). A block short of its entry is the tape's
-/// shorter block, written as read, and stopped short ([`Loss::Rest`]): the part ends with it.
+/// the saver's timings with the parity's verdict ([`turbo_reading`]). A block short of its entry
+/// is the tape's shorter block, written as read, and stopped short ([`Loss::Rest`]): the part
+/// ends with it.
 fn edge_reading(b: RawBlock, len: usize) -> Reading {
     let short = b.short || b.used_bits < 8;
-    let (read, lost) = (b.data.len(), b.lost.clone());
+    let read = b.data.len();
     let mut r = turbo_reading(b, Loader::Edge, &EDGE);
-    if let Some(gap) = lost {
-        lost_behind(&mut r, gap);
-    }
     if short {
         r.findings.push(Finding::Short { block: 0, expected: len, read });
         r.cut = true;

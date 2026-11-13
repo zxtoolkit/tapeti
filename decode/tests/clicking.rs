@@ -4,11 +4,12 @@
 //! SpeedLock's clicking reader (`loaders::speedlock`): synthetic tapes in the form Taper writes
 //! SpeedLock 1 to 3's parts, decoded whole under the signature their BASIC loader carries, under
 //! the train alone and under the loader named; the marker at each width with the block's check
-//! deciding, and the train where it holds at two; one check over a part's blocks of data; false
-//! starts in front of a train; the train's end on a damaged recording; and the two traps, a ROM
-//! block whose 1 bits run as pilot and tone runs in front of a ROM block, which must read no part,
-//! as must every sample tape with no SpeedLock; and a recording of a SpeedLock 2 tape, and what
-//! wears it out.
+//! deciding, and the train where it holds at two; one check over a part's blocks of data; the count
+//! and the marker a part hands the next, only where its check held; false starts in front of a
+//! train, and a part behind them that did not read; a part passed over, which is no stage; the
+//! train's end on a damaged recording; and the two traps, a ROM block whose 1 bits run as pilot and
+//! tone runs in front of a ROM block, which must read no part, as must every sample tape with no
+//! SpeedLock; and a recording of a SpeedLock 2 tape, and what wears it out.
 
 mod common;
 
@@ -199,6 +200,28 @@ fn groups(blocks: &[Block]) -> Vec<String> {
 
 fn no_part(got: &Decoded) -> bool {
     groups(&got.blocks).is_empty() && read_by(got) == (vec![], vec![])
+}
+
+/// What SpeedLock's check said of each block it read, in order.
+fn checks(got: &Decoded) -> Vec<Option<bool>> {
+    read_by(got).0.iter().map(|r| r.1).collect()
+}
+
+fn lost_train(got: &Decoded) -> bool {
+    got.findings.iter().any(|f| matches!(f, Finding::Lost { what: Loss::Train, .. }))
+}
+
+/// `data` with one bit flipped well inside it.
+fn flipped(mut data: Vec<u8>) -> Vec<u8> {
+    data[100] ^= 0x10;
+    data
+}
+
+/// A part as `part` writes one, in the group `name`, behind a train of bursts of `counts` halves.
+fn clicking(name: &str, counts: &[u16], m: Marker, chunks: &[(Vec<u8>, u8, u16)]) -> Vec<Block> {
+    let mut out = part(name, m, chunks);
+    out.splice(1..1 + 2 * 3, train(counts));
+    out
 }
 
 // ---- the signature -----------------------------------------------------------------------
@@ -432,9 +455,7 @@ fn a_76h_marker_reads_at_seven_bits_and_a_1dh_part_behind_10_keeps_its_five() {
 
 /// A part as `part` writes one, behind a train of bursts of `counts` halves.
 fn part_behind(counts: &[u16], m: Marker, chunks: &[(Vec<u8>, u8, u16)]) -> Vec<Block> {
-    let mut out = part(&group_name(1, 1), m, chunks);
-    out.splice(1..1 + 2 * 3, train(counts));
-    out
+    clicking(&group_name(1, 1), counts, m, chunks)
 }
 
 #[test]
@@ -512,6 +533,32 @@ fn false_starts_in_front_of_a_train_stay_signal() {
         "{:?}",
         got.findings
     );
+}
+
+#[test]
+fn a_part_heard_behind_false_starts_and_not_read_is_said_to_be_lost() {
+    // False starts of 80 halves each, short enough that the ROM's leader, which runs from the first
+    // through the end pairs to the part's first click, is never whole: the segment stays raw signal.
+    let tape = |starts: bool, data: Vec<u8>| -> Vec<Block> {
+        let mut p = part(&group_name(1, 1), USUAL, &[(data, 8, 1000)]);
+        if starts {
+            let s: Vec<Block> = [80u16; 3].iter().flat_map(|&c| [tone(c), seq(&[3153, 3153])]).collect();
+            p.splice(1..1, s);
+        }
+        [basic(false), p].concat()
+    };
+    // The part whole behind the false starts is read; broken with none in front, it is passed over,
+    // as no signature names the loader, and said to be lost.
+    let got = decode(&tape(true, block(1, 300)), Loaders::Recognised);
+    assert_eq!(checks(&got), [Some(true)], "{:?}", got.findings);
+    let got = decode(&tape(false, flipped(block(1, 300))), Loaders::Recognised);
+    assert!(checks(&got).is_empty(), "{:?}", got.findings);
+    assert!(lost_train(&got), "{:?}", got.findings);
+    // Broken behind the false starts.
+    let got = decode(&tape(true, flipped(block(1, 300))), Loaders::Recognised);
+    assert!(checks(&got).is_empty(), "the part is passed over: {:?}", got.findings);
+    assert!(got.findings.iter().any(|f| matches!(f, Finding::RawSignal { .. })), "{:?}", got.findings);
+    assert!(lost_train(&got), "the train heard and not read is said: {:?}", got.findings);
 }
 
 // ---- SpeedLock 2 --------------------------------------------------------------------------
@@ -759,6 +806,126 @@ fn every_half_too_long_for_one_is_read_split_at_once_where_more_lobes_are_lost_t
     assert!(got.findings.contains(&Finding::LostLobe { block: 8 }), "{:?}", got.findings);
 }
 
+/// A SpeedLock 2 part of three sub-blocks chained behind mid-syncs, each with its own parity byte:
+/// blocks of data 8, 10 and 12.
+fn chained() -> Vec<Block> {
+    let chain = [(block(5, 6912), 8, 0), (block(6, 512), 8, 0), (block(7, 256), 8, 1000)];
+    part(&group_name(2, 1), USUAL, &chain)
+}
+
+/// The mid-sync's halves, as lengths.
+fn mid_sync_lengths() -> Vec<u64> {
+    lengths(&of_blocks(&[mid_sync()]).unwrap())
+}
+
+#[test]
+fn a_lobe_lost_in_the_first_sub_block_of_a_chained_part_is_read_split_and_the_chain_goes_on() {
+    let tape = chained();
+    let whole = decode(&tape, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&whole.blocks), data_of(&tape), "{:?}", whole.findings);
+    assert_eq!(read_by(&whole).0, [(8, Some(true)), (10, Some(true)), (12, Some(true))]);
+    // Three half-waves merged into one where a 0 bit meets a 1, as `lobe_lost` merges them, some
+    // way into the first sub-block.
+    let l = lengths(&of_blocks(&tape).unwrap());
+    let data = l.iter().position(|&x| x == 3153).expect("the end pair") + 2 + 2 * USUAL.width() as usize;
+    let mid = mid_sync_lengths();
+    let first_mid =
+        (data..l.len() - mid.len()).find(|&k| l[k..k + mid.len()] == mid[..]).expect("a mid-sync");
+    for behind in [true, false] {
+        let want: [u64; 4] = if behind { [1129, 1129, 564, 564] } else { [564, 564, 1129, 1129] };
+        let k = (data + 400..l.len() - 4).step_by(2).find(|&k| l[k..k + 4] == want).expect("such bits");
+        let at = if behind { k + 1 } else { k };
+        assert!(at + 3 < first_mid, "the lobe lies in the first sub-block");
+        let mut lost = l.clone();
+        let merged = lost[at] + lost[at + 1] + lost[at + 2];
+        lost.splice(at..at + 3, [merged]);
+        let got = decode_on(&pulses(&lost), Loaders::Only(By::SpeedLock));
+        assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {behind}: {:?}", got.findings);
+        assert_eq!(read_by(&got).0, [(8, Some(true)), (10, Some(true)), (12, Some(true))], "behind {behind}");
+        assert!(
+            got.findings.contains(&Finding::LostLobe { block: 8 }),
+            "behind {behind}: {:?}",
+            got.findings
+        );
+    }
+}
+
+#[test]
+fn a_chained_part_cut_two_bytes_into_its_last_sub_block_is_not_read_as_whole() {
+    let tape = chained();
+    let l = lengths(&of_blocks(&tape).unwrap());
+    let whole = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&whole.blocks), data_of(&tape), "{:?}", whole.findings);
+    assert_eq!(read_by(&whole).0, [(8, Some(true)), (10, Some(true)), (12, Some(true))]);
+    assert!(!whole.findings.iter().any(Finding::is_problem), "{:?}", whole.findings);
+    // The recording ends 38 pulses behind the last mid-sync, two bytes and three bits into the last
+    // sub-block's 257; the bytes behind a mid-sync are a sub-block the loader asked for, not bytes
+    // its saver wrote past those it checks.
+    let mid = mid_sync_lengths();
+    let last_mid =
+        (0..l.len() - mid.len()).rev().find(|&k| l[k..k + mid.len()] == mid[..]).expect("a mid-sync");
+    for behind in [16, 32, 38] {
+        let got = decode_on(&pulses(&l[..last_mid + mid.len() + behind]), Loaders::Only(By::SpeedLock));
+        let last = read_by(&got).0.last().copied();
+        assert!(
+            got.findings.iter().any(Finding::is_problem) && last.is_some_and(|(_, c)| c == Some(false)),
+            "{behind} pulses of the last sub-block: {:?}",
+            got.findings
+        );
+    }
+}
+
+/// A small deterministic generator for the cases.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn a_lost_lobe_repair_holds_by_chance_on_a_failing_part_once_in_256_for_each_marker() {
+    // Parts whose parity byte is wrong, with one half-wave too long for one half put somewhere in their
+    // bytes: no split of it can make the check hold but by chance. The part is read again under each
+    // marker that reads whole, three widths here as the data's first bits allow.
+    const CASES: usize = 2000;
+    let mut rng = Rng(0x5EED_1234);
+    let (mut hits, mut repaired) = (0, 0);
+    for case in 0..CASES {
+        let len = 24 + rng.below(40) as usize;
+        let mut data = block(1000 + case as u64, len);
+        *data.last_mut().unwrap() ^= 1 + rng.below(255) as u8;
+        let tape = part(&group_name(1, 1), USUAL, &[(data, 8, 1000)]);
+        let mut l = lengths(&of_blocks(&tape).unwrap());
+        let start = l.iter().position(|&x| x == 3153).expect("the end pair") + 2 + 2 * USUAL.width() as usize;
+        l.insert(start + 16 + rng.below(16 * (len as u64 - 1)) as usize, 2250 + rng.below(101));
+        let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
+        let lobe = got.findings.iter().any(|f| matches!(f, Finding::LostLobe { .. }));
+        repaired += usize::from(lobe);
+        let checks = checks(&got);
+        if lobe
+            && !checks.is_empty()
+            && checks.iter().all(|&c| c == Some(true))
+            && data_of(&got.blocks) != data_of(&tape)
+        {
+            hits += 1;
+        }
+    }
+    println!("chance repairs: {hits} of {CASES}; LostLobe said on {repaired}");
+    // The check must come out clean at the end of the bytes under the marker: taking the two bytes
+    // behind as well, as an unsplit reading does, lets more than twice as many through.
+    assert!(hits <= 3 * CASES / 256, "{hits} of {CASES} failing parts read as repaired");
+}
+
 #[test]
 fn a_pair_the_data_loop_reads_as_a_1_past_the_saved_1_is_one() {
     // A 1 bit's pair stretched to 3,600 T, as a dropout does: the loop reads a 1 there, since it
@@ -846,6 +1013,67 @@ fn a_part_behind_a_last_burst_of_an_odd_count_is_read_and_proves_nothing() {
     assert_eq!(read_by(&decode(&tape, Loaders::Only(By::SpeedLock))).0, [(8, Some(true))]);
 }
 
+#[test]
+fn a_part_behind_one_whose_last_burst_was_odd_is_read_at_its_own_count() {
+    let tape = |first: &[u16]| -> Vec<Block> {
+        [
+            clicking(&group_name(1, 1), first, USUAL, &[(block(3, 300), 8, 1500)]),
+            clicking(&group_name(1, 2), &[212, 220, 212], USUAL, &[(block(4, 300), 8, 1000)]),
+        ]
+        .concat()
+    };
+    // Both parts behind an even last burst.
+    let even = tape(&[212, 220, 212]);
+    let got = decode(&even, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), data_of(&even));
+    assert_eq!(checks(&got), [Some(true), Some(true)], "{:?}", got.findings);
+    // The first part's last burst 211 halves: its count is no loader's, and says nothing of the next.
+    let odd = tape(&[212, 220, 211]);
+    let got = decode(&odd, Loaders::Only(By::SpeedLock));
+    assert_eq!(groups(&got.blocks), [group_name(1, 1), group_name(1, 2)], "{:?}", got.findings);
+    assert_eq!(data_of(&got.blocks).last(), data_of(&odd).last());
+    assert_eq!(checks(&got).last(), Some(&Some(true)), "{:?}", got.findings);
+}
+
+#[test]
+fn a_part_behind_one_whose_check_failed_is_read_under_its_own_marker() {
+    let counts = [228u16, 218, 216, 220];
+    let five = MARKERS[0];
+    let late = |d: &[u8]| d.windows(2).fold(0u8, |x, w| x ^ (w[0] << 1 | w[1] >> 7));
+    // Blocks opening with a 0 bit, so that `3Ah` at 6 bits reads whole behind `1Dh` too, the bytes a
+    // bit late and their check failing there.
+    let opening_0 = |from: u64| {
+        (from..)
+            .map(|seed| {
+                let mut b = payload(seed, 300);
+                b[0] &= 0x7F;
+                with_parity(&b)
+            })
+            .find(|d| late(d) != 0 && late(&flipped(d.clone())) != 0)
+            .unwrap()
+    };
+    let first = opening_0(30);
+    let second = opening_0(60);
+    let tape = |first: Vec<u8>| -> Vec<Block> {
+        [
+            clicking(&group_name(1, 1), &counts, five, &[(first, 8, 1500)]),
+            clicking(&group_name(1, 2), &counts, five, &[(second.clone(), 8, 1000)]),
+        ]
+        .concat()
+    };
+    // Both parts whole.
+    let whole = tape(first.clone());
+    let got = decode(&whole, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks), data_of(&whole), "{:?}", got.findings);
+    assert_eq!(checks(&got), [Some(true), Some(true)]);
+    // The first part damaged: the marker it was read with proved nothing, and the second is read
+    // under the one its own check holds behind.
+    let damaged = tape(flipped(first));
+    let got = decode(&damaged, Loaders::Only(By::SpeedLock));
+    assert_eq!(data_of(&got.blocks).last(), Some(&(second.clone(), 8)), "{:?}", got.findings);
+    assert_eq!(checks(&got).last(), Some(&Some(true)), "{:?}", got.findings);
+}
+
 // ---- the traps ----------------------------------------------------------------------------
 
 #[test]
@@ -893,6 +1121,41 @@ fn tone_runs_in_front_of_a_rom_block_make_no_train_and_in_front_of_a_part_name_v
     assert_eq!(groups(&got.blocks), [group_name(3, 1), group_name(3, 2)], "{:?}", got.findings);
     assert_eq!(data_of(&got.blocks), data_of(&tape));
     assert!(got.blocks.iter().any(|b| matches!(b.body, Body::Csw { .. })), "{:?}", got.blocks);
+}
+
+#[test]
+fn a_clicking_part_passed_over_in_front_names_no_stage() {
+    let game = |first: u8| {
+        let mut g = payload(2, 1000);
+        g[0] = first;
+        with_parity(&g)
+    };
+    let block_1 = |ff: bool| {
+        let mut b = payload(1, 256);
+        if ff {
+            b[..4].fill(0xFF);
+        }
+        with_parity(&b)
+    };
+    let tape = |b1: Vec<u8>| -> Vec<Block> {
+        [
+            basic(false),
+            part(&group_name(1, 1), USUAL, &[(b1, 8, 1500)]),
+            part(&group_name(1, 2), USUAL, &[(game(0x00), 8, 1000)]),
+        ]
+        .concat()
+    };
+    // Both parts whole, Block 1 opening `FF FF FF FF`; Block 1 broken, opening otherwise.
+    let got = decode(&tape(block_1(true)), Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), [group_name(1, 1), group_name(1, 2)], "{:?}", got.findings);
+    let got = decode(&tape(flipped(block_1(false))), Loaders::Recognised);
+    assert_eq!(groups(&got.blocks), [group_name(1, 1)], "{:?}", got.findings);
+    assert_eq!(checks(&got), [Some(true)]);
+    // Block 1 broken, opening `FF FF FF FF`: 32 bits of 1,129 T halves in front of the part read,
+    // which are its train's, marker's and bytes', no stage.
+    let got = decode(&tape(flipped(block_1(true))), Loaders::Recognised);
+    assert_eq!(checks(&got), [Some(true)], "the part behind is read: {:?}", got.findings);
+    assert_eq!(groups(&got.blocks), [group_name(1, 1)], "{:?}", got.findings);
 }
 
 #[test]
