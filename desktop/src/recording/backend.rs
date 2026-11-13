@@ -206,7 +206,10 @@ fn from_decoded(path: &Path, d: Decoded, asked: Option<Loaders>) -> Decode {
         measured,
         edges,
         checksums_valid,
-        floor_only: standard.is_empty(),
+        floor_only: !d
+            .blocks
+            .iter()
+            .any(|b| matches!(b.body, Body::Standard { .. } | Body::Turbo { .. } | Body::PureData { .. })),
         blocks: d.blocks,
     }
 }
@@ -267,6 +270,17 @@ mod tests {
         assert_eq!(d.checksums_valid, 1);
         assert!(!d.floor_only && d.findings.is_empty() && d.edges.is_empty());
         assert_eq!(d.extents.len(), 1);
+    }
+
+    /// A result of turbo blocks alone is still data: only a result no reader read anything in is not.
+    #[test]
+    fn turbo_blocks_alone_are_data_blocks() {
+        use tapeti_decode::loaders::Loader;
+        let blocks = vec![Block::new(Loader::Alkatraz.block(vec![0xFF, 1, 2, 3, 0xFF ^ 1 ^ 2 ^ 3], 3000, 8))];
+        let choice = DecodeChoice { loader: Some("alkatraz"), ..DecodeChoice::default() };
+        let d = decode_pulses("signal", &lengths(&blocks), TSTATES_PER_SEC, choice).unwrap();
+        assert!(d.blocks.iter().any(|b| matches!(b.body, Body::Turbo { .. })), "{:?}", d.blocks);
+        assert!(!d.floor_only);
     }
 
     #[test]

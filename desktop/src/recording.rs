@@ -1626,6 +1626,15 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_run_of_turbo_blocks_decodes_under_its_loader() {
+        use tapeti_decode::loaders::Loader;
+        let body = Loader::Alkatraz.block(vec![0xFF, 1, 2, 3, 0xFF ^ 1 ^ 2 ^ 3], 3000, 8);
+        let mut store = store_with(vec![as_direct_recording(&[Block::new(body)])]);
+        decode_run(&mut store, 0, 0..1, Some("alkatraz")).expect("a turbo block is a data block");
+        assert!(store.tape(0).blocks.iter().any(|b| matches!(b.body, Body::Turbo { .. })));
+    }
+
+    #[test]
     fn the_decode_signal_dialog_draws() {
         let (ctx, mut app) = app();
         let sampled = as_direct_recording(&synthetic_recording().0);
