@@ -171,19 +171,7 @@ enum Look {
 /// inside a pilot, which spoils the half-waves behind it too, so the run is looked for at each
 /// of the byte's. A pilot read as bits reads as 1s, and a glitch can spoil more than a byte;
 /// but so does a block of nothing but 0xFF bytes saved with no pause, behind a sync pair that
-/// says a block is there. The run is looked for on through the 1s all the same: the sync here
-/// was not read but inferred ([`bits_start`]), and its reading must bear it out; and 1s to the
-/// end of the recording are the pilot too, one that the recording ends inside.
-///
-/// The look says where it found a pilot run or stopped.
-///
-/// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
-/// an even count from where it began, so a look through the 1s from a later pulse at the same
-/// parity reads the same pairs on to the same pulse and ends there the same way: where it found
-/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it;
-/// where it went on to the recording's end, from any, and through 1s to the end as well unless the
-/// first pair it read as no 1 bit lies at or behind that pulse. A caller that looks from every
-/// pulse of a long run of 1s need not read the run again from each ([`bits_start`]).
+/// says a block is there.
 fn look_for_pilot(pulses: &[Pulse], at: usize, pilot_half: f64, scheme: &Scheme) -> Look {
     let speed = scheme.speed(pilot_half);
     let one = |k: usize| {
@@ -194,6 +182,7 @@ fn look_for_pilot(pulses: &[Pulse], at: usize, pilot_half: f64, scheme: &Scheme)
     };
     let mut k = 0;
     loop {
+        // 1s to the end of the recording are the pilot too, one that the recording ends inside.
         if at + k + TONE_RUN > pulses.len() {
             return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).find(|&k| !one(k)));
         }
@@ -201,6 +190,8 @@ fn look_for_pilot(pulses: &[Pulse], at: usize, pilot_half: f64, scheme: &Scheme)
             return Look::Found(at + k);
         }
         k += 1;
+        // The run is looked for on through the 1s all the same: the sync here was not read but
+        // inferred ([`bits_start`]), and its reading must bear it out.
         if k >= BYTE_PULSES && k.is_multiple_of(2) && !one(at + k) {
             return Look::Stopped(at + k);
         }
@@ -463,18 +454,17 @@ impl Boundary<'_> {
     /// The bits of a hidden forward merge at `b`, where the pulse before it is the merged one
     /// and passed for pilot.
     ///
-    /// `b` must be half a bit and, with the pulse before it, nearer a bit's pair than the sync
-    /// pair's sum `syncs` (a real sync pair misses a 0 bit's pair by 18%); the pulse before must
-    /// lie within [`DECIDE`] of `syncs` and `b` together. Neither length alone decides: a merge
-    /// with a 0 bit's half is 4% off a pilot half-wave, and a sync pair stretched by wow passes
-    /// both tests, so the merge prevails where its reading proves more than the ROM's, or, tied, where its bits
-    /// pair nearer the bits' own lengths ([`fit`]). Past [`DECIDE`] and within [`ASK`] the merge
-    /// is only asked and prevails only where its reading proves more: the band-pass on a worn tape
-    /// can move the crossing the merged pulse shares with `b` by 18% to 21% of the prediction, so the two
-    /// pulses' sum must also lie nearer the sync pair and the whole bit than a pilot half and a
-    /// first sync pulse, and the merged pulse must be longer than the pilot (a merge holds the
-    /// sync pair and a whole half, 2,257 T at least). Without that, only the end of a lock on
-    /// noise is asked, answered by a checksum holding by chance.
+    /// `b` must be half a bit and, with the pulse before it, nearer a bit's pair than the sync pair's sum
+    /// `syncs` (a real sync pair misses a 0 bit's pair by 18%); the pulse before must lie within [`DECIDE`]
+    /// of `syncs` and `b` together. Neither length alone decides: a merge with a 0 bit's half is 4% off a
+    /// pilot half-wave, and a sync pair stretched by wow passes both tests, so the merge prevails where its
+    /// reading proves more than the ROM's, or, tied, where its bits pair nearer the bits' own lengths
+    /// ([`fit`]). Past [`DECIDE`] and within [`ASK`] the merge is only asked and prevails only where its
+    /// reading proves more: the band-pass on a worn tape can move the crossing the merged pulse shares with
+    /// `b` by 18% to 21% of the prediction, so the two pulses' sum must also lie nearer the sync pair and the
+    /// whole bit than a pilot half and a first sync pulse, and the merged pulse must be longer than the pilot
+    /// (a merge holds the sync pair and a whole half, 2,257 T at least). Without that, only the end of a lock
+    /// on noise is asked, answered by a checksum holding by chance.
     fn hidden(&self, b: usize, syncs: f64) -> Option<Start> {
         let len = |k: usize| self.pulses.get(k).map(|p| p.tstates);
         let (before, orphan, next) = (len(b.checked_sub(1)?)?, len(b)?, len(b + 1)?);

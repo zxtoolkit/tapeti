@@ -1096,7 +1096,6 @@ struct MinLevels {
 }
 
 impl MinLevels {
-    /// The minimum levels.
     fn local(env: &[f32], per_block: usize, stride: usize, peak: f32, mark: f32) -> Self {
         let nb = env.len().div_ceil(per_block).max(1);
         let mut buf = Vec::with_capacity(per_block);

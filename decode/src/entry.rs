@@ -299,7 +299,7 @@ pub struct Progress {
 }
 
 /// The share of a decode of sampled audio taken by finding its edges: they are found in about
-/// 97 % of the time (a five-minute WAV at 44.1 kHz in 0.39 of 0.40 s).
+/// 97% of the time.
 const EDGES_SHARE: f32 = 0.95;
 
 /// The samples a pass reads between two reports of how far the edge detector has come.
@@ -353,9 +353,9 @@ pub enum Channels {
 /// ([`Finding::BandPassOnly`]). A recording that reads whole, or a stereo one whose channels make
 /// up for each other, pays nothing for the second pass. `window` keeps only the pulses that start
 /// inside it, in the source's samples as [`Pulse::start`] counts them; positions stay those of the
-/// whole file. A stereo recording
-/// read for [`Channels::Best`] is decoded three times, each a third of [`Progress::done`].
-/// `loaders` is the loader every block is read with, or the ones the tape names ([`Loaders::Recognised`]).
+/// whole file. A stereo recording read for [`Channels::Best`] is decoded three times, each a third
+/// of [`Progress::done`]. `loaders` is the loader every block is read with, or the ones the tape
+/// names ([`Loaders::Recognised`]).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_file(
     name: &str,
@@ -581,10 +581,11 @@ fn decode_channel(
 /// A worn tape's centre can wander further than its shrunken short half-waves swing, so the zero
 /// line never crosses and two bits merge into one, where the tracked baseline's lobes are each their own
 /// excursion; a wander that wide also leaves the zero line no pilot to lock on, so a decode of no
-/// block at all is not taken as whole and the tracked baseline is tried too. Nothing says beforehand which
-/// line reads best, so both are decoded and a block is kept from whichever proves it more surely;
-/// the tracked baseline is skipped only once the zero line's decode holds nothing but whole blocks and
-/// plain pauses, since neither the selection nor the merge could then take anything more from it.
+/// block at all is not taken as whole and the tracked baseline is tried too. Nothing says beforehand
+/// which line reads best, so both are decoded and a block is kept from whichever proves it more
+/// surely; the tracked baseline is skipped only once the zero line's decode holds nothing but whole
+/// blocks and plain pauses, since neither the selection nor the merge could then take anything more
+/// from it.
 fn decode_sound(
     sound: &Sound,
     loaders: Loaders,

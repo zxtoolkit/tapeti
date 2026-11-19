@@ -467,8 +467,8 @@ fn dinaload_reading(b: RawBlock, stream: dinaload::Stream, whole: bool, blocks: 
 
 /// Edge's reading `b` of the block its routine's table asked `len` bytes for: a turbo block at
 /// the saver's timings with the parity's verdict ([`turbo_reading`]). A block short of its entry
-/// is the tape's shorter block, written as read, and stopped short ([`Loss::Rest`](super::Loss::Rest)): the part
-/// ends with it.
+/// is the tape's shorter block, written as read, and stopped short
+/// ([`Loss::Rest`](super::Loss::Rest)): the part ends with it.
 fn edge_reading(b: RawBlock, len: usize) -> Reading {
     let short = b.short || b.used_bits < 8;
     let read = b.data.len();

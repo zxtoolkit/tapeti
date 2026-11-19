@@ -10,7 +10,8 @@ const CLOSING_HALF: f64 = 945.0;
 
 /// The longest pair a last 0 bit makes with the saver's closing half run into its second half:
 /// 855 + 855 + 945 = 2,655 T, and 11.25% over it, the most hiss as loud as the slicer reads
-/// through moves a half ([`super::WIDTH`]). A 1 bit's pair, 3,420 T, lies over it by as much under.
+/// through moves a half ([`super::HALF_CREST`]). A 1 bit's pair, 3,420 T, lies over it by as much
+/// under.
 const CLOSED_ZERO_MOST: f64 = 2954.0;
 
 impl Bits<'_> {

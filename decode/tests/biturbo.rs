@@ -681,8 +681,8 @@ fn proof_bytes(b: &Block) -> Option<&[u8]> {
 #[test]
 fn a_standard_block_in_a_calls_place_is_the_roms_and_ends_the_part() {
     // The plain form asks for a screen and the game; a ROM block a byte longer than the screen's
-    // call, as long, or shorter stands in its place, and the game behind it, which the ROM reads whole, is the ROM's
-    // too, as every block behind a part is.
+    // call, as long, or shorter stands in its place, and the game behind it, which the ROM reads
+    // whole, is the ROM's too, as every block behind a part is.
     for len in [0x101, 0x100, 0xC0] {
         let mut tape = front("plain", type3(BITURBO_II_BORDER, None, (0x6000, 0x400)));
         tape.push(standard(framed(0xFF, &payload(60, len)), 1000));

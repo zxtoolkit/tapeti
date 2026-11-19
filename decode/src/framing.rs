@@ -48,9 +48,8 @@ pub const LEADER_PAIRS: usize = 256;
 /// and its 256 pairs are measured before any of it is read. The leader's own window cannot
 /// follow the speed it measures and stays the loop's own, which for the ROM bounds the speed to
 /// 0.78 to 1.55; so do the pilot pulses the sync loop takes and [`GLITCH_MOST`]. The ROM itself
-/// reads only to about 1.47 slow, where a 0 bit's pair reaches the threshold. Measured on worn
-/// renders, wow on a tape 15% to 30% off speed, or jitter on one 40% slow, reads with the scaling
-/// and not without, and no distortion tried reads worse.
+/// reads only to about 1.47 slow, where a 0 bit's pair reaches the threshold. Wow on a tape 15%
+/// to 30% off speed, or jitter on one 40% slow, reads with the scaling and not without.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Speed(pub f64);
 
@@ -731,7 +730,7 @@ struct Bits<'a> {
     /// bits: the block's speed as read ([`Bits::bit1_half`]).
     read: [f64; 2],
     /// Whether the block ended between a bit's halves at the next block's lead-in
-    /// ([`lead_in_at`]): the bit was read from its first half, and no other follows.
+    /// (`end::lead_in_at`): the bit was read from its first half, and no other follows.
     ended: bool,
     /// What the loop keeps of the pairs that hold a lost lobe, and whether it reads each as the
     /// two bits it holds ([`lobe`]).

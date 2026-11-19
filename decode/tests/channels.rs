@@ -128,8 +128,8 @@ fn decode(wav: &[u8], channels: Channels) -> Decoded {
 #[test]
 fn the_best_channel_rescues_a_skewed_stereo_recording() {
     // The right head 11 samples behind the left: mixed, the two cancel at 44100 / 22 Hz, 2 kHz,
-    // the pitch of a 0 bit's pair, and the data band is lost. Real heads have been measured
-    // drifting from 2 to 7 samples apart; 11 is past that, so the loss is plain to see.
+    // the pitch of a 0 bit's pair, and the data band is lost. Real heads drift from 2 to 7 samples
+    // apart; 11 is past that.
     let s = render(&tape());
     let late: Vec<f32> = std::iter::repeat_n(0.0, 11).chain(s.iter().copied()).collect();
     let wav = stereo_wav(&s, &late);
@@ -598,12 +598,12 @@ fn one_track_lagging(lag: usize) -> Vec<usize> {
 
 #[test]
 fn a_segment_one_track_heard_comes_in_to_a_lag_of_4000_samples() {
-    // The raw-signal rung takes another reading's segment matched to the blocks either side
-    // within `POSITION_TOL`, 1,000 samples; past that, an extra header can enter the pause in
-    // front of it as a block too many. At 4,000 the segment comes in with raw signal in front of
-    // its data block, bits past a block's last whole byte that are no longer kept as a last byte
-    // filled out. Two heads 0.9 mm apart lag 2.4 samples per 10' of azimuth.
+    // The raw-signal rung takes another reading's segment matched to the blocks either side within
+    // `POSITION_TOL`, 1,000 samples. At 4,000 the segment comes in with raw signal in front of its data
+    // block, the bits past a block's last whole byte, which are not kept as a last byte.
     assert_eq!(one_track_lagging(4000), [19, 66, 0, 19, 0, 66]);
+    // Past the tolerance an extra header can enter the pause in front of it as a block too many. Two
+    // heads 0.9 mm apart lag 2.4 samples per 10' of azimuth.
     assert_eq!(one_track_lagging(5000), [19, 19, 66, 0, 19, 19, 66]);
 }
 

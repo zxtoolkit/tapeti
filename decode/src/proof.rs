@@ -18,8 +18,8 @@ pub const HEADER_LEN: usize = 19;
 
 /// The shortest block under a flag other than `0xFF` whose checksum alone is taken as proof.
 ///
-/// The chance-valid junk found inside correctly read tapes runs from 4 to 24 bytes; a custom
-/// loader's blocks run to thousands.
+/// Junk that checks out by chance runs from 4 to 24 bytes; a custom loader's blocks run to
+/// thousands.
 const OTHER_FLAG_LEAST: usize = 64;
 
 /// The Spectrum's printable characters, which a header's name is made of.

@@ -346,7 +346,7 @@ pub const PAUL_OWENS: Scheme =
 /// on behind one pilot into the next part the loader's table asks for, whose first bit has a few
 /// dozen T-states of the table's work in front that neither scheme counts. Nothing ahead of the
 /// blocks says which speed a release reads at, so both schemes read each pilot
-/// (`crate::entry::own_reading`), and a block the ROM and the slow scheme read alike is the ROM's:
+/// (`crate::entry::readings::own_reading`), and a block the ROM and the slow scheme read alike is the ROM's:
 /// only the checksum the stream lacks tells them apart. No ROM headers.
 pub const POWER_LOAD: [Scheme; 2] = [
     Scheme {

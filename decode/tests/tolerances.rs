@@ -264,9 +264,8 @@ fn treble(microns: f64) -> Judged {
 
 /// Spacing loss takes the short half-waves first. The tape reads whole to 10.5 µm; at 11 the
 /// header does not read, said lost, and the data block it would have asked for reads on its own.
-/// The fade slicer, which is gone, read the header from 11 µm and so held 11.5; at 12 µm both
-/// blocks are kept as raw signal. A good deck keeps about 1 µm, a worn one a few, a copy of a copy
-/// about 12.
+/// At 12 µm both blocks are kept as raw signal. A good deck keeps about 1 µm, a worn one a few, a
+/// copy of a copy about 12.
 const TREBLE_WHOLE_UM: f64 = 10.5;
 const TREBLE_LOSS_UM: f64 = 11.0;
 const TREBLE_GRID_UM: [f64; 16] =
@@ -318,9 +317,8 @@ fn filtered_treble(microns: f64) -> Judged {
 
 /// The band-pass rings, merging the sync pair and the header's first 0 half into one pulse
 /// under the pilot window's top (`DECIDE`). The tape reads whole to 10.5 µm; at 11 the header's
-/// checksum fails, pulses beside it played as its pause. The fade slicer, which is gone, read the
-/// header there and held 11.5. At 12 the header stays raw signal and the data block stops in its
-/// second byte, its rest kept as raw signal.
+/// checksum fails, pulses beside it played as its pause. At 12 the header stays raw signal and the
+/// data block stops in its second byte, its rest kept as raw signal.
 const FILTERED_TREBLE_WHOLE_UM: f64 = 10.5;
 const FILTERED_TREBLE_LOSS_UM: f64 = 11.0;
 
@@ -354,8 +352,7 @@ fn hissed(db: u32) -> Judged {
 /// Hiss moves every crossing and cuts false edges into weak lobes. The signal as it is reads whole
 /// to 10 dB under it. At 9 a sync the hiss makes inside a pilot reads a few bits there, kept as a
 /// block whose checksum fails in front of the block the pilot leads, which still reads: every block
-/// of the tape is read, and the fragment is said. Glitches inside a pilot were once passed over,
-/// and the tape read whole to 5 dB. From 9 the band-pass, which takes out the hiss above the
+/// of the tape is read, and the fragment is said. From 9 the band-pass, which takes out the hiss above the
 /// tape's tones, carries the tolerance, and from 7, where the noise floor takes the whole recording
 /// for blank tape, its decode is kept whole: 8 to 6 dB read whole, at 5 a fragment again, and at 4
 /// the data block's checksum fails; at 1 no block is read, and the decode says so. A clean
@@ -424,7 +421,7 @@ const DROPOUT_WHOLE_MS: f64 = 1.25;
 const DROPOUT_LOSS_MS: f64 = 1.5;
 /// Without a header to say how long the block is, a hole of 1 ms ends it as the signal is; the
 /// band-pass, whose ringing carries an edge over the hole, reads it to 1 ms, and 1.25 ends it, the
-/// bits behind its last whole byte played as its pause (once kept as a last byte filled out).
+/// bits behind its last whole byte played as its pause.
 const HEADERLESS_DROPOUT_WHOLE_MS: f64 = 1.0;
 const HEADERLESS_DROPOUT_LOSS_MS: f64 = 1.25;
 const DROPOUT_GRID_MS: [f64; 12] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 40.0];
@@ -539,9 +536,8 @@ fn faded(depth: f32) -> Judged {
 /// The edge detector's floor is a share of the loudest material within seconds, so a block that
 /// falls under it so soon after a loud one is taken for blank tape. It reads whole to 0.08; at
 /// 0.07 it plays as the header's pause, its pilot said among the pause's pulses but not that a
-/// block was lost, since its bits leave no edges. The fade slicer, which followed the level down
-/// and is gone, read it to 0.04. A quiet program on a collection tape can measure 0.07 of the loud
-/// ones around it, and plays as silence with a note.
+/// block was lost, since its bits leave no edges. A quiet program on a collection tape can measure
+/// 0.07 of the loud ones around it, and plays as silence with a note.
 const FADE_WHOLE: f32 = 0.08;
 const FADE_LOSS: f32 = 0.07;
 const FADE_GRID: [f32; 14] = [0.5, 0.3, 0.2, 0.15, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02];
@@ -619,12 +615,10 @@ fn dragged(depth: f64) -> Judged {
     judge(&drag(&render(&tape()), at, ms(70.0), ms(15.0), ms(15.0), depth), &tape(), same(depth))
 }
 
-/// Past 1.47 of the pilot's speed a 0 bit's pair lies past the threshold the pilot gives, and
-/// every bit is read at that speed: the block reads whole to 1.4, and from 1.45 (its slowest bits
-/// on the sample grid) its checksum fails. A block whose checksum failed was once read again at
-/// the speed of the bits before each pair, and read to 1.58. At 1.59 a 1 bit whose two halves
-/// both fall long on the sample grid pairs to 5,552 T, past the bit loop's timeout, where the ROM
-/// stops too. The drag measured on a recording reached 1.55.
+/// Past 1.47 of the pilot's speed a 0 bit's pair lies past the threshold the pilot gives, and every bit is
+/// read at that speed: the block reads whole to 1.4, and from 1.45 (its slowest bits on the sample grid) its
+/// checksum fails. At 1.59 a 1 bit whose two halves both fall long on the sample grid pairs to 5,552 T, past
+/// the bit loop's timeout, where the ROM stops too. The drag measured on a recording reached 1.55.
 const DRAG_WHOLE: f64 = 1.4;
 const DRAG_LOSS: f64 = 1.45;
 const DRAG_GRID: [f64; 11] = [1.1, 1.2, 1.3, 1.4, 1.45, 1.5, 1.55, 1.58, 1.59, 1.65, 1.8];
@@ -955,12 +949,10 @@ fn off_speed_skewed(factor: f64, fall_us: f64) -> Judged {
 /// from 4 ms the band-pass carries the tolerance, from 5 ms the tracked baseline, and further on the
 /// band-pass decode kept whole: the tape reads whole to a fall of 30 ms, a hundred times what a worn head
 /// gives; at 40 the header comes back with a bad checksum, the rest of it said lost, and the data block is
-/// not read. The fade slicer, which is gone, held it to 45 ms. Played 17.6% slow, from 2 ms the pilot's long
-/// halves pass 3,644 T, where the ROM's sync loop runs out, and the tape reads every block at every fall up
-/// to the grid's last, 100 ms; at 2 and 3 ms a pause is off by more than 3%, the pilot's front lost to the
-/// pause in front, where a tone was once walked back over a break in it. With the fade slicer reading the
-/// header there, at 5 ms the data block's pilot rose out of the header's pause 3.5% late. A rise and a fall
-/// that differ by a quarter of a millisecond are what one track of a worn head gives.
+/// not read. Played 17.6% slow, from 2 ms the pilot's long halves pass 3,644 T, where the ROM's sync loop
+/// runs out, and the tape reads every block at every fall up to the grid's last, 100 ms; at 2 and 3 ms a
+/// pause is off by more than 3%, the pilot's front lost to the pause in front. A rise and a fall that
+/// differ by a quarter of a millisecond are what one track of a worn head gives.
 const AZIMUTH_WHOLE_US: f64 = 30_000.0;
 const AZIMUTH_LOSS_US: f64 = 40_000.0;
 const SLOW_AZIMUTH_MOST_US: f64 = 100_000.0;
@@ -1030,7 +1022,7 @@ fn fast_hissed(db: u32) -> Judged {
 /// and 9 a sync the hiss makes inside a pilot leaves a failing fragment in front of the block,
 /// every block still read, as at the tape's speed. 8 to 6 dB read whole, and at 5 every block is
 /// read but a segment of the data block's pause is kept as raw signal, a run of hiss shaped like
-/// a block. Glitches inside a pilot were once passed over, and the tape read whole to 6 dB.
+/// a block.
 const FAST_HISS_WHOLE_DB: u32 = 12;
 const FAST_HISS_LOSS_DB: u32 = 10;
 
@@ -1064,13 +1056,13 @@ fn dull_wandering(microns: f64, wander: f32) -> Judged {
 /// Treble loss shrinks the short lobes and a wander lifts them off the zero line; the tracked baseline reads
 /// them about the signal's own centre. With a wander of 0.025 treble loss reads whole to 11 µm, half a micron
 /// past the bare tape (`blank_tape_takes_the_noise_floor_out_of_the_signal`); at 11.5 the header comes back
-/// from the tracked baseline with a bad checksum, the bits past its last whole byte played as its pause,
-/// where the fade slicer, which is gone, read it, and at 12 both blocks do, where the zero line reads no
-/// block at all. At 5 µm of treble loss the tracked baseline reads whole to a wander of 0.9, where the zero
-/// line has read no block since 0.4; at 1.0 the tracked baseline's data block stops short, its filled-out
-/// checksum proving nothing, and the band-pass, which takes the 120 Hz wander out, reads whole to 1.1; at 1.2
-/// neither block is read, the header's segment kept as raw signal. A worn deck's low end carries 10% of the
-/// level under 300 Hz on a tape that reads, 23% on one that does not.
+/// from the tracked baseline with a bad checksum, the bits past its last whole byte played as its pause, and
+/// at 12 both blocks do, where the zero line reads no block at all. At 5 µm of treble loss the tracked
+/// baseline reads whole to a wander of 0.9, where the zero line has read no block since 0.4; at 1.0 the
+/// tracked baseline's data block stops short, its filled-out checksum proving nothing, and the band-pass,
+/// which takes the 120 Hz wander out, reads whole to 1.1; at 1.2 neither block is read, the header's segment
+/// kept as raw signal. A worn deck's low end carries 10% of the level under 300 Hz on a tape that reads, 23%
+/// on one that does not.
 const WANDER: f32 = 0.025;
 const TREBLE_WANDER_WHOLE_UM: f64 = 11.0;
 const TREBLE_WANDER_LOSS_UM: f64 = 11.5;
@@ -1101,13 +1093,12 @@ fn hummed(amplitude: f32) -> Judged {
     judge(&hum(&render(&tape()), RATE, 50.0, amplitude), &tape(), (1.0, 1.0))
 }
 
-/// The DC blocker passes 50 Hz at 0.98; past 0.5 the hum and the tape together pass full scale
-/// and the recording clips on its crests, where at 1.4 the tape stands a tenth of its height. It
-/// reads whole to a hum of 1.4, the tracked baseline reading the header and the band-pass the data block
-/// where the zero line has read none since 0.6; at 1.5 every block comes back with a bad
-/// checksum (a pilot the ROM locks on among the pulses played as a pause, where a last byte
-/// filled out once held them), and from 1.6 none is read, as the decode says. Mains hum on a deck
-/// is a few percent of the level.
+/// The DC blocker passes 50 Hz at 0.98; past 0.5 the hum and the tape together pass full scale and the
+/// recording clips on its crests, where at 1.4 the tape stands a tenth of its height. It reads whole to a hum
+/// of 1.4, the tracked baseline reading the header and the band-pass the data block where the zero line has
+/// read none since 0.6; at 1.5 every block comes back with a bad checksum (a pilot the ROM locks on among the
+/// pulses played as a pause), and from 1.6 none is read, as the decode says. Mains hum on a deck is a few
+/// percent of the level.
 const HUM_WHOLE: f32 = 1.4;
 const HUM_LOSS: f32 = 1.5;
 
@@ -1266,13 +1257,11 @@ fn padded_walls() -> Vec<(&'static str, Vec<f64>, Padded)> {
 }
 
 /// The steps of [`blank_tape_sweeps`] that read a wrong block: each a misread past its tolerance whose
-/// checksum holds by chance, one in 256 (`proof`). Of the sweep's 750 steps, 106 hold a block
-/// read wrong, each read on two lines or more and on four where the band-pass is walked, so one
-/// or two such steps are to be expected; no reading of any of them holds the tape's bytes, so no
-/// rule could read them right. The second's block runs on
-/// past the length its header asked, which the saver never writes; no recording has shown a
-/// header's block running on to judge a rule against, and its two overruns are pulses in the
-/// pause of a header read right.
+/// checksum holds by chance, one in 256 (`proof`). A step that holds a block read wrong reads it on
+/// two lines or more, and on four where the band-pass is walked, so a few such steps are to be
+/// expected; no reading of any of them holds the tape's bytes, so no rule could read them right.
+/// The second's block runs on past the length its header asked, which the saver never writes, and
+/// its two overruns are pulses in the pause of a header read right.
 const BLANK_TAPE_CHANCE: [&str; 4] = [
     // A 245-byte headerless misread behind a header read wrong.
     "treble 12 in 5 s",
@@ -1384,9 +1373,8 @@ fn head_skew_and_dropout_sweeps() {
     });
 }
 
-// Each case below reproduces a signal defect a generator can model, at the severity observed.
-// The stereo arbitration losses (four of eight) have no generator and are cells of the merge
-// instead.
+// Each case below reproduces a signal defect a generator can model. The losses of the stereo
+// arbitration have no generator and are cases of the merge (`tests/channels.rs`).
 
 /// The tape's pulses with one pulse of `hole` T-states, a hole in the pilot, `pairs` pilot pairs
 /// before the data block's sync.
@@ -1407,20 +1395,17 @@ fn pilot_hole(pairs: usize, hole: u64) -> Judged {
     (outcome(&got, &tape(), (1.0, 1.0)), rom_only(&holed(pairs, hole), 3_500_000, &tape()))
 }
 
-/// A hole in the pilot restarts the lock. The ROM needs 256 pairs behind it and loses the block
-/// with fewer, at every phase; the decoder locks on 16 (`SHORT_LEADER_PAIRS`) behind the one the
-/// leader takes unchecked, so the block reads at 17 pairs and more, every byte, but its tone
-/// begins behind the hole: the pilot in front of the hole plays as the pause of the header, which
-/// is longer than the tape's by it. A tone was once walked back over the hole to its front, and
-/// the pause was the tape's. A 25 ms hole 37 pairs before the sync, and a cut 200 pairs before it,
-/// are both this cell. At 16 pairs the decoder no longer reads it:
-/// the data block is kept as raw signal, a tone and its bits, and the pilot before the hole, which
-/// the ROM locks on, plays as the header's pause. With fewer no tone is left to make the segment
-/// block-shaped, and the bits are kept as raw signal all the same, said to be a block's that did
-/// not read.
+/// A hole in the pilot restarts the lock. The ROM needs 256 pairs behind it and loses the block with fewer,
+/// at every phase; the decoder locks on 16 (`SHORT_LEADER_PAIRS`) behind the one the leader takes unchecked,
+/// so the block reads at 17 pairs and more, every byte, but its tone begins behind the hole: the pilot in
+/// front of the hole plays as the pause of the header, which is longer than the tape's by it. A 25 ms hole 37
+/// pairs before the sync, and a cut 200 pairs before it, are both this case. At 16 pairs the data block is
+/// kept as raw signal, a tone and its bits, and the pilot before the hole, which the ROM locks on, plays as
+/// the header's pause. With fewer no tone is left to make the segment block-shaped, and the bits are kept as
+/// raw signal all the same, said to be a block's that did not read.
 const PILOT_HOLE_WHOLE_PAIRS: usize = 17;
 const PILOT_HOLE_LOSS_PAIRS: usize = 16;
-/// 25 ms, as measured.
+/// 25 ms.
 const PILOT_HOLE_T: u64 = 88_290;
 
 /// The data block raw signal, and the pilot pulses before the hole played as the header's
@@ -1649,11 +1634,10 @@ fn low_passed(hz: f64, db: Option<u32>) -> Judged {
 /// Three poles delay every crossing by their group delay, more for a long lobe than a short one, so the
 /// half-waves change width, which no baseline tracking undoes; but the pairs keep their sums to the
 /// threshold, and the tape reads whole down to a corner of 1,000 Hz. At 900 Hz the header comes back with a
-/// bad checksum, the bits past its last whole byte played as its pause, where the fade slicer, which is gone,
-/// read it down to 800 Hz; at 800 the data block stops short, and at 750 Hz both blocks come back with bad
-/// checksums, and the ROM loads neither at every phase. Under 20 dB of hiss the narrowed lobes cross nearer
-/// the slicing level: whole to 1,400 Hz, and at 1,250 the data block's checksum fails. A deck's own roll-off
-/// lies past 10 kHz; a resampler's at 4 kHz.
+/// bad checksum, the bits past its last whole byte played as its pause; at 800 the data block stops short,
+/// and at 750 Hz both blocks come back with bad checksums, and the ROM loads neither at every phase. Under 20
+/// dB of hiss the narrowed lobes cross nearer the slicing level: whole to 1,400 Hz, and at 1,250 the data
+/// block's checksum fails. A deck's own roll-off lies past 10 kHz; a resampler's at 4 kHz.
 const LOW_PASS_WHOLE_HZ: f64 = 1000.0;
 const LOW_PASS_LOSS_HZ: f64 = 900.0;
 const LOW_PASS_HISS_WHOLE_HZ: f64 = 1400.0;
@@ -1717,18 +1701,10 @@ type Defect = Box<dyn Fn(&[f32]) -> Vec<f32>>;
 /// Under wow and hum it holds to the tape's own tolerances, whole to 16% of wow at 1 Hz and to hum at 1.4:
 /// measured against the block's own pilot, seconds earlier, the next pilot under wow lies out of the 10% a
 /// run allows, and under clipped hum one half of every crest pairs with neither neighbour, so byte by byte at
-/// the speed of the bits just read both are the pilot (`framing::tone_at`), and so is the data block's pilot
-/// the header runs into, at the header's own last bits (`framing::bits_end`). Flutter at 10 Hz reads every
-/// block to 22%, the tape's own tolerance with a pause: a lead-in each of whose halves is longer than any 1
-/// bit's ends the block at any bit (`framing::lead_in_at`). At 18% the header's bits run on into its block's
-/// pilot and the stub is kept as raw signal; at 20% the data block ends short of its length, its rest kept as
-/// raw signal, where the ROM, told the length, reads on (only a pilot as long as the ROM's leader once ended
-/// a block short where its bits ran slower than its pilot); at 24% the headerless block and the data block
-/// are lost, with a pause as without. Under hiss it reads whole to 12 dB; at 10 and 9 a sync the hiss makes
-/// in a pilot leaves a failing fragment in front of a block, every block read, as with a pause. Past the
-/// boundary it goes first under hiss: at 8 to 6 dB a stretch of the next pilot is kept as raw signal where
-/// with a pause the tape reads whole at 8 and 7, and at 5 the header's data block is lost. A deck's wow is
-/// 0.3%.
+/// the speed of the bits just read both are the pilot (`framing::end::tone_at`), and so is the data block's
+/// pilot the header runs into, at the header's own last bits (`framing::end::bits_end`). Flutter at 10 Hz
+/// reads every block to 22%, the tape's own tolerance with a pause: a lead-in each of whose halves is longer
+/// than any 1 bit's ends the block at any bit (`framing::end::lead_in_at`). A deck's wow is 0.3%.
 #[test]
 fn a_tape_saved_with_no_pause_reads_whole_under_the_walls_defects() {
     let lvl = rms(&render(&tape()));
@@ -1853,9 +1829,7 @@ fn dragged_ones(back: f64, depth: f64) -> Judged {
 /// pilot does (`framing::pilot_run_at`), and the block ends there, short of its header's length,
 /// its rest kept as raw signal, where the ROM, which stops only at that length, loads it: drag
 /// over the data block's last 0xFF bytes, from where they start or their middle, reads whole to
-/// 1.14 and loses the block from 1.2 (from 1.15 where it starts at the run). Only a pilot as long
-/// as the ROM's leader once ended a block short where its bits ran slower than its pilot, and
-/// these read whole to the drag's own tolerance.
+/// 1.14 and loses the block from 1.2 (from 1.15 where it starts at the run).
 #[test]
 fn a_snag_over_a_run_of_one_bits_ends_the_block_where_the_rom_reads_on() {
     let cut = (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Short, Said::RawSignal]), vec![1]);
@@ -1954,8 +1928,7 @@ fn syncs_of(blocks: &[Block]) -> Vec<usize> {
 /// At the first edge out of a pause, or in the pause, it plays as noise. Behind a headerless
 /// block saved with no pause, a glitch in the next pilot's first half-waves leaves every byte
 /// read; where it splits the first half-wave at its end or the second, the next pilot is read
-/// from behind it and the glitch plays as noise, three pulses in the block's pause, said. A tone
-/// was once walked back over it to the pilot's front.
+/// from behind it and the glitch plays as noise, three pulses in the block's pause, said.
 #[test]
 fn a_glitch_in_a_pilot_or_a_gap_reads_every_byte() {
     for blocks in [tape(), headerless()] {

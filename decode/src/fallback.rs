@@ -21,8 +21,8 @@ use tapeti_core::types::{Block, RomTimings};
 
 /// A pulse longer than this is a gap, whatever it holds: 18.7 ms, the longest pulse a TZX block
 /// stores. From below, the longest segment without an edge inside a block the ROM loads is a
-/// pilot pair at its timeout, 6,710 T. From above, the edge detector takes 20 ms under its slicing level
-/// for silence and goes idle (`IDLE_AFTER_MS`).
+/// pilot pair at its timeout, 6,710 T. From above, the edge detector takes 20 ms under its slicing
+/// level for silence and goes idle (`IDLE_AFTER_MS`).
 const LONGEST_SIGNAL_PULSE: f64 = 65535.0;
 
 /// A burst is block-shaped when it holds a tone of this many pulses with as many faster ones
@@ -30,9 +30,8 @@ const LONGEST_SIGNAL_PULSE: f64 = 65535.0;
 ///
 /// From above, every loader but Dinaload writes 65 half-waves or more in front of a block;
 /// Dinaload's sub-blocks lie behind 11 to 23 (`crate::loaders::dinaload::opens_group`). From
-/// below, a dropout can break a
-/// pilot the tape held whole, and the run behind the break must still be a tone; a fragment of
-/// a dozen is not. 32 is chosen between.
+/// below, a dropout can break a pilot the tape held whole, and the run behind the break must
+/// still be a tone; a fragment of a dozen is not. 32 is chosen between.
 pub const TONE_RUN: usize = 32;
 
 /// The pulses of a tone lie within ±10% of some mean: the longest at most 1.1 / 0.9 of the
@@ -186,7 +185,7 @@ pub(crate) fn pilot_in_pieces(gap: &[Pulse]) -> bool {
 }
 
 /// How far a pilot's pair may lie from the mean of its pairs: 15%, between a pilot's last pairs
-/// as it fades into a recording's end (seen to stray 10% to 20%) and a 1 bit's pair, 21% under a
+/// as it fades into a recording's end, which stray 10% to 20%, and a 1 bit's pair, 21% under a
 /// pilot pair.
 pub(crate) const PILOT_PACE: f64 = 0.15;
 

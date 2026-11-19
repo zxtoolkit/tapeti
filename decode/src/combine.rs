@@ -6,12 +6,9 @@
 //! A stereo capture's two heads sit a few samples apart, drifting along the tape, so a sync
 //! half-wave of about eight samples at 44.1 kHz can cancel in the mix where either channel
 //! alone reads it; sampled audio is also read on the zero line and on the tracked baseline
-//! ([`Baseline`]) for a worn tape whose baseline wanders. No statistic says beforehand which reading
-//! is best, so each is decoded, one kept ([`select`]) and the rest merged in ([`merge`]). A decode is judged by its
-//! verified bytes, not its block count: the shape score names the incumbent, ties going to the
-//! first, and the selection moves off it only to a decode that delivers every image the incumbent
-//! does plus more verified bytes (a header adds a name, which is no loaded material), then more
-//! bytes read by a turbo loader, which weigh as a standard block's where its own check holds (`checked`).
+//! ([`Baseline`]) for a worn tape whose baseline wanders. No statistic says beforehand which
+//! reading is best, so each is decoded, one kept ([`select`]) and the rest merged in ([`merge`]).
+//! A decode is judged by its verified bytes, not its block count.
 
 use crate::entry::{Decoded, Extent, Finding, Loss, PilotHeard};
 use crate::loaders::Loader;
@@ -233,6 +230,9 @@ pub fn select(decodes: &[&[Block]]) -> usize {
 
 /// [`select`] among `views`, each a decode's blocks with what its loaders' own checks prove of
 /// them ([`checks_of`]).
+///
+/// A header adds a name, which is no loaded material; a turbo loader's bytes weigh as a standard
+/// block's where its own check holds (`checked`).
 fn select_by(views: &[(&[Block], &[Option<Proof>])]) -> usize {
     let n = views.len();
     let shapes: Vec<_> = views.iter().map(|&(d, c)| shape_by(d, c)).collect();
@@ -256,8 +256,8 @@ type View<'a> = (std::borrow::Cow<'a, [Block]>, Vec<Option<Proof>>);
 /// [`select`] among those that read a block, each weighed by `told_apart` against what the
 /// others read at its place, and otherwise the first that did not fail: a reading of no block
 /// at all read nothing, so keeping it on a tie would drop every block the others read (a worn
-/// tape whose short lobes no longer cross zero reads nothing on the zero line, where the tracked baseline
-/// reads the header with its checksum wrong).
+/// tape whose short lobes do not cross zero reads nothing on the zero line, where the tracked
+/// baseline reads the header with its checksum wrong).
 pub fn select_reading(readings: &[Option<&Decoded>]) -> usize {
     let read: Vec<usize> =
         (0..readings.len()).filter(|&i| readings[i].is_some_and(|d| !d.blocks.is_empty())).collect();
@@ -411,9 +411,9 @@ const POSITION_TOL: f64 = 1000.0;
 /// `Rank` ladder than what `base` holds at its place.
 ///
 /// A unit is a block or a part (`unit_at`), ranked against the run of `base`'s blocks at its place
-/// (`run_at`), a part by the best of its blocks of data. Nothing a donor failed to read enters. Donors are asked in order, unit by unit,
-/// against `base` as merged so far, and each block placed is reported ([`Finding::FromChannel`],
-/// or [`Finding::FromBaseline`]).
+/// (`run_at`), a part by the best of its blocks of data. Nothing a donor failed to read enters.
+/// Donors are asked in order, unit by unit, against `base` as merged so far, and each block placed
+/// is reported ([`Finding::FromChannel`], or [`Finding::FromBaseline`]).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     if donors.is_empty() {
         return;
@@ -1124,9 +1124,9 @@ fn near_bits(r: &Decoded, k: usize) -> &[u32] {
 }
 
 /// The run of `base`'s blocks a unit of another reading at `span` is ranked against, and the block
-/// before it, if any. A run that holds any block of a part of `base`, or
-/// falls empty inside one, is the whole part, start and end included, unless the unit is of a part
-/// `base` holds too (`within`): then the run is what lies at its place.
+/// before it, if any. A run that holds any block of a part of `base`, or falls empty inside one, is
+/// the whole part, start and end included, unless the unit is of a part `base` holds too
+/// (`within`): then the run is what lies at its place.
 fn run_at(base: &Decoded, span: &Extent, within: Within) -> (Option<usize>, Range<usize>) {
     // The blocks of `base` between the unit's neighbours, within `POSITION_TOL` of its signal's ends
     // or a quarter of its length where that is less.
@@ -1230,7 +1230,7 @@ fn overlap(a: &Extent, b: &Extent) -> bool {
 
 /// `samples` at `rate_hz` in milliseconds, as a pause holds them: rounded half away from zero, at
 /// most 65,535. Not `entry::ms_of_tstates`, which takes T-states, rounds half to even and has no
-/// bound: a pause the merge sets keeps the rounding it always had.
+/// bound.
 fn ms_of_samples(samples: f64, rate_hz: u32) -> u16 {
     (samples.max(0.0) / f64::from(rate_hz) * 1000.0).round().min(f64::from(u16::MAX)) as u16
 }

@@ -304,12 +304,9 @@ fn a_pilot_whose_block_did_not_read_is_kept_as_raw_signal_and_said_lost() {
 
 #[test]
 fn the_bits_of_a_block_that_did_not_read_are_kept_as_raw_signal_with_or_without_its_front() {
-    // A block's bits are no noise and no silence, wherever no pilot leads them. A headerless block
-    // of 800 bytes, some 4.7 s, cut at byte 100 by a hole, two 1 bits and the half-wave behind
-    // them run into one pulse, more than any pair with a lost lobe lasts: the ROM stops there,
-    // and the block behind is its rest. And a block whose pilot, sync and first bytes are gone, its 700 bytes of bits
-    // alone behind a block read whole and its pause. Both come out as raw signal, said to be
-    // bits of a block that did not read, and the pause in front stays the pause.
+    // A headerless block of 800 bytes, some 4.7 s, cut at byte 100 by a hole, two 1 bits and the
+    // half-wave behind them run into one pulse, more than any pair with a lost lobe lasts: the ROM
+    // stops there, and the block behind is its rest, raw signal said to be bits of a block that did not read.
     let body: Vec<u8> = (0..800usize).map(|i| (i as u8).wrapping_mul(37).wrapping_add(9)).collect();
     let data = with_checksum(0xFF, &body);
     let one_one =
@@ -339,6 +336,8 @@ fn the_bits_of_a_block_that_did_not_read_are_kept_as_raw_signal_with_or_without_
     );
     assert!(!silence(&got), "{:?}", got.findings);
 
+    // And a block whose pilot, sync and first bytes are gone, its 700 bytes of bits alone behind a block
+    // read whole and its pause: raw signal as well, and the pause in front stays the pause.
     let [header, whole] = code_pair(b"in front  ", 20, 9);
     let mut lens = lengths(&of_blocks(&[header.clone(), whole.clone()]).unwrap());
     let other = lengths(&of_blocks(&[standard(1000, with_checksum(0xFF, &body[..700]))]).unwrap());
@@ -882,7 +881,7 @@ fn the_bound_lies_under_a_zero_pair_at_the_fastest_speed_the_rom_loads() {
 fn a_tape_off_speed_is_read_at_the_speed_its_leader_measures() {
     // From 1.48 slow a 0 bit's pair passes the ROM's threshold, and nearer 1.4 a little jitter or
     // wow takes it there; read at the leader's speed, the threshold moves with the tape. Past 1.55
-    // the leader's own window, which measures the speed, no longer takes the pilot.
+    // the leader's own window, which measures the speed, does not take the pilot.
     let blocks = tape();
     let clean = of_blocks(&blocks).unwrap();
     for factor in [1.48, 1.5, 1.53] {
@@ -1394,8 +1393,8 @@ fn skewed_last_bit(last: u8, skew: i64) -> (Vec<u8>, Vec<Pulse>) {
 
 /// The bound of a last bit read from its first half alone: the half stands 427.5 T from the threshold
 /// between a 0's and a 1's, and a skew between the two kinds of edge moves a lone half whole,
-/// where a pair cancels it. Read right to 400 T either way, as far as a worn head has been
-/// measured to skew one kind of edge; past it a 0 reads as a 1 at 430 T and a 1 as a 0 at 500,
+/// where a pair cancels it. Read right to 400 T either way, as far as a worn head skews one
+/// kind of edge; past it a 0 reads as a 1 at 430 T and a 1 as a 0 at 500,
 /// and the checksum, whose lowest bit it is, fails.
 #[test]
 fn a_last_bit_read_from_its_first_half_reads_right_to_a_skew_of_400_t() {

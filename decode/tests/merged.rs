@@ -496,14 +496,12 @@ fn decode_time(loaders: Loaders, lengths: &[f64]) -> Duration {
 
 #[test]
 fn a_run_of_1_bits_to_the_recordings_end_is_looked_through_once() {
-    // A ROM block cut by the recording's end: 0x00 bytes, a run of 48 1 bits, then 0x01 bytes to
-    // the end. To G.B. Max's loop the run is a leader cut short, its pace 1,710 T a half, and
-    // every pair behind it reads as a 1 bit at that pace from one of the two phases, a 0 bit's
-    // and a 1 bit's halves summed across the bits: a stretch of 1s that runs on to the
-    // recording's end. Every pulse the sync loop passed before it stopped is where the pilot may
-    // end, and each asks whether the pilot runs on behind it: looked through from each, the run
-    // was read again to the end, thousands of times.
+    // A ROM block cut by the recording's end: 0x00 bytes, a run of 48 1 bits, then 0x01 bytes to the end.
+    // To G.B. Max's loop the run is a leader cut short, its pace 1,710 T a half, and every pair behind it,
+    // a 0 bit's and a 1 bit's halves summed across the bits, reads as a 1 from one phase, on to the end.
     let mut bytes = vec![0xFF];
+    // Every pulse the sync loop passed before it stopped is where the pilot may end, and each asks
+    // whether the pilot runs on behind it: looked through from each, the run is read thousands of times.
     bytes.extend([0x00; 200]);
     bytes.extend([0xFF; 6]);
     bytes.extend([0x01; 6000]);
