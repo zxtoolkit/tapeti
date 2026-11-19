@@ -54,19 +54,11 @@ pub struct Measured {
 /// proves nothing either way, can start half a bit early behind a sync pair off the ROM's own. The
 /// bits are the pairs the ROM's bit loop reads from behind that pair to where it stops
 /// (`Bits::pair`).
-///
-/// Where the pulse in front of that pair may be the saver's first sync pulse (`sync_in_front`),
-/// the bits are read from both places, half a bit apart, and the one in step with them is kept.
-/// The saver writes a bit as two equal halves, so in step every pair is one bit's, and half a bit
-/// out a pair holds the halves of two bits, one of each class wherever a 0 and a 1 meet: a pair
-/// between the classes ([`Classes::astride`]). Runs of equal bits pair alike at either phase and
-/// can leave two classes half a bit out as well, so whether the bits are two classes cannot tell
-/// the two readings apart; the pairs astride can. Where both hold as many, the sync loop's own
-/// pair stands. A pair kept from in front is the saver's, in its order, and is written the other
-/// way round ([`Measured::written_sync`]).
 pub fn measure(pulses: &[Pulse], b: &RawBlock) -> Option<Measured> {
     let (at, second) = b.sync?;
     let (sync2, start) = rom_pulse(pulses, second)?;
+    // A pilot's last pulse can lie as far under its half as a saver's first sync pulse in front
+    // (`sync_in_front`), and the ROM's own sync pair is then the saver's: the bits are read behind both.
     let own = classes(pulses, b, rom_pulse(pulses, at)?.0, sync2, start);
     // The saver's first sync pulse where the sync loop took it for more pilot: the sync pair is
     // that pulse and the one the loop took for the first, and the bits begin at the pulse it took

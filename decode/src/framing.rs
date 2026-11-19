@@ -12,14 +12,24 @@
 //! ([`Speed`]). The windows are uncontended: on a 48K in the screen's lines a read can wait for
 //! the ULA, widening every window by 2.6 to 4%, so these are the strictest a real machine applies.
 
+mod closing;
+mod end;
+mod last_bit;
+mod lobe;
 mod measured;
 mod merged;
+mod short_leader;
+mod stray_zero;
 
+pub use end::pilot_run_at;
 pub use measured::{measure, Measured, TWO_CLASSES};
 pub use merged::{ASK, DECIDE, WIDTH};
+pub use short_leader::{LOADER_LEADER_PAIRS, SHORT_LEADER_PAIRS};
 
-use crate::fallback::TONE_RUN;
-use crate::proof::{self, Proof};
+use end::bits_end;
+use lobe::{Lobes, Long};
+
+use crate::proof;
 use crate::pulses::Pulse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tapeti_core::types::RomTimings;
@@ -27,28 +37,6 @@ use tapeti_core::types::RomTimings;
 /// How many pairs in a row the ROM's leader loop checks before it looks for the sync, behind the
 /// one it takes unchecked ([`Scheme::leader_pairs`]).
 pub const LEADER_PAIRS: usize = 256;
-
-/// The fewest pairs a leader the ROM gives up on may hold and still be locked on.
-///
-/// The block behind such a leader stands only where it proves itself ([`next_block`]). The
-/// count is a tone of `TONE_RUN` pulses, the run that makes a burst block-shaped. The ROM's 256
-/// pairs, and the second it waits before them, are its guard against reading noise as a block;
-/// a recording that starts inside a pilot, or a dropout that breaks one, leaves fewer pairs in
-/// front of the sync, and the ROM loads nothing there. Where a scheme's lock checks more pairs than
-/// the floor ([`Scheme::leader_pairs`]: the ROM's 256, BleepLoad's 100, ZetaLoad's 32), its saver's
-/// pilots, 65 half-waves and more, lock whole and one that breaks between the two is cut short.
-/// From below, a fragment of a dozen, which no loader above the floor loads, is no tone.
-pub const SHORT_LEADER_PAIRS: usize = TONE_RUN / 2;
-
-/// The fewest leader pairs behind which a block no ROM header asks for may stand on its checksum
-/// alone ([`next_block`]).
-///
-/// A game's own copy of `LD-BYTES` may cut the ROM's wait and leader count and still write ROM
-/// blocks, flag `0xFF` and a checksum: one patches its leader to 100 pairs behind a block of its
-/// own that sets the length, so no ROM header is there to answer. Behind fewer pairs a checksum
-/// is not enough: out of blank tape a 4-byte block reads with one that holds by chance, and under
-/// flutter a block reads on into the next pilot by two bytes alike, which keep it.
-pub const LOADER_LEADER_PAIRS: usize = 100;
 
 /// How fast a block plays against the saver's own timing, from its leader: half the mean pilot
 /// pair over the scheme's pilot half ([`Scheme::speed`]), 1.1 for a tape playing 10% slow.
@@ -309,171 +297,13 @@ impl Scheme {
     }
 }
 
-/// Whether the `TONE_RUN` pulses from `i` are a pilot tone, by pairs.
-///
-/// Each pulse is one the sync loop takes for more pilot ([`Scheme::pilot_pulse`]) at the speed
-/// `pilot_half` measures, and pairs with a neighbour into a pilot pair, two of that half within
-/// 10%. No byte of data holds such a run: a 1 bit's pair is 3,420 T against a 4,336 T pilot
-/// pair, 21% under it, so a single pair cannot tell a pilot half from a plausible 1 bit's half,
-/// but a run of them can. The pairs, not the halves, are the measure: a data half still pairs
-/// with the pilot half behind it only 10.6% short, even on a recording that moves one kind of
-/// edge against the other. A glitch, the two pulses hiss cuts into a half-wave, is folded into
-/// it before pairing ([`GLITCH_MOST`]), as the ROM, waiting after every edge, never sees it.
-pub fn pilot_run_at(pulses: &[Pulse], i: usize, pilot_half: f64, scheme: &Scheme) -> bool {
-    pilot_run_of(pulses, i, pilot_half, TONE_RUN, scheme)
-}
-
-/// Whether the `n` half-waves from pulse `i` are pilot, as [`pilot_run_at`] judges its run: each
-/// one the sync loop takes for pilot, pairing with a neighbour into a pilot pair. Read a half at
-/// a time, so that data, whose halves fail at once, costs a pulse or two.
-fn pilot_run_of(pulses: &[Pulse], i: usize, pilot_half: f64, n: usize, scheme: &Scheme) -> bool {
-    let speed = scheme.speed(pilot_half);
-    let mut halves = Bits::new(pulses, i, pilot_half, scheme);
-    let pair = |a: f64, b: f64| (a + b - 2.0 * pilot_half).abs() <= 0.2 * pilot_half;
-    // The half before the last read, and whether it paired with the one before it.
-    let (mut prev, mut paired_back) = (None, false);
-    for _ in 0..n {
-        let Some(t) = halves.half(f64::INFINITY) else { return false };
-        if !scheme.pilot_pulse(t / speed.0) {
-            return false;
-        }
-        if let Some(p) = prev {
-            let forward = pair(p, t);
-            if !paired_back && !forward {
-                return false;
-            }
-            paired_back = forward;
-        }
-        prev = Some(t);
-    }
-    paired_back
-}
-
-/// Whether the `TONE_RUN` half-waves from pulse `i` are a pilot tone by the bytes the bit loop
-/// would read from them: each half one the sync loop takes for pilot, and each byte's 16 halves
-/// together as long as that many pilot halves within 10%.
-///
-/// Summing a byte at a time survives a crossing moved within it, such as hum clipped on a
-/// pilot's crests, which [`pilot_run_at`]'s pairing test would miss. No byte of data is that
-/// long: 16 data halves lie 21% under 16 pilot halves, so the run is looked for at a byte
-/// boundary or one pulse behind it (`Bits::pair`), holding a byte of data, or 15 of its halves
-/// 20% under, if it starts a byte early. A sum tells a pilot from bits only at the speed the
-/// bits were read at: drag slows bits until bytes of them sum to a pilot's against the speed
-/// of the pilot before them.
-fn tone_at(pulses: &[Pulse], i: usize, pilot_half: f64, scheme: &Scheme) -> bool {
-    let speed = scheme.speed(pilot_half);
-    let mut halves = Bits::new(pulses, i, pilot_half, scheme);
-    let want = BYTE_PULSES as f64 * pilot_half;
-    (0..TONE_RUN / BYTE_PULSES).all(|_| {
-        let mut sum = 0.0;
-        for _ in 0..BYTE_PULSES {
-            match halves.half(f64::INFINITY) {
-                Some(t) if scheme.pilot_pulse(t / speed.0) => sum += t,
-                _ => return false,
-            }
-        }
-        (sum - want).abs() <= 0.1 * want
-    })
-}
-
-/// Whether the next block's lead-in starts at pulse `i`, behind a block read at `pilot_half`
-/// whose bits so far run at `bit1_half` a 1 bit's half.
-///
-/// The pulse is longer than any 1 bit's half ([`Scheme::second_half_most`] at the block's speed), and
-/// the [`TONE_RUN`] pulses from it are each inside the pilot window ([`WIDTH`]) and over the 1
-/// bit's top at the larger of the block's speed and its bits', none quiet, and a tone: the
-/// largest at most 1.1 / 0.9 times the smallest, as [`pilot_run_at`] pairs a tone. The saver
-/// writes no half in data longer than a 1 bit's, so such a run holds no bit of this block's, at
-/// whatever pace against its leader: a lead-in that wow or flutter has carried off it. A run
-/// whose mean lies within 10% of the block's pilot is left out on purpose: asked at every bit,
-/// the mean takes the pilot behind a sync that hiss made inside a pilot, stopping the reading
-/// after a byte or two read as 1s, with two 0xFF bytes keeping the checksum.
-fn lead_in_at(pulses: &[Pulse], i: usize, pilot_half: f64, bit1_half: f64, scheme: &Scheme) -> bool {
-    let speed = scheme.speed(pilot_half);
-    let Some(run) = pulses.get(i..i + TONE_RUN) else { return false };
-    let pilot = |t: f64| (t - pilot_half).abs() <= WIDTH * pilot_half;
-    if run[0].tstates <= speed.of(scheme.second_half_most) || !run.iter().all(|p| pilot(p.tstates)) {
-        return false;
-    }
-    let top = scheme.second_half_most / scheme.one * bit1_half.max(speed.of(scheme.one));
-    let (lo, hi) =
-        run.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), p| (lo.min(p.tstates), hi.max(p.tstates)));
-    run.iter().all(|p| p.tstates > top && !p.quiet) && hi <= lo * 1.1 / 0.9
-}
-
-/// How [`look_for_pilot`] ended.
-pub(super) enum Look {
-    /// A pilot run starts at this pulse, the first looked at that one does.
-    Found(usize),
-    /// None does, and the look stopped at this pulse: a pair that reads as no 1 bit, at an even
-    /// count of half-waves from where it began, or the first behind the byte.
-    Stopped(usize),
-    /// It went on through the 1s to the recording's end; the first pair from where it began, at an
-    /// even count, that reads as no 1 bit, where one does: the 1s ran to the end where none does.
-    Ended(Option<usize>),
-}
-
-/// Whether a pilot run ([`pilot_run_at`]) starts at any of the half-waves of a byte from pulse
-/// `at` on, or with `through_ones` further on while their pairs read as 1 bits: where bits read
-/// from `at` would be the pilot they were taken in.
-///
-/// A ROM block holds a flag and a checksum at least, so the next block's pilot cannot start
-/// inside its first byte, and a pilot run is no data. Bits that begin there begin at a glitch
-/// inside a pilot, which spoils the half-waves behind it too, so the run is looked for at each
-/// of the byte's. A pilot read as bits reads as 1s, and a glitch can spoil more than a byte;
-/// but so does a block of nothing but 0xFF bytes saved with no pause, behind a sync pair that
-/// says a block is there. So the run is looked for on through the 1s only behind a sync that
-/// was not read but inferred ([`merged`]), whose reading must bear it out; and there, 1s to the
-/// end of the recording are the pilot too, one that the recording ends inside.
-///
-/// The look says where it found a pilot run or stopped.
-///
-/// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
-/// an even count from where it began, so a look through the 1s from a later pulse at the same
-/// parity reads the same pairs on to the same pulse and ends there the same way: where it found
-/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it;
-/// where it went on to the recording's end, from any, and through 1s to the end as well unless the
-/// first pair it read as no 1 bit lies at or behind that pulse. A caller that looks from every
-/// pulse of a long run of 1s need not read the run again from each ([`merged`]).
-pub(super) fn look_for_pilot(
-    pulses: &[Pulse],
-    at: usize,
-    pilot_half: f64,
-    through_ones: bool,
-    scheme: &Scheme,
-) -> Look {
-    let speed = scheme.speed(pilot_half);
-    let one = |k: usize| {
-        pulses.get(k..k + 2).is_some_and(|p| {
-            let pair = p[0].tstates + p[1].tstates;
-            pair > speed.of(scheme.one_above) && pair <= speed.of(scheme.bit_timeout(1))
-        })
-    };
-    let mut k = 0;
-    loop {
-        if through_ones && at + k + TONE_RUN > pulses.len() {
-            return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).find(|&k| !one(k)));
-        }
-        if pilot_run_at(pulses, at + k, pilot_half, scheme) {
-            return Look::Found(at + k);
-        }
-        k += 1;
-        if k >= BYTE_PULSES && (!through_ones || k.is_multiple_of(2) && !one(at + k)) {
-            return Look::Stopped(at + k);
-        }
-    }
-}
-
 /// A block read from pulses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawBlock {
     /// The bytes, flag and checksum included, whole bytes only.
     pub data: Vec<u8>,
-    /// The first pulse of the pilot tone.
+    /// The first pulse of the pilot tone the leader locked on: a break in the pilot ends the tone.
     pub tone: usize,
-    /// The first pulse of the tone the leader locked on, which is `tone`: a break in the pilot
-    /// ends the tone.
-    pub lock: usize,
     /// The pulse after the last whole byte.
     pub end: usize,
     /// Where the block's bits stop: past `end` where it runs on by whole bytes beyond the length
@@ -533,8 +363,8 @@ enum Lost {
 /// breaks short of the scheme's pairs ([`Scheme::leader_pairs`]) but past [`SHORT_LEADER_PAIRS`],
 /// the sync and the bits behind it are read all the same, and the block stands where it proves
 /// itself beyond any misreading: a ROM header in every field, or the block a header in front asked
-/// for, as long and its checksum good ([`Proof::Answer`]); or a header that the next block answers,
-/// whatever its name ([`proof::between`]).
+/// for, as long and its checksum good ([`proof::Proof::Answer`]); or a header that the next block
+/// answers, whatever its name ([`proof::between`]).
 pub fn next_block(
     pulses: &[Pulse],
     from: usize,
@@ -542,7 +372,7 @@ pub fn next_block(
     scheme: &Scheme,
     cancel: &AtomicBool,
 ) -> Option<RawBlock> {
-    next_block_behind(pulses, from, usize::MAX, expected, scheme, cancel, true)
+    search(pulses, from, usize::MAX, expected, scheme, cancel, true)
 }
 
 /// [`next_block`], its leader looked for from no pulse past `until`.
@@ -558,30 +388,14 @@ pub fn next_block_by(
     scheme: &Scheme,
     cancel: &AtomicBool,
 ) -> Option<RawBlock> {
-    next_block_behind(pulses, from, until, expected, scheme, cancel, true)
-}
-
-/// [`next_block`], a header behind a short leader asking the next block for its answer where
-/// `look_behind` is set, the search stopping past `until` ([`next_block_by`]).
-fn next_block_behind(
-    pulses: &[Pulse],
-    from: usize,
-    until: usize,
-    expected: Option<usize>,
-    scheme: &Scheme,
-    cancel: &AtomicBool,
-    look_behind: bool,
-) -> Option<RawBlock> {
-    search(pulses, from, from, until, expected, scheme, cancel, look_behind)
+    search(pulses, from, until, expected, scheme, cancel, true)
 }
 
 /// A leader and sync found by a scheme's loader, with no byte read behind them: for a reader
 /// whose bytes are its own ([`next_lock`]).
 pub(crate) struct Lock {
-    /// The first pulse of the pilot tone ([`RawBlock::tone`]).
+    /// The first pulse of the pilot tone the leader locked on ([`RawBlock::tone`]).
     pub tone: usize,
-    /// The first pulse of the run the leader locked on ([`RawBlock::lock`]).
-    pub lock: usize,
     /// Half a pilot pair, the mean of those the leader loop checked.
     pub pilot_half: f64,
     /// How many pulses the pilot held from `tone` to the sync, each with an edge of its own.
@@ -605,10 +419,9 @@ pub(crate) fn next_lock(pulses: &[Pulse], from: usize, scheme: &Scheme, cancel: 
         match lock(pulses, start, None, scheme) {
             Ok(Locked { first_checked, bits, pilot_half, .. }) => {
                 let bits = bits.pulse();
-                let lock = lock_start(pulses, from, first_checked, scheme);
-                let tone = lock;
+                let tone = tone_start(pulses, from, first_checked, scheme);
                 let pilot_pulses = bits.saturating_sub(2).saturating_sub(tone);
-                return Some(Lock { tone, lock, pilot_half, pilot_pulses, bits });
+                return Some(Lock { tone, pilot_half, pilot_pulses, bits });
             }
             Err(Lost::Leader(i, _) | Lost::At(i)) => start = i.max(start + 1),
             Err(Lost::End) => return None,
@@ -616,34 +429,22 @@ pub(crate) fn next_lock(pulses: &[Pulse], from: usize, scheme: &Scheme, cancel: 
     }
 }
 
-/// How far `b` proves itself, read where a header in front asked for `expected` bytes: its last
-/// byte filled out with 0s proves nothing ([`proof::filled_out`]).
-fn raw_proof(b: &RawBlock, expected: Option<usize>) -> Proof {
-    let p = match expected {
-        Some(n) => proof::answering(&b.data, n),
-        None => proof::of(&b.data),
-    };
-    if b.used_bits < 8 {
-        proof::filled_out(p)
-    } else {
-        p
-    }
-}
-
-/// The search of [`next_block_behind`] from pulse `start`, a block's tone reaching back no further
-/// than `floor`, and no leader looked for from past `until`.
-#[allow(clippy::too_many_arguments)]
+/// [`next_block`]'s search from pulse `from`, starting again behind each lock that breaks or reads
+/// no byte, as the ROM does (`LD-START`, `056C`).
+///
+/// No leader is looked for from past `until` ([`next_block_by`]), a block's tone reaches back no
+/// further than `from`, and a header behind a short leader asks the next block for its answer
+/// where `look_behind` is set ([`short_leader::block`]).
 fn search(
     pulses: &[Pulse],
-    floor: usize,
-    start: usize,
+    from: usize,
     until: usize,
     expected: Option<usize>,
     scheme: &Scheme,
     cancel: &AtomicBool,
     look_behind: bool,
 ) -> Option<RawBlock> {
-    let mut start = start;
+    let (floor, mut start) = (from, from);
     loop {
         if cancel.load(Ordering::Relaxed) || start > until {
             return None;
@@ -657,27 +458,10 @@ fn search(
                 start = bits.pulse();
             }
             Err(Lost::Leader(i, pairs)) => {
-                if pairs >= SHORT_LEADER_PAIRS {
-                    let found = sync_behind(pulses, start + 2, pairs, expected, true, scheme)
-                        .ok()
-                        .and_then(|locked| block_from(pulses, floor, locked, expected, scheme));
-                    let proof = |b: &RawBlock| raw_proof(b, expected);
-                    let enough = if pairs >= LOADER_LEADER_PAIRS { Proof::Verified } else { Proof::Answer };
-                    // A header the next block answers proves itself by that block, which is read
-                    // as the ROM would read it behind the header, at the length it asks for.
-                    let answered = |b: &RawBlock| {
-                        let asks = proof::asks(&b.data).filter(|_| look_behind && b.used_bits == 8);
-                        asks.and_then(|n| {
-                            next_block_behind(pulses, b.end, usize::MAX, Some(n), scheme, cancel, false)
-                        })
-                        .is_some_and(|next| proof::between(None, &b.data, Some(&next.data)) >= enough)
-                    };
-                    // A saver that writes no ROM blocks gives a reader nothing to ask of the bytes:
-                    // its loader was put in force by a signature in front, and the block stands as
-                    // that loader reads it, as the ROM's own would behind a whole leader.
-                    if let Some(b) = found.filter(|b| !scheme.headers || proof(b) >= enough || answered(b)) {
-                        return Some(RawBlock { short_leader: true, ..b });
-                    }
+                let short =
+                    short_leader::block(pulses, floor, start, pairs, expected, scheme, cancel, look_behind);
+                if short.is_some() {
+                    return short;
                 }
                 start = i.max(start + 1);
             }
@@ -698,56 +482,16 @@ fn block_from(
 ) -> Option<RawBlock> {
     let Locked { first_checked, bits, pilot_half, merged_sync, sync } = locked;
     let by = |long: Long| read_bytes(pulses, bits, expected, false, pilot_half, long, scheme);
-    // A pair that holds a lost lobe is two bits ([`Bits::lobe`]), but pairs that look the same
-    // are one: a bit of a recording that moves one kind of edge against the other, and pulses of
-    // noise. So the block as the loader's loop reads it stands where it is whole and its checksum
-    // holds. Where it is not and it met such a pair, the block read with each as its two bits
-    // stands in its place if lost lobes then account for it: it reads no other pair that no saver
-    // writes ([`Bits::unsaved`]), it is whole, and its checksum holds over bytes a misread does
-    // not leave as readily ([`Proof::Checksum`]). A checksum alone holds one time in 256 over a
-    // misread, and a block that noise broke holds such pairs of every shape. A scheme with no
-    // checksum has only the first to ask.
-    let explained = |r: &Read| r.lobes > 0 && r.asymmetric.is_empty();
-    let read = if scheme.checksum {
-        let read = by(Long::Bit);
-        if read.lobes == 0 || !read.short && complete(&read.bytes) {
-            read
-        } else {
-            let proven = |r: &Read| !r.short && proof::of(&r.bytes) >= Proof::Checksum;
-            Some(by(Long::Lobe)).filter(|r| explained(r) && proven(r)).unwrap_or(read)
-        }
-    } else {
-        // With no lobe lost the two readings are one.
-        let read = by(Long::Lobe);
-        if read.lobes == 0 || explained(&read) {
-            read
-        } else {
-            by(Long::Bit)
-        }
-    };
-    let lost_lobes = if read.split { read.lobes } else { 0 };
-    let Read { mut bytes, mut end, short, gate, stray_zero, remainder, asymmetric, mut near, pace, .. } =
-        read;
-    let mut used_bits = 8;
-    // Bits past the last whole byte. A saver that ends its blocks in a checksum, or writes whole
-    // bytes, ends them on a byte: such bits are none of the block's. Behind a whole block they are
-    // the boundary, such as a recording's decay behind the saver's last edge, whose pulses pair into
-    // a bit, or the next block's pilot where no pause comes between; behind a damaged one, bits of
-    // a rest that did not read. A saver that writes neither ends a block where its bits end, inside
-    // a byte as often as not: the bits are its last byte, filled with 0s.
-    let boundary = scheme.checksum || scheme.whole_bytes;
-    if let Some((last, n, after)) = remainder.filter(|_| !bytes.is_empty() && !boundary) {
-        bytes.push(last);
-        end = after;
-        used_bits = n;
-    }
+    let mut read = lobe::read(scheme, by);
+    let lost_lobes = read.lost_lobes();
+    let used_bits = read.last_byte(scheme);
+    let Read { bytes, end, short, gate, stray_zero, asymmetric, mut near, pace, .. } = read;
     if bytes.is_empty() {
         return None;
     }
     // Bits past the bytes kept, the boundary's, are none of the block's.
     near.retain(|&bit| (bit as usize) < 8 * bytes.len());
-    let lock = lock_start(pulses, floor, first_checked, scheme);
-    let tone = lock;
+    let tone = tone_start(pulses, floor, first_checked, scheme);
     // Only a length can stop the ROM short of the bits; the bytes run out where they do
     // otherwise.
     let stopped = gate.is_some_and(|n| bytes.len() >= n);
@@ -756,7 +500,6 @@ fn block_from(
     Some(RawBlock {
         data: bytes,
         tone,
-        lock,
         pilot_pulses: bits.pulse().saturating_sub(2).saturating_sub(tone),
         end,
         bits_end,
@@ -826,34 +569,36 @@ fn lock(pulses: &[Pulse], start: usize, expected: Option<usize>, scheme: &Scheme
             return Err(Lost::Leader(i + 1, n));
         }
     }
-    sync_behind(pulses, first_checked, scheme.leader_pairs, expected, false, scheme)
+    sync_behind(pulses, first_checked, scheme.leader_pairs, expected, None, scheme)
+}
+
+/// The first pulse of the pilot tone the leader locked on, the pair at `first_checked` in it: back
+/// over every pulse before it that the sync loop would take as more pilot
+/// ([`Scheme::pilot_pulse`]), no further than `floor`.
+fn tone_start(pulses: &[Pulse], floor: usize, first_checked: usize, scheme: &Scheme) -> usize {
+    let mut i = first_checked;
+    while i > floor && scheme.pilot_pulse(pulses[i - 1].tstates) {
+        i -= 1;
+    }
+    i
 }
 
 /// The sync behind the `pairs` leader pairs from `first_checked`, as the ROM finds it or as a
 /// merged sync left it ([`merged`]), read at the speed the pairs measure.
 ///
-/// Behind a `short` leader, one that broke short of the scheme's pairs ([`SHORT_LEADER_PAIRS`]),
-/// the sync loop reads no further than a whole pilot, as many half-waves as the saver writes in a
-/// pilot ([`Scheme::pilot_halves`], a header's where the scheme writes ROM headers), and past them
-/// stops as at a timeout. Such a leader is a pilot cut short in front of its sync, by a recording
-/// that starts inside it or a dropout that breaks it, so its sync stands where the leader broke,
-/// or behind more of the same pilot where a glitch or flutter broke it.
+/// Where `until` is set, the sync loop reads no pulse from there on and stops there as at a
+/// timeout ([`sync_loop`]): behind a leader that broke short ([`short_leader`]).
 fn sync_behind(
     pulses: &[Pulse],
     first_checked: usize,
     pairs: usize,
     expected: Option<usize>,
-    short: bool,
+    until: Option<usize>,
     scheme: &Scheme,
 ) -> Result<Locked, Lost> {
     let behind = first_checked + 2 * pairs;
     let sum: f64 = pulses[first_checked..behind].iter().map(|p| p.tstates).sum();
     let pilot_half = sum / (2 * pairs) as f64;
-    let whole_pilot = if scheme.headers { RomTimings::PILOT_HEADER } else { scheme.pilot_halves };
-    // A leader that breaks in a block's data, on a run of 1 bits as long as the short leader's
-    // floor, would otherwise walk to the recording's end once for every such run, and the search
-    // starts again at each break.
-    let until = short.then(|| behind + usize::from(whole_pilot));
     let stop = sync_loop(pulses, behind, scheme.speed(pilot_half), until, scheme)?;
     let (anchor, rom, sync) = match stop {
         SyncLoop::Sync { at, second, bits } => (at, Some(bits), Some((at, second))),
@@ -942,14 +687,6 @@ fn rom_pulse(pulses: &[Pulse], mut i: usize) -> Option<(f64, usize)> {
 /// shortest 0 pair the ROM loads at every phase over random bytes, is chosen between.
 pub const GLITCH_MOST: f64 = 485.0;
 
-/// The half-wave the saver closes a block with, behind its last bit's (`SA-BYTES`' last edge).
-const CLOSING_HALF: f64 = 945.0;
-
-/// The longest pair a last 0 bit makes with the saver's closing half run into its second half:
-/// 855 + 855 + 945 = 2,655 T, and 11.25% over it, the most hiss as loud as the slicer reads
-/// through moves a half ([`WIDTH`]). A 1 bit's pair, 3,420 T, lies over it by as much under.
-const CLOSED_ZERO_MOST: f64 = 2954.0;
-
 /// How far hiss as loud as the slicer reads through moves a crossing, as a share of the half-wave
 /// it closes: the crest the slicing level leaves on a lobe's slope, √2 / 4π, 11.25%.
 pub const HALF_CREST: f64 = std::f64::consts::SQRT_2 / (4.0 * std::f64::consts::PI);
@@ -957,7 +694,7 @@ pub const HALF_CREST: f64 = std::f64::consts::SQRT_2 / (4.0 * std::f64::consts::
 /// The peak of a consumer transport's wow, 0.3% RMS, as a sinusoid's: 0.42%.
 pub const WOW_PEAK: f64 = std::f64::consts::SQRT_2 * 0.003;
 
-/// How many whole bits before a pair give the speed of the bits there: their median ([`Bits::bits_speed`]).
+/// How many whole bits before a pair give the speed of the bits there: their median (`Bits::bits_speed`).
 ///
 /// From below, three are the fewest whose median holds the speed through one disturbed bit, which
 /// moves a mean; from above, each more lags a change of speed by another bit.
@@ -996,15 +733,9 @@ struct Bits<'a> {
     /// Whether the block ended between a bit's halves at the next block's lead-in
     /// ([`lead_in_at`]): the bit was read from its first half, and no other follows.
     ended: bool,
-    /// Whether a pair that holds a lost lobe is read as the two bits it holds ([`Bits::lobe`]).
-    split: bool,
-    /// How many pairs that hold a lost lobe the loop met: each read as its two bits, or, where
-    /// they are not, as one by its sum or as the pair the loop ran out at.
-    lobes: usize,
-    /// The two bits of the pair last read, where it holds a lost lobe and is read as them, and
-    /// the second of two such bits until it is handed out ([`Bits::bit`]).
-    two: Option<[bool; 2]>,
-    held: Option<bool>,
+    /// What the loop keeps of the pairs that hold a lost lobe, and whether it reads each as the
+    /// two bits it holds ([`lobe`]).
+    lobes: Lobes,
 }
 
 impl<'a> Bits<'a> {
@@ -1030,10 +761,7 @@ impl<'a> Bits<'a> {
             near: Vec::new(),
             read: [0.0; 2],
             ended: false,
-            split: false,
-            lobes: 0,
-            two: None,
-            held: None,
+            lobes: Lobes::default(),
         }
     }
 
@@ -1078,68 +806,6 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// The two bits the pair of halves `a` and `b` holds where one of them holds a lost lobe, the
-    /// earlier bit first; `None` where the pair holds none.
-    ///
-    /// A lobe that never crosses the slicing level takes its two edges with it, and the
-    /// half-wave either side runs into it: three of the saver's half-waves in one pulse. That is
-    /// no hole, where the signal was gone and nothing says for how many bits. The three are a
-    /// whole bit and one half of the bit beside it, whose other half stands next to the pulse,
-    /// and the bit loop pairs the two. So the pair holds two bits' four half-waves, as it would
-    /// with the lobe there, and lasts what they last: four 0 halves for `00`, two of each for
-    /// `01` and `10`, four 1 halves for `11`. A bit's first lobe lost runs it into the bit in
-    /// front and its second into the bit behind, and either way the pair that holds the long
-    /// pulse holds those two bits.
-    ///
-    /// The sum tells the three lengths apart, at the bounds midway between them: 3,420, 5,130
-    /// and 6,840 T for the ROM, parted at 4,275 and 5,985 T. It is the measure a recording that
-    /// moves one kind of edge against the other leaves alone, since the pair's two outer edges
-    /// are of one kind. `01` and `10` last the same and are told apart by the lone half, a half
-    /// of the bit on its own side of the pair: a 0's or a 1's, as a half read alone is
-    /// ([`Bits::lone`]).
-    ///
-    /// Such a pair is told from one bit by its halves: one is longer than any the saver writes
-    /// ([`Bits::no_half`]), the other is a half-wave it does write, and the two make no bit of
-    /// the saver's ([`Bits::unsaved`]). `01`, `10` and `11` last longer than any bit. `00` lasts
-    /// as long as a 1 bit where the saver's 1 is twice its 0, and only its halves tell it, 855
-    /// and 2,565 T against 1,710 T twice; a 1 bit of a recording whose one kind of edge comes
-    /// late parts its halves nearly as far, 1,030 and 2,345 T, which is why a block that proves
-    /// itself read by its pairs' sums is left so ([`block_from`]). Past four 1 halves the next
-    /// length is three bits' six half-waves, two 0s and four 1s, five of them in one pulse: a
-    /// hole. The bound lies midway, at four 1 halves and a 0's. Under it a pulse of five 0
-    /// halves is as long as a 0's and two 1s', so a hole that took two lobes of three 0 bits
-    /// reads here as `01` or `10`; no length tells the two apart, and the block's check is what
-    /// says so.
-    ///
-    /// The ROM's loop reads `00`, `01` and `10` as one bit and every bit behind them a place
-    /// early, and runs out at `11`, 6,840 T against its 5,549: no Spectrum loads the block from
-    /// such a recording.
-    fn lobe(&self, a: f64, b: f64) -> Option<[bool; 2]> {
-        let (lone, long) = (a.min(b), a.max(b));
-        // The longer half is more than any one half-wave, at any speed of the bits.
-        if long <= self.speed.of(self.scheme.second_half_most) {
-            return None;
-        }
-        // The other is one half-wave: nearer a 0's than nothing, and no longer than a 1's.
-        let half_wave = lone >= self.speed.of(self.scheme.zero) / 2.0 && !self.no_half(lone);
-        if !half_wave || !self.no_half(long) || !self.unsaved(a, b) {
-            return None;
-        }
-        let (zero, one) = (self.scheme.zero, self.scheme.one);
-        let sum = (a + b) * self.scheme.one / self.one_half();
-        if sum > zero + 4.0 * one {
-            return None;
-        }
-        if sum <= 3.0 * zero + one {
-            return Some([false, false]);
-        }
-        if sum > zero + 3.0 * one {
-            return Some([true, true]);
-        }
-        let lone_is_one = 2.0 * lone > self.threshold();
-        Some(if a < b { [lone_is_one, !lone_is_one] } else { [!lone_is_one, lone_is_one] })
-    }
-
     /// The half-wave at the cursor, with the glitches before it ([`rom_pulse`]), which only a
     /// block's first half can have, and those behind it.
     fn half(&mut self, timeout: f64) -> Option<f64> {
@@ -1163,65 +829,27 @@ impl<'a> Bits<'a> {
     }
 
     /// The pair of bit `bit` (counted from the flag's first), or `None` where the bit loop
-    /// stops: the pair times out, the pulses run out, or at a byte boundary the next block's
-    /// pilot starts, there or behind one pulse. The cursor is left where it was then. `asked`
-    /// where a length the block has not reached yet was asked for.
+    /// stops: the pair times out, the pulses run out, or the next block starts in front of it
+    /// ([`Bits::ends_before`]). The cursor is left where it was then. `asked` where a length the
+    /// block has not reached yet was asked for.
     ///
-    /// A pilot run cannot be data ([`pilot_run_at`]), so neither can a byte whose first
-    /// half-wave is followed by one: that pulse is what the gap left, such as a pause level cut
-    /// in two. A run ends the block: a reading begun inside a pilot reads the rest of it as 1
-    /// bits at the pilot's pace, and hiss breaks a pilot short of a leader's length. A run of 1
-    /// bits that the wow slows to a pilot's pace is pilot to [`pilot_run_at`] too, and ends the
-    /// block there, where the ROM, told a length, reads such a run as bits.
-    ///
-    /// The next block's lead-in ([`lead_in_at`]) is also looked for at every bit and between a
-    /// bit's halves, wherever a run is: a lead-in that wow or flutter has carried off the
-    /// block's leader starts inside a byte, and the bit loop would read on into it as 1 bits.
-    /// Where it starts between a bit's halves, the bit is read from its first half.
-    ///
-    /// Where no length was asked for, nothing but the next pilot says where the block ends, and
-    /// once [`SPEED_BITS`] bits are read it is also looked for byte by byte at the speed of the
-    /// bits before the boundary ([`tone_at`]). Against the block's own pilot, measured before its
-    /// bits, wow can carry the next pilot out of the 10% a run allows, and hum clipped on its
-    /// crests leaves one half of each crest paired with neither neighbour; the bit loop then
-    /// reads on through that pilot as 1 bits, and an even number of its bytes, each 0xFF, keeps
-    /// the checksum.
+    /// Where the next block's lead-in starts between the bit's halves, the bit is read from its
+    /// first half ([`Bits::ended_between`]).
     fn pair(&mut self, bit: usize, asked: bool) -> Option<f64> {
-        if self.ended {
+        if self.ends_before(bit, asked) {
             return None;
-        }
-        let lead_in =
-            |bits: &Self| lead_in_at(bits.pulses, bits.at, bits.pilot_half, bits.bit1_half(), bits.scheme);
-        if bit > 0 && lead_in(self) {
-            return None;
-        }
-        if bit > 0 && bit.is_multiple_of(8) {
-            let bits = (!asked && self.taken >= SPEED_BITS).then(|| self.pilot_half * self.bits_speed());
-            let run = |at: usize| {
-                pilot_run_at(self.pulses, at, self.pilot_half, self.scheme)
-                    || bits.is_some_and(|half| tone_at(self.pulses, at, half, self.scheme))
-            };
-            let pilot = run(self.at) || run(self.at + 1);
-            if pilot {
-                return None;
-            }
         }
         let start = self.at;
         let timeout = self.speed.of(self.scheme.bit_timeout(bit));
         let first = self.half(timeout);
-        if let Some(a) = first.filter(|&a| a <= timeout && lead_in(self)) {
-            self.ended = true;
-            return Some(2.0 * a);
+        if let Some(pair) = first.and_then(|a| self.ended_between(a, timeout)) {
+            return Some(pair);
         }
         let second = self.at;
         let halves = first.zip(self.half(timeout));
         // A pair that holds a lost lobe, however long: two 1 bits' lasts past the timeout.
-        if let Some(two) = halves.and_then(|(a, b)| Some((a + b, self.lobe(a, b)?))) {
-            self.lobes += 1;
-            if self.split {
-                self.two = Some(two.1);
-                return Some(two.0);
-            }
+        if let Some(sum) = halves.and_then(|(a, b)| self.lost_lobe(a, b)) {
+            return Some(sum);
         }
         match halves {
             Some((a, b)) if a + b <= timeout => Some(self.cell(a, b, [start, second])),
@@ -1236,37 +864,32 @@ impl<'a> Bits<'a> {
     /// `None` where the bit loop stops.
     ///
     /// A pair that holds a lost lobe is two bits where it is read so ([`Bits::lobe`]): the first
-    /// here and the second at the next call, which reads no pair. Neither is taken into the
-    /// window, whose pairs are one bit's.
+    /// here, and the second kept for the caller to take in front of the next bit
+    /// ([`Bits::second_of_two`]). Neither is taken into the window, whose pairs are one bit's.
     fn bit(&mut self, bit: usize, asked: bool) -> Option<bool> {
-        if let Some(second) = self.held.take() {
-            return Some(second);
-        }
         let pair = self.pair(bit, asked)?;
-        if let Some([first, second]) = self.two.take() {
-            self.held = Some(second);
-            self.decided += 2;
-            let saved = |one: bool| 2.0 * if one { self.scheme.one } else { self.scheme.zero };
-            self.read = [self.read[0] + pair, self.read[1] + saved(first) + saved(second)];
+        if let Some(first) = self.first_of_two(pair) {
             return Some(first);
         }
         Some(self.whole(pair))
     }
 
-    /// Whether a half-wave of `t` T-states is longer than any the saver writes in data
-    /// ([`Scheme::second_half_most`]), at the speed of the bits before it where they run slower
-    /// than the pilot, as [`Bits::cell`] takes it.
+    /// Bit `bit` by the reading its place asks for, and whether it is one read in front of the gap
+    /// behind the block ([`Bits::last_before_gap`]), which no bit follows; `None` where the bit
+    /// loop stops.
     ///
-    /// The bit loop stops where a pair lasts past its timeout: the signal was gone for longer
-    /// than any bit. It reads on through less: a hole the band-pass rings an edge into, 4,202
-    /// and 2,324 T of 2 ms, pairs with an 853 T and a 1,257 T half either side into two bits;
-    /// one the tracked baseline cuts in three, 659, 4,286 and 515 T, pairs in step as well; and
-    /// a lobe that never crossed leaves its two neighbours and itself one half-wave. Each such
-    /// pair is one bit to the loop where the tape held another number of them, so every bit
-    /// behind it is read out of its place, and the checksum says so.
-    fn no_half(&self, t: f64) -> bool {
-        let slower = if self.taken >= SPEED_BITS { self.bits_speed().max(1.0) } else { 1.0 };
-        t > self.speed.of(self.scheme.second_half_most) * slower
+    /// The second bit of a pair that holds a lost lobe is read already ([`Bits::bit`]) and comes
+    /// first. `last` says the bit is an asked length's last, read as a block's last
+    /// ([`Bits::final_bit`]); `asked` that a length was asked for.
+    fn next_bit(&mut self, bit: usize, last: bool, asked: bool) -> Option<(bool, bool)> {
+        if let Some(second) = self.second_of_two() {
+            return Some((second, false));
+        }
+        if let Some(one) = self.last_before_gap(bit) {
+            return Some((one, true));
+        }
+        let one = if last { self.final_bit(bit) } else { self.bit(bit, asked) };
+        one.map(|one| (one, false))
     }
 
     /// A 1 bit's half at the speed this block's bits have been read at: every pair read so far
@@ -1278,90 +901,6 @@ impl<'a> Bits<'a> {
         } else {
             self.speed.of(self.scheme.one)
         }
-    }
-
-    /// Bit `bit` read from its first half alone, where its second is the gap after the block:
-    /// `None` where it is not.
-    ///
-    /// The saver writes both halves of a bit through the same delay loops (`SA-BIT-1`, and
-    /// `SA-SET` for a 1, at 0511 to 0525), so they differ by a few instructions only, and one
-    /// half alone tells the bit. No half it writes in data is longer than a 1 bit's, so a second
-    /// half past [`Scheme::second_half_most`] is no data. It is the gap when what follows it is no data
-    /// either: the next block's pilot, silence past the bit loop's timeout, or the end of the
-    /// recording. That is a recording whose last half-wave settles into silence with no edge to
-    /// close it, or a pause level that never crosses zero, run together with it.
-    fn last_before_gap(&mut self, bit: usize) -> Option<bool> {
-        let first = self.half_before_gap(bit)?;
-        self.at += 1;
-        Some(self.one(2.0 * first))
-    }
-
-    /// The half-wave at the cursor where bit `bit` would be read from it alone, its second half
-    /// the gap ([`Bits::last_before_gap`]).
-    fn half_before_gap(&self, bit: usize) -> Option<f64> {
-        let half_wave =
-            |t: f64| (self.speed.of(GLITCH_MOST)..=self.speed.of(self.scheme.second_half_most)).contains(&t);
-        let first = self.pulses.get(self.at)?.tstates;
-        if !half_wave(first) {
-            return None;
-        }
-        let gap = match self.pulses.get(self.at + 1) {
-            None => true,
-            Some(second) => {
-                second.tstates > self.speed.of(self.scheme.second_half_most)
-                    && (self.at + 2 >= self.pulses.len()
-                        || second.tstates > self.speed.of(self.scheme.bit_timeout(bit))
-                        || pilot_run_at(self.pulses, self.at + 2, self.pilot_half, self.scheme))
-            }
-        };
-        gap.then_some(first)
-    }
-
-    /// Bit `bit` as the last of a block whose length is known, or `None` where the bit loop stops.
-    ///
-    /// No length behind it catches a misread, and a gap too short for a pause can stand where
-    /// its second half was: the signal settles into silence with no edge to close the half, or a
-    /// player's 1 ms pause level follows it. So the second half must prove itself: a data
-    /// half-wave, between the shortest half of a 0 bit's pair the ROM reads ([`GLITCH_MOST`])
-    /// and [`Scheme::second_half_most`], with no pilot run starting at it. Proven, the pair decides as
-    /// every other bit's does; otherwise the first half decides alone, and the pulse after it is
-    /// left to the gap.
-    ///
-    /// A pair can prove its second half and still not be the bit's: the saver closes the block
-    /// with a half-wave of its own ([`CLOSING_HALF`]), and where that lobe fades into the
-    /// silence a last 0's second half runs into it, 1,800 T, a half its pair proves, and pairs over
-    /// the threshold to a 1, as the ROM reads it. Its halves are no bit's, which the saver writes alike,
-    /// and the pair lies between the threshold and [`CLOSED_ZERO_MOST`], which no whole bit's does;
-    /// there, with the second half the longer by over half the closing half, the first decides.
-    fn final_bit(&mut self, bit: usize) -> Option<bool> {
-        let start = self.at;
-        let timeout = self.speed.of(self.scheme.bit_timeout(bit));
-        let first = self.half(timeout).filter(|&h| h <= timeout);
-        let Some(first) = first else {
-            self.at = start;
-            return None;
-        };
-        let second = self.pulses.get(self.at).map(|p| p.tstates);
-        let half_wave =
-            |t: f64| (self.speed.of(GLITCH_MOST)..=self.speed.of(self.scheme.second_half_most)).contains(&t);
-        if second.is_some_and(half_wave) && !pilot_run_at(self.pulses, self.at, self.pilot_half, self.scheme)
-        {
-            let at = self.at;
-            if let Some(pair) =
-                self.half(timeout).filter(|&h| first + h <= timeout).map(|h| self.cell(first, h, [start, at]))
-            {
-                let closed = pair > self.threshold()
-                    && pair <= self.speed.of(CLOSED_ZERO_MOST)
-                    && pair - 2.0 * first > self.speed.of(CLOSING_HALF / 2.0);
-                if closed {
-                    self.disturbed = false;
-                    return Some(self.one(2.0 * first));
-                }
-                return Some(self.whole(pair));
-            }
-            self.at = at;
-        }
-        Some(self.one(2.0 * first))
     }
 
     /// Whether the pair `pair` is a 1 bit, read at the threshold in force ([`Bits::threshold`]).
@@ -1438,31 +977,38 @@ pub(crate) struct Read {
     lobes: usize,
 }
 
+impl Read {
+    /// Takes the bits past the last whole byte for the block's last byte where its saver ends a
+    /// block inside one, and says how many bits of the last byte were read: 8 where they are left
+    /// out.
+    ///
+    /// A saver that ends its blocks in a checksum, or writes whole bytes, ends them on a byte: such
+    /// bits are none of the block's. Behind a whole block they are the boundary, such as a
+    /// recording's decay behind the saver's last edge, whose pulses pair into a bit, or the next
+    /// block's pilot where no pause comes between; behind a damaged one, bits of a rest that did
+    /// not read. A saver that writes neither ends a block where its bits end, inside a byte as often
+    /// as not: the bits are its last byte, filled with 0s.
+    fn last_byte(&mut self, scheme: &Scheme) -> u8 {
+        let boundary = scheme.checksum || scheme.whole_bytes;
+        let Some((last, n, after)) = self.remainder.filter(|_| !self.bytes.is_empty() && !boundary) else {
+            return 8;
+        };
+        self.bytes.push(last);
+        self.end = after;
+        n
+    }
+}
+
 /// How fast a block's bits ran, as [`Bits`] keeps it: its window of the last [`SPEED_BITS`]
 /// whole bits, how many were taken, and its pairs against the saver's timing.
 type Pace = ([f64; SPEED_BITS], usize, [f64; 2]);
 
-/// Whether `data` is a whole ROM block: a flag and at least a checksum, which holds.
-fn complete(data: &[u8]) -> bool {
-    proof::of(data) >= Proof::Trivial
-}
-
 /// A ROM header's length, flag and checksum included.
 const HEADER_LEN: usize = proof::HEADER_LEN;
 
-/// The half-waves of a byte: eight bits of two each.
+/// The half-waves of a byte: eight bits of two each, the fewest a byte read takes, since a folded
+/// glitch only adds pulses.
 pub(crate) const BYTE_PULSES: usize = 16;
-
-/// What the bit loop does with a pair one of whose halves is longer than any the saver writes
-/// ([`Bits::no_half`]).
-#[derive(Clone, Copy, PartialEq)]
-enum Long {
-    /// Reads it as one bit by its sum, as the loader's loop does.
-    Bit,
-    /// Reads it as the two bits it holds where it holds a lost lobe ([`Bits::lobe`]), and as
-    /// one bit where it holds none.
-    Lobe,
-}
 
 /// Bytes from pulse `at` on by `scheme`, at the speed `pilot_half` measures, until the bit loop
 /// stops ([`Bits::pair`]) or, with `until`, until the next pair would start there: for a reader
@@ -1519,6 +1065,76 @@ pub(crate) fn read_bits(
     Some((out, bits.at))
 }
 
+/// What the byte loop read ([`byte_loop`]).
+struct Loaded {
+    /// The whole bytes, and the pulse after the last.
+    bytes: Vec<u8>,
+    end: usize,
+    /// The bits read of the byte the loop stopped in, and how many bits it read in all.
+    byte: u8,
+    bit: usize,
+    /// The length the loop stopped at, if any: `expected`, or a header's 19.
+    gate: Option<usize>,
+}
+
+/// The byte loop (`LD-LOOP`, `05A9`, around `LD-8-BITS`, `05CA`) over `bits` from `start`: each
+/// bit shifted into its byte and each whole byte kept, until the length asked for is read or the
+/// bit loop stops.
+///
+/// `expected`, `runs_on` and `header_gate` are [`read_gated`]'s.
+fn byte_loop(
+    bits: &mut Bits,
+    start: Start,
+    expected: Option<usize>,
+    runs_on: bool,
+    header_gate: bool,
+) -> Loaded {
+    let (mut bytes, mut end) = (Vec::new(), start.pulse());
+    // A first bit of which one half-wave is left is read from it ([`merged`]).
+    let (mut byte, mut bit) = match start {
+        Start::Lone(half, _) => (u8::from(bits.one(2.0 * half)), 1usize),
+        Start::At(_) => (0u8, 0usize),
+    };
+    let mut gate = expected;
+    loop {
+        gate = flag_gate(gate, header_gate, &bytes);
+        if gate.is_some_and(|n| bytes.len() >= n) {
+            break;
+        }
+        // The asked length's last bit, where the signal runs on, is any other bit; a header's
+        // 19 are no ask, and the saver closes them.
+        let last =
+            gate.is_some_and(|n| bytes.len() + 1 == n) && bit % 8 == 7 && !(runs_on && gate == expected);
+        let Some((one, before_gap)) = bits.next_bit(bit, last, gate.is_some()) else {
+            break;
+        };
+        byte = byte << 1 | u8::from(one);
+        bit += 1;
+        if bit.is_multiple_of(8) {
+            bytes.push(byte);
+            byte = 0;
+            end = bits.at;
+        }
+        if before_gap {
+            break;
+        }
+    }
+    Loaded { bytes, end, byte, bit, gate }
+}
+
+/// The length the byte loop stops at once `bytes` are read: a header's 19 where they are a flag
+/// of 0x00 and `header_gate` is set, `gate` otherwise.
+///
+/// The ROM is told which flag to load (`LD-FLAG`, `05B3`) and asks for a header as flag 0x00 and
+/// its 17 bytes; a reader that is not told takes the flag for the ask ([`read_bytes`]).
+fn flag_gate(gate: Option<usize>, header_gate: bool, bytes: &[u8]) -> Option<usize> {
+    if header_gate && bytes.len() == 1 && bytes[0] == 0x00 {
+        Some(HEADER_LEN)
+    } else {
+        gate
+    }
+}
+
 /// Bytes from `start` until the bit loop stops ([`Bits::pair`]) or `expected` bytes are read,
 /// with `runs_on` whether the signal goes on behind them ([`read_asked`]) and `long` what a
 /// half-wave longer than any the saver writes is to the loop ([`Long`]). Every bit is read at the
@@ -1552,7 +1168,9 @@ fn read_bytes(
     read
 }
 
-/// [`read_bytes`], with `header_gate` whether a 0x00 flag stops the block at 19 bytes.
+/// [`read_bytes`], with `header_gate` whether a 0x00 flag stops the block at 19 bytes: what the
+/// byte loop reads ([`byte_loop`]), with a tape copier's 0x00 behind a header
+/// ([`Bits::stray_zero`]).
 #[allow(clippy::too_many_arguments)]
 fn read_gated(
     pulses: &[Pulse],
@@ -1565,78 +1183,19 @@ fn read_gated(
     scheme: &Scheme,
 ) -> Read {
     let mut bits = Bits::new(pulses, start.pulse(), pilot_half, scheme);
-    bits.split = long == Long::Lobe;
-    let (mut bytes, mut end) = (Vec::new(), start.pulse());
-    let mut byte = 0u8;
-    let mut bit = 0usize;
-    if let Start::Lone(half, _) = start {
-        byte = u8::from(bits.one(2.0 * half));
-        bit = 1;
-    }
-    let mut gate = expected;
-    loop {
-        if header_gate && bytes.len() == 1 && bytes[0] == 0x00 {
-            gate = Some(HEADER_LEN);
-        }
-        if gate.is_some_and(|n| bytes.len() >= n) {
-            break;
-        }
-        // The asked length's last bit, where the signal runs on, is any other bit; a header's
-        // 19 are no ask, and the saver closes them.
-        let last =
-            gate.is_some_and(|n| bytes.len() + 1 == n) && bit % 8 == 7 && !(runs_on && gate == expected);
-        // The second bit of a pair that holds a lost lobe is read already ([`Bits::bit`]).
-        let held = bits.held.take();
-        let before_gap = if held.is_some() { None } else { bits.last_before_gap(bit) };
-        let Some(one) = held.or(before_gap).or_else(|| {
-            if last {
-                bits.final_bit(bit)
-            } else {
-                bits.bit(bit, gate.is_some())
-            }
-        }) else {
-            break;
-        };
-        byte = byte << 1 | u8::from(one);
-        bit += 1;
-        if bit.is_multiple_of(8) {
-            bytes.push(byte);
-            byte = 0;
-            end = bits.at;
-        }
-        if before_gap.is_some() {
-            break;
-        }
-    }
-    // A tape copier that saves a header whole, its checksum included, has the ROM's saver add a
-    // checksum of its own: the bytes already add up to zero, so it is a 0x00. The ROM stops at
-    // the 19 bytes, and the byte behind them is read here so that its pulses stay in the
-    // block that owns them and the pause is measured from the true gap.
-    // Its last bit is the block's last, behind which the saver's closing half-wave lies
-    // ([`Bits::final_bit`]). A byte that is no stray zero is not the header's: what the probe
-    // read of it, the speed window above all (`pace`, which [`bits_end`] reads on from), is
-    // put back as the 19 bytes left it.
+    bits.read_long(long);
+    let Loaded { bytes, mut end, byte, bit, gate } =
+        byte_loop(&mut bits, start, expected, runs_on, header_gate);
+    // A tape copier's 0x00 behind a header's 19 bytes is read so that its pulses stay in the block
+    // that owns them ([`Bits::stray_zero`]). A byte that is none is not the header's: the pairs
+    // the probe counted asymmetric are left out with it.
     let (mut stray_zero, mut asymmetric) = (false, bits.asymmetric.clone());
     // The bits read near the threshold are the block's own: the probe's byte is none of it.
     let near = std::mem::take(&mut bits.near);
-    if gate == Some(HEADER_LEN) && proof::asks(&bytes).is_some() {
-        let kept = (bits.window, bits.taken, bits.read, bits.at, bits.ended);
-        // The probe's byte is read by its pairs' sums: a copier's 0x00 or none of the header's.
-        let (split, lobes) = (std::mem::take(&mut bits.split), bits.lobes);
-        let mut extra = 0u8;
-        let got = (bit..bit + 8).all(|b| {
-            let one =
-                if b == bit + 7 { bits.final_bit(b) } else { bits.pair(b, false).map(|p| bits.whole(p)) };
-            one.map(|one| extra = extra << 1 | u8::from(one)).is_some()
-        });
-        (bits.split, bits.lobes) = (split, lobes);
-        if got && extra == 0x00 {
-            end = bits.at;
-            stray_zero = true;
-            asymmetric = bits.asymmetric.clone();
-        } else {
-            (bits.window, bits.taken, bits.read, bits.at, bits.ended) = kept;
-        }
+    if gate == Some(HEADER_LEN) && proof::asks(&bytes).is_some() && bits.stray_zero(bit) {
+        end = bits.at;
+        stray_zero = true;
+        asymmetric = bits.asymmetric.clone();
     }
     // Short of a length a header asked for; a header's own 19 are no request.
     let short = expected.is_some_and(|n| bytes.len() < n) && gate == expected;
@@ -1653,49 +1212,7 @@ fn read_gated(
         asymmetric,
         near,
         pace: (bits.window, bits.taken, bits.read),
-        split: bits.split,
-        lobes: bits.lobes,
+        split: bits.lobes.split,
+        lobes: bits.lobes.met,
     }
-}
-
-/// Where the last whole byte ends that the bit loop reads from pulse `end` on, counting on from
-/// bit `read`, which the caller has read already.
-///
-/// Whole bytes only, as a block with no length ends: 1 to 7 bits behind the last are the boundary,
-/// such as a recording's decay behind the saver's last edge, whose pulses pair into a bit.
-///
-/// They end, as such a block does, where the next block's pilot starts, at the speed of the
-/// block's own last bits, `pace` ([`Read::pace`]), too: a header saved with no pause runs into
-/// its block's pilot, and flutter can carry that pilot out of a run measured against the
-/// header's leader, seconds before. The pairs read past the end move no speed: the pilot, read
-/// as bits, would move it to its own.
-fn bits_end(
-    pulses: &[Pulse],
-    end: usize,
-    read: usize,
-    pilot_half: f64,
-    pace: Pace,
-    scheme: &Scheme,
-) -> usize {
-    let mut bits = Bits::new(pulses, end, pilot_half, scheme);
-    (bits.window, bits.taken, bits.read) = pace;
-    let (mut bit, mut whole) = (read, end);
-    while bits.pair(bit, false).is_some() {
-        bit += 1;
-        if bit.is_multiple_of(8) {
-            whole = bits.at;
-        }
-    }
-    whole
-}
-
-/// Where the run the leader locked on begins, the pair at `first_checked` in it: back over every
-/// pulse before it that the sync loop would take as more pilot ([`Scheme::pilot_pulse`]), no
-/// further than `floor`.
-fn lock_start(pulses: &[Pulse], floor: usize, first_checked: usize, scheme: &Scheme) -> usize {
-    let mut i = first_checked;
-    while i > floor && scheme.pilot_pulse(pulses[i - 1].tstates) {
-        i -= 1;
-    }
-    i
 }

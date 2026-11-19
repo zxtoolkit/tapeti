@@ -15,7 +15,7 @@
 //! reading prevails wherever no reading proves more than it or displaces it at the right phase
 //! (`Boundary::half_a_bit_out`), and wherever nothing answers.
 
-use super::{read_bytes, Long, Look, Scheme, Speed, Start, BYTE_PULSES, GLITCH_MOST, HALF_CREST};
+use super::{read_bytes, Long, Scheme, Speed, Start, BYTE_PULSES, GLITCH_MOST, HALF_CREST};
 use crate::fallback::TONE_RUN;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
@@ -75,7 +75,7 @@ const FIT_BITS: usize = 96;
 /// ([`WIDTH`]) may be where the pilot ends, in order, up to `anchor`; the ROM's own sync ends
 /// the search. A pulse with the pilot running on behind it, there or behind bits that read as
 /// the pilot does, all 1s, is not where the pilot ends, but a glitch inside it
-/// ([`super::look_for_pilot`]), whatever form its length fits.
+/// ([`look_for_pilot`]), whatever form its length fits.
 pub(super) fn bits_start(
     pulses: &[Pulse],
     from: usize,
@@ -104,10 +104,9 @@ pub(super) fn bits_start(
         rom_rank: OnceCell::new(),
     };
     let to = anchor.min(pulses.len().saturating_sub(1));
-    // How the last look through the 1s from a pulse of each parity ended ([`super::look_for_pilot`]);
-    // a later pulse of that parity ends it the same way. The sync loop reads on through a block that
-    // is all pilot to it, and every pair of a slow one can read as a 1 bit, on to the recording's
-    // end where the recording ends inside the block.
+    // How the last look through the 1s from a pulse of each parity ended ([`Look`]); a later pulse
+    // of that parity ends it the same way. The sync loop reads on through a block that is all pilot
+    // to it, and every pair of a slow one can read as a 1 bit, to the end of a recording that ends in it.
     let mut looked: [Option<Look>; 2] = [None, None];
     for b in from..=to {
         if b < anchor && boundary.pilot(b) {
@@ -120,7 +119,7 @@ pub(super) fn bits_start(
             Some(Look::Ended(None)) => true,
             Some(Look::Ended(Some(k))) if at <= k => false,
             _ => {
-                let look = super::look_for_pilot(pulses, at, pilot_half, true, scheme);
+                let look = look_for_pilot(pulses, at, pilot_half, scheme);
                 let runs_on = match look {
                     Look::Found(_) => true,
                     Look::Stopped(_) => false,
@@ -141,6 +140,71 @@ pub(super) fn bits_start(
         }
     }
     None
+}
+
+/// How [`look_for_pilot`] ended.
+///
+/// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
+/// an even count from where it began, so a look through the 1s from a later pulse at the same
+/// parity reads the same pairs on to the same pulse and ends there the same way: where it found
+/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it;
+/// where it went on to the recording's end, from any, and through 1s to the end as well unless the
+/// first pair it read as no 1 bit lies at or behind that pulse. A caller that looks from every
+/// pulse of a long run of 1s need not read the run again from each ([`bits_start`]).
+enum Look {
+    /// A pilot run starts at this pulse, the first looked at that one does.
+    Found(usize),
+    /// None does, and the look stopped at this pulse: a pair that reads as no 1 bit, at an even
+    /// count of half-waves from where it began, behind the byte.
+    Stopped(usize),
+    /// It went on through the 1s to the recording's end; the first pair from where it began, at an
+    /// even count, that reads as no 1 bit, where one does: the 1s ran to the end where none does.
+    Ended(Option<usize>),
+}
+
+/// Whether a pilot run ([`super::pilot_run_at`]) starts at any of the half-waves of a byte from
+/// pulse `at` on, or further on while their pairs read as 1 bits: where bits read from `at` would
+/// be the pilot they were taken in.
+///
+/// A ROM block holds a flag and a checksum at least, so the next block's pilot cannot start
+/// inside its first byte, and a pilot run is no data. Bits that begin there begin at a glitch
+/// inside a pilot, which spoils the half-waves behind it too, so the run is looked for at each
+/// of the byte's. A pilot read as bits reads as 1s, and a glitch can spoil more than a byte;
+/// but so does a block of nothing but 0xFF bytes saved with no pause, behind a sync pair that
+/// says a block is there. The run is looked for on through the 1s all the same: the sync here
+/// was not read but inferred ([`bits_start`]), and its reading must bear it out; and 1s to the
+/// end of the recording are the pilot too, one that the recording ends inside.
+///
+/// The look says where it found a pilot run or stopped.
+///
+/// Every half-wave it looks at lies in front of that pulse, and every pair it reads as a 1 bit at
+/// an even count from where it began, so a look through the 1s from a later pulse at the same
+/// parity reads the same pairs on to the same pulse and ends there the same way: where it found
+/// the run, from any pulse up to it; where it stopped, from any whose byte lies in front of it;
+/// where it went on to the recording's end, from any, and through 1s to the end as well unless the
+/// first pair it read as no 1 bit lies at or behind that pulse. A caller that looks from every
+/// pulse of a long run of 1s need not read the run again from each ([`bits_start`]).
+fn look_for_pilot(pulses: &[Pulse], at: usize, pilot_half: f64, scheme: &Scheme) -> Look {
+    let speed = scheme.speed(pilot_half);
+    let one = |k: usize| {
+        pulses.get(k..k + 2).is_some_and(|p| {
+            let pair = p[0].tstates + p[1].tstates;
+            pair > speed.of(scheme.one_above) && pair <= speed.of(scheme.bit_timeout(1))
+        })
+    };
+    let mut k = 0;
+    loop {
+        if at + k + TONE_RUN > pulses.len() {
+            return Look::Ended((at..pulses.len().saturating_sub(1)).step_by(2).find(|&k| !one(k)));
+        }
+        if super::pilot_run_at(pulses, at + k, pilot_half, scheme) {
+            return Look::Found(at + k);
+        }
+        k += 1;
+        if k >= BYTE_PULSES && k.is_multiple_of(2) && !one(at + k) {
+            return Look::Stopped(at + k);
+        }
+    }
 }
 
 /// What every reading behind one leader shares.

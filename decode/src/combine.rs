@@ -351,6 +351,12 @@ pub enum Source {
 /// from [`Proof::Checksum`] up, a turbo loader's block whose own check holds among them
 /// ([`checked`]). At one rank the fields below break the tie in the order they are declared, the
 /// first to differ deciding, and where all agree the reading kept prevails.
+///
+/// Each field weighs one way a block's bits can be read wrong:
+/// - `clear`: bits read near the threshold between a 0 and a 1 (`clear_in_dispute`).
+/// - `asymmetric`: pairs no saver writes, which a lost lobe or a late kind of edge leaves (`Bits::cell`).
+/// - `unsplit`: a pair that holds a lost lobe read as its two bits (`framing/lobe.rs`).
+/// - `rom_sync`: a sync pair merged into a neighbour or past the ROM's window (`framing/merged.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     Silence,
@@ -412,8 +418,14 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
     if donors.is_empty() {
         return;
     }
-    let kept = base.clone();
-    let readings: Vec<&Decoded> = std::iter::once(&kept).chain(donors.iter().map(|&(_, d)| d)).collect();
+    // Where each reading, the one kept as it was read and every donor, starts a block of bytes: raw
+    // signal one of them starts a block in stays raw signal (`raw_around`).
+    let starts: Vec<f64> = std::iter::once(&*base)
+        .chain(donors.iter().map(|&(_, d)| d))
+        .flat_map(|r| {
+            (0..r.blocks.len()).filter(|&k| image(&r.blocks[k]).is_some()).map(|k| r.extents[k].start)
+        })
+        .collect();
     for &(source, donor) in donors {
         let mut j = 0;
         while j < donor.blocks.len() {
@@ -430,14 +442,14 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
                 for (n, &k) in data.iter().enumerate() {
                     let (_, run) = run_at(base, &donor.extents[k], Within::Block);
                     if n == 0 || run.clone().any(|i| image(&base.blocks[i]).is_some()) {
-                        merge_unit(base, source, donor, k..k + 1, &readings, Within::Block);
+                        merge_unit(base, source, donor, k..k + 1, &starts, Within::Block);
                     } else {
-                        merge_unit(base, source, donor, data[n - 1] + 1..k + 1, &readings, Within::Lacked);
+                        merge_unit(base, source, donor, data[n - 1] + 1..k + 1, &starts, Within::Lacked);
                     }
                 }
             } else {
                 // A part ranks by the best of its blocks of data and enters whole, framing and data.
-                merge_unit(base, source, donor, unit, &readings, Within::Whole);
+                merge_unit(base, source, donor, unit, &starts, Within::Whole);
             }
         }
     }
@@ -516,21 +528,25 @@ fn part_rank(d: &Decoded, unit: &Range<usize>) -> Rank {
 /// Merges `donor`'s blocks `unit` into `base`, as [`merge`] says: one block, a whole part, or a
 /// block of data of a part `base` holds too, alone or with the framing in front of it (`within`),
 /// and says where the first of them now lies; `None` where they did not enter.
+///
+/// In this order: what the unit brings, the run of `base` at its place ([`run_at`]), an overrun
+/// kept behind its own block, where each of the two sits on the ladder ([`Unit::rank`],
+/// [`base_rank`]) and how two readings of one block weigh against each other ([`weighed`]),
+/// whether it enters ([`enters`]), the run with an overrun behind it it replaces
+/// ([`with_overrun`]), the raw signal at either side that stays ([`raw_around`]), the blocks put
+/// in ([`read_otherwise`] at a tie, [`Unit::blocks_in`] otherwise), and then `base` around them
+/// and what is said ([`Unit::say`]).
 fn merge_unit(
     base: &mut Decoded,
     source: Source,
     donor: &Decoded,
     unit: Range<usize>,
-    readings: &[&Decoded],
+    starts: &[f64],
     within: Within,
 ) -> Option<usize> {
-    let j = unit.start;
-    let part = unit.len() > 1;
-    let span = span_of(donor, &unit);
-    let joined: Option<Vec<u8>> = part
-        .then(|| unit.clone().filter_map(|k| image(&donor.blocks[k])).flatten().copied().collect::<Vec<u8>>())
-        .filter(|d| !d.is_empty());
-    let data: Option<&[u8]> = if part { joined.as_deref() } else { image(&donor.blocks[j]) };
+    let u = Unit::of(donor, unit);
+    let (j, part, span) = (u.blocks.start, u.part(), u.span);
+    let data = u.data();
     let raw = !part && matches!(donor.blocks[j].body, Body::Csw { .. } | Body::Direct { .. });
     // Raw signal enters from another channel only: a stereo recording can hold a segment, such as a
     // custom loader's data, on one track alone, while one channel's two baselines read the same samples.
@@ -540,34 +556,220 @@ fn merge_unit(
     let (before, run) = run_at(base, &span, within);
     // An overrun is said of the block in front, the donor's own reading of its tail, where `base`
     // read that block to its own end; it goes only behind that block taken from the donor.
-    let taken = |b: usize| {
-        base.findings.iter().any(|f| match (f, source) {
-            (Finding::FromChannel { block, channel }, Source::Channel(c)) => *block == b && *channel == c,
-            (Finding::FromBaseline { block, baseline }, Source::Baseline(a)) => *block == b && *baseline == a,
-            (Finding::BandPass { block }, Source::BandPass) => *block == b,
-            _ => false,
-        })
-    };
-    if donor.findings.contains(&Finding::Overrun { block: j }) && !before.is_some_and(taken) {
+    if donor.findings.contains(&Finding::Overrun { block: j })
+        && !before.is_some_and(|b| taken(base, b, source))
+    {
         return None;
     }
-    let mut there = match data {
-        None => Rank::Unproven,
-        Some(_) if part => part_rank(donor, &unit),
-        Some(_) if read(&donor.blocks[j]).is_some() => turbo_rank(donor, j),
-        Some(d) => {
-            // Ranked there between `base`'s neighbouring blocks of data.
-            let front = base.blocks[..run.start].iter().rev().find_map(standard);
-            let behind = base.blocks[run.end..].iter().find_map(standard);
-            let proof = donor.proof_of(j, proof::between(front, d, behind));
-            if proof >= Proof::Checksum {
-                rank_of(donor, j, proof)
-            } else {
-                return None;
+    let there = u.rank(base, &run)?;
+    let here = base_rank(base, before, &run, &span);
+    let single = (run.len() == 1).then(|| image(&base.blocks[run.start])).flatten();
+    let (here, there) = match (data, single) {
+        (Some(d), Some(b)) => weighed(base, run.start, b, &u, d, here, there),
+        _ => (here, there),
+    };
+    let Entry { tie, by_loader } = enters(base, &u, before, &run, single, here, there)?;
+    let run = with_overrun(base, run, tie, &span);
+    let (head, tail) = raw_around(base, &run, tie, &span, starts);
+    let at = run.start + usize::from(head.is_some());
+    let with: Vec<(Block, Extent)> = if tie {
+        vec![read_otherwise(base, &u, at, by_loader)]
+    } else {
+        u.blocks_in(base, &run, tail.is_some())
+    };
+    let start = with[0].1.start;
+    if let (false, Some(b)) = (tie, before) {
+        end_pause_at(base, b, head.as_ref().map_or(start, |h| h.1.start));
+    }
+    if !tie && before.is_none() && run.clone().all(|k| is_pause(&base.blocks[k])) {
+        // Put before the first block, it is the block whose pilot `base` heard in the lead-in and
+        // did not read. Behind a block such a pilot is raw signal, which the finding names
+        // (`Loss::Pilot`) and which goes with it where a block enters over it.
+        base.findings.retain(|f| !matches!(f, Finding::Lost { block: None, what: Loss::Pilot, .. }));
+    }
+    lead_in_to(base, start);
+    let pieces = (head.is_some(), tail.is_some());
+    let behind = at + with.len();
+    let with_end = with.last().map_or(start, |(_, e)| e.signal_end);
+    splice_into(base, run, head.into_iter().chain(with).chain(tail).collect());
+    let mut at = at;
+    if let (Within::Lacked, Some(ge)) =
+        (within, before.filter(|&b| matches!(base.blocks[b].body, Body::GroupEnd)))
+    {
+        group_end_behind(base, ge, behind, with_end);
+        at -= 1;
+    }
+    u.say(base, source, pieces, at, behind);
+    Some(at)
+}
+
+/// A unit of a donor's blocks as [`merge_unit`] weighs it against `base`.
+struct Unit<'a> {
+    donor: &'a Decoded,
+    /// Its blocks in `donor`.
+    blocks: Range<usize>,
+    /// Where they lie ([`span_of`]).
+    span: Extent,
+    /// The bytes of a part's blocks of data, joined; `None` for a block alone, and for a part that
+    /// holds none.
+    joined: Option<Vec<u8>>,
+}
+
+impl<'a> Unit<'a> {
+    /// `donor`'s blocks `blocks`.
+    fn of(donor: &'a Decoded, blocks: Range<usize>) -> Unit<'a> {
+        let span = span_of(donor, &blocks);
+        let joined: Option<Vec<u8>> = (blocks.len() > 1)
+            .then(|| {
+                blocks.clone().filter_map(|k| image(&donor.blocks[k])).flatten().copied().collect::<Vec<u8>>()
+            })
+            .filter(|d| !d.is_empty());
+        Unit { donor, blocks, span, joined }
+    }
+
+    /// Whether it is a part, more than one block.
+    fn part(&self) -> bool {
+        self.blocks.len() > 1
+    }
+
+    /// Its bytes: a part's blocks of data joined, a block's own; `None` for raw signal.
+    fn data(&self) -> Option<&[u8]> {
+        if self.part() {
+            self.joined.as_deref()
+        } else {
+            image(&self.donor.blocks[self.blocks.start])
+        }
+    }
+
+    /// Where it sits on the `Rank` ladder: a part by the best of its blocks of data, a turbo
+    /// loader's block by its check, a standard block by its proof between `base`'s neighbouring
+    /// blocks of data at `run`. `None` where a standard block proves less than a checksum there,
+    /// which does not enter.
+    fn rank(&self, base: &Decoded, run: &Range<usize>) -> Option<Rank> {
+        let (donor, j) = (self.donor, self.blocks.start);
+        Some(match self.data() {
+            None => Rank::Unproven,
+            Some(_) if self.part() => part_rank(donor, &self.blocks),
+            Some(_) if read(&donor.blocks[j]).is_some() => turbo_rank(donor, j),
+            Some(d) => {
+                // Ranked there between `base`'s neighbouring blocks of data.
+                let front = base.blocks[..run.start].iter().rev().find_map(standard);
+                let behind = base.blocks[run.end..].iter().find_map(standard);
+                let proof = donor.proof_of(j, proof::between(front, d, behind));
+                if proof >= Proof::Checksum {
+                    rank_of(donor, j, proof)
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+
+    /// Its blocks as they enter in place of `run`, the last that plays a pause given the one the
+    /// segment leaves, as a block alone does; `tail` where raw signal stays behind it.
+    fn blocks_in(&self, base: &Decoded, run: &Range<usize>, tail: bool) -> Vec<(Block, Extent)> {
+        let span = self.span;
+        let mut with: Vec<(Block, Extent)> =
+            self.blocks.clone().map(|k| (self.donor.blocks[k].clone(), self.donor.extents[k])).collect();
+        // The last block that plays a pause takes the one the segment leaves, as a block alone does.
+        let last = with.iter().rposition(|(b, _)| pause_of(b).is_some()).unwrap_or(0);
+        let (block, extent) = &mut with[last];
+        if tail {
+            // The raw signal behind it starts where its signal ends.
+            if let Some(pause) = pause_mut(block) {
+                *pause = 0;
+            }
+            extent.end = extent.signal_end;
+        } else {
+            match run.clone().next_back().filter(|&k| !is_pause(&base.blocks[k])) {
+                Some(k) => {
+                    let end = base.extents[k].end.max(span.signal_end);
+                    if let Some(pause) = pause_mut(block) {
+                        *pause = ms_of_samples(end - span.signal_end, base.rate_hz);
+                    }
+                    extent.end = end;
+                }
+                // Into silence it comes as the donor has it, its pause ending where `base`'s next
+                // block starts, so that nothing after it moves.
+                None => {
+                    if let Some(next) = base.extents.get(run.end).map(|e| e.start.max(span.signal_end)) {
+                        if next < span.end {
+                            if let Some(pause) = pause_mut(block) {
+                                *pause = ms_of_samples(next - span.signal_end, base.rate_hz);
+                            }
+                            extent.end = next;
+                        }
+                    }
+                }
             }
         }
-    };
-    let mut here = run.clone().filter_map(|i| rank_at(base, i)).max().unwrap_or_else(|| {
+        with
+    }
+
+    /// Says in `base` what the unit, put in at `at`, brings: the raw signal left at either side
+    /// (`pieces`, the one behind at `behind`), what the donor said of its blocks, and where each
+    /// came from.
+    fn say(&self, base: &mut Decoded, source: Source, pieces: (bool, bool), at: usize, behind: usize) {
+        let (donor, unit, part) = (self.donor, &self.blocks, self.part());
+        if pieces.0 {
+            base.findings.push(Finding::RawSignal { block: at - 1 });
+        }
+        if pieces.1 {
+            base.findings.push(Finding::RawSignal { block: behind });
+        }
+        for f in &donor.findings {
+            let said = matches!(
+                f,
+                Finding::RawSignal { .. }
+                    | Finding::MergedSync { .. }
+                    | Finding::ShortLeader { .. }
+                    | Finding::Overrun { .. }
+                    | Finding::StrayZero { .. }
+                    | Finding::PartialFinalByte { .. }
+                    | Finding::Asymmetric { .. }
+                    | Finding::NearThreshold { .. }
+                    | Finding::LostLobe { .. }
+                    | Finding::Loader { .. }
+                    | Finding::ReadBy { .. }
+                    | Finding::Measured { .. }
+                    | Finding::BadChecksum { .. }
+            );
+            let about = f.block().filter(|k| unit.contains(k));
+            if let (true, Some(k)) = (said, about) {
+                let mut f = f.clone();
+                *f.block_mut().expect("about a block") = at + (k - unit.start);
+                base.findings.push(f);
+            }
+        }
+        // A block alone is reported as placed; of a part, each block of data.
+        let placed = unit.clone().filter(|&k| !part || image(&donor.blocks[k]).is_some());
+        for k in placed {
+            let block = at + (k - unit.start);
+            base.findings.push(match source {
+                Source::Channel(channel) => Finding::FromChannel { block, channel },
+                Source::Baseline(baseline) => Finding::FromBaseline { block, baseline },
+                Source::BandPass => Finding::BandPass { block },
+            });
+        }
+    }
+}
+
+/// Whether `base`'s block `b` was taken from `source` ([`Finding::FromChannel`],
+/// [`Finding::FromBaseline`], [`Finding::BandPass`]).
+fn taken(base: &Decoded, b: usize, source: Source) -> bool {
+    base.findings.iter().any(|f| match (f, source) {
+        (Finding::FromChannel { block, channel }, Source::Channel(c)) => *block == b && *channel == c,
+        (Finding::FromBaseline { block, baseline }, Source::Baseline(a)) => *block == b && *baseline == a,
+        (Finding::BandPass { block }, Source::BandPass) => *block == b,
+        _ => false,
+    })
+}
+
+/// Where `base`'s run `run` at a unit's place `span` sits on the `Rank` ladder: its best block
+/// that ranks, or silence where it holds nothing but pauses, or the pause of `before` playing into
+/// the span, and no raw signal; `Rank::Unproven` otherwise.
+fn base_rank(base: &Decoded, before: Option<usize>, run: &Range<usize>, span: &Extent) -> Rank {
+    run.clone().filter_map(|i| rank_at(base, i)).max().unwrap_or_else(|| {
         let pause_into = before.is_some_and(|b| {
             pause_of(&base.blocks[b]).is_some_and(|p| p > 0) && base.extents[b].end > span.start
         });
@@ -578,9 +780,21 @@ fn merge_unit(
         } else {
             Rank::Unproven
         }
-    });
-    let single = (run.len() == 1).then(|| image(&base.blocks[run.start])).flatten();
-    if let (Rank::Proven { rom_sync, .. }, Some(d), Some(b)) = (&mut here, data, single) {
+    })
+}
+
+/// `here` and `there`, the ranks of two readings of one block, as each weighs against the other:
+/// `base`'s block at `i`, the run's one block, of bytes `b`, and `u`'s bytes `d`.
+fn weighed(
+    base: &Decoded,
+    i: usize,
+    b: &[u8],
+    u: &Unit,
+    d: &[u8],
+    mut here: Rank,
+    mut there: Rank,
+) -> (Rank, Rank) {
+    if let Rank::Proven { rom_sync, .. } = &mut here {
         // A form of the sync risks a reading out of step, which differs from the true one in
         // nearly every byte; two readings that differ in a few have the same start, and their
         // syncs say nothing about which is right.
@@ -590,13 +804,37 @@ fn merge_unit(
         }
     }
     // The bits the two readings differ in are judged first, by which read them clear of the threshold.
-    if let (false, Some(d), Some(b)) = (part, data, single) {
-        match clear_in_dispute(base, run.start, b, donor, j, d) {
+    if !u.part() {
+        match clear_in_dispute(base, i, b, u.donor, u.blocks.start, d) {
             Some(true) => here = here.near(),
             Some(false) => there = there.near(),
             None => {}
         }
     }
+    (here, there)
+}
+
+/// How a unit that enters `base` takes its place.
+struct Entry {
+    /// The block `base` holds, read otherwise: it keeps its place and takes the unit's bytes.
+    tie: bool,
+    /// The loader's reading of the same bytes over the ROM's: the unit's block takes the place.
+    by_loader: bool,
+}
+
+/// Whether `u` enters `base` over the run `run` at its place, `before` the block in front of it,
+/// `single` the run's bytes where it is one block of them, and the two ranks: `here` `base`'s,
+/// `there` the unit's; and how.
+fn enters(
+    base: &Decoded,
+    u: &Unit,
+    before: Option<usize>,
+    run: &Range<usize>,
+    single: Option<&[u8]>,
+    here: Rank,
+    there: Rank,
+) -> Option<Entry> {
+    let (donor, j, part, span, data) = (u.donor, u.blocks.start, u.part(), &u.span, u.data());
     // A part is never the same block read otherwise: at one rank the part `base` holds stands.
     let tie = match (here, there) {
         _ if part => false,
@@ -653,14 +891,16 @@ fn merge_unit(
                 }
                 Rank::Silence => false,
             };
-    if !enters {
-        return None;
-    }
-    let tie = tie && !takes_overrun;
-    // The base's overrun behind the block it replaces is that reading's own tail, read on past
-    // the length where its bits slipped; where it starts inside this block's signal, it goes with
-    // the block.
-    let run = match run.end {
+    enters.then_some(Entry { tie: tie && !takes_overrun, by_loader })
+}
+
+/// `run`, with the overrun behind it where a unit at `span` that is no `tie` replaces it.
+///
+/// The base's overrun behind the block it replaces is that reading's own tail, read on past
+/// the length where its bits slipped; where it starts inside this block's signal, it goes with
+/// the block.
+fn with_overrun(base: &Decoded, run: Range<usize>, tie: bool, span: &Extent) -> Range<usize> {
+    match run.end {
         k if !tie
             && k < base.blocks.len()
             && base.findings.contains(&Finding::Overrun { block: k })
@@ -669,20 +909,26 @@ fn merge_unit(
             run.start..k + 1
         }
         _ => run,
-    };
-    // Raw signal the run holds beyond this block's own segment stays raw signal where it is
-    // shaped like a block, or some other reading starts a block of bytes in it; otherwise it
-    // plays as the pause.
+    }
+}
+
+/// The raw signal of `base`'s run `run` that stays at either side of a unit at `span`, the head in
+/// front of it and the tail behind; none at a `tie`.
+///
+/// Raw signal the run holds beyond this block's own segment stays raw signal where it is
+/// shaped like a block, or a reading starts a block of bytes in it (`starts`, from every reading
+/// [`merge`] weighs); otherwise it plays as the pause.
+#[allow(clippy::type_complexity)]
+fn raw_around(
+    base: &Decoded,
+    run: &Range<usize>,
+    tie: bool,
+    span: &Extent,
+    starts: &[f64],
+) -> (Option<(Block, Extent)>, Option<(Block, Extent)>) {
     let tol = POSITION_TOL.min((span.signal_end - span.start) / 4.0);
     let raw = |k: usize| matches!(base.blocks[k].body, Body::Csw { .. });
-    let holds = |e: &Extent| {
-        readings.iter().any(|r| {
-            (0..r.blocks.len()).any(|k| {
-                let start = r.extents[k].start;
-                image(&r.blocks[k]).is_some() && e.start <= start && start < e.signal_end
-            })
-        })
-    };
+    let holds = |e: &Extent| starts.iter().any(|&start| e.start <= start && start < e.signal_end);
     let signal = |piece: Option<(Block, Extent, bool)>| {
         piece.filter(|(_, e, shaped)| *shaped || holds(e)).map(|(b, e, _)| (b, e))
     };
@@ -695,141 +941,52 @@ fn merge_unit(
         .find(|&k| !is_pause(&base.blocks[k]))
         .filter(|&k| !tie && raw(k) && base.extents[k].signal_end > span.signal_end + tol)
         .and_then(|k| signal(cut(&base.blocks[k], base.extents[k], base.rate_hz, span.signal_end..)));
-    let at = run.start + usize::from(head.is_some());
-    let with: Vec<(Block, Extent)> = if tie {
-        // The block kept, read otherwise: with the donor's bytes, and as the donor's block where
-        // the loader's prevails over the ROM's.
-        let mut block = if by_loader { donor.blocks[j].clone() } else { base.blocks[at].clone() };
-        if let (true, Some(pause), Some(kept)) =
-            (by_loader, pause_of(&base.blocks[at]), pause_mut(&mut block))
-        {
-            *kept = pause;
-        }
-        if let (Some(bytes), Some(d)) = (image_mut(&mut block), data) {
-            *bytes = d.to_vec();
-        }
-        vec![(block, base.extents[at])]
-    } else {
-        let mut with: Vec<(Block, Extent)> =
-            unit.clone().map(|k| (donor.blocks[k].clone(), donor.extents[k])).collect();
-        // The last block that plays a pause takes the one the segment leaves, as a block alone does.
-        let last = with.iter().rposition(|(b, _)| pause_of(b).is_some()).unwrap_or(0);
-        let (block, extent) = &mut with[last];
-        if tail.is_some() {
-            // The raw signal behind it starts where its signal ends.
-            if let Some(pause) = pause_mut(block) {
-                *pause = 0;
-            }
-            extent.end = extent.signal_end;
-        } else {
-            match run.clone().next_back().filter(|&k| !is_pause(&base.blocks[k])) {
-                Some(k) => {
-                    let end = base.extents[k].end.max(span.signal_end);
-                    if let Some(pause) = pause_mut(block) {
-                        *pause = ms(end - span.signal_end, base.rate_hz);
-                    }
-                    extent.end = end;
-                }
-                // Into silence it comes as the donor has it, its pause ending where `base`'s next
-                // block starts, so that nothing after it moves.
-                None => {
-                    if let Some(next) = base.extents.get(run.end).map(|e| e.start.max(span.signal_end)) {
-                        if next < span.end {
-                            if let Some(pause) = pause_mut(block) {
-                                *pause = ms(next - span.signal_end, base.rate_hz);
-                            }
-                            extent.end = next;
-                        }
-                    }
-                }
-            }
-        }
-        with
-    };
-    let start = with[0].1.start;
-    if let (false, Some(b)) = (tie, before) {
-        end_pause_at(base, b, head.as_ref().map_or(start, |h| h.1.start));
+    (head, tail)
+}
+
+/// `base`'s block at `at` read otherwise, with `u`'s bytes, and as `u`'s block where the loader's
+/// prevails over the ROM's (`by_loader`), keeping `base`'s pause.
+fn read_otherwise(base: &Decoded, u: &Unit, at: usize, by_loader: bool) -> (Block, Extent) {
+    // The block kept, read otherwise: with the donor's bytes, and as the donor's block where
+    // the loader's prevails over the ROM's.
+    let mut block = if by_loader { u.donor.blocks[u.blocks.start].clone() } else { base.blocks[at].clone() };
+    if let (true, Some(pause), Some(kept)) = (by_loader, pause_of(&base.blocks[at]), pause_mut(&mut block)) {
+        *kept = pause;
     }
-    if !tie && before.is_none() && run.clone().all(|k| is_pause(&base.blocks[k])) {
-        // Put before the first block, it is the block whose pilot `base` heard in the lead-in and
-        // did not read. Behind a block such a pilot is raw signal, which the finding names
-        // (`Loss::Pilot`) and which goes with it where a block enters over it.
-        base.findings.retain(|f| !matches!(f, Finding::Lost { block: None, what: Loss::Pilot, .. }));
+    if let (Some(bytes), Some(d)) = (image_mut(&mut block), u.data()) {
+        *bytes = d.to_vec();
     }
-    // The first block of a recording `base` read none of leaves it a lead-in again, up to that
-    // block, its pulses those `base` heard in the whole of it.
+    (block, base.extents[at])
+}
+
+/// Makes a recording `base` read no block of a lead-in again, up to `start`, where the first block
+/// put in starts, its pulses those `base` heard in the whole of it ([`Finding::NoBlock`]).
+fn lead_in_to(base: &mut Decoded, start: f64) {
     for f in &mut base.findings {
         if let Finding::NoBlock { pulses, .. } = *f {
             let ms = (start.max(0.0) / f64::from(base.rate_hz) * 1000.0).round() as u64;
             *f = Finding::LeadIn { ms, pulses };
         }
     }
-    let pieces = (head.is_some(), tail.is_some());
-    let behind = at + with.len();
-    let with_end = with.last().map_or(start, |(_, e)| e.signal_end);
-    splice_into(base, run, head.into_iter().chain(with).chain(tail).collect());
-    let mut at = at;
-    if let (Within::Lacked, Some(ge)) =
-        (within, before.filter(|&b| matches!(base.blocks[b].body, Body::GroupEnd)))
-    {
-        // `base`'s chain ended in front: its group's end moves behind the sub-block put in, to
-        // where its signal ends, and the blocks between come forward one place.
-        let block = base.blocks.remove(ge);
-        base.extents.remove(ge);
-        for f in &mut base.findings {
-            if let Some(b) = f.block_mut() {
-                if *b == ge {
-                    *b = behind - 1;
-                } else if *b > ge && *b < behind {
-                    *b -= 1;
-                }
+}
+
+/// Moves `base`'s group end at `ge`, where its chain ended in front of a sub-block put in, behind
+/// it, to `behind - 1`, where its signal ends at `with_end`; the blocks between come forward one
+/// place.
+fn group_end_behind(base: &mut Decoded, ge: usize, behind: usize, with_end: f64) {
+    let block = base.blocks.remove(ge);
+    base.extents.remove(ge);
+    for f in &mut base.findings {
+        if let Some(b) = f.block_mut() {
+            if *b == ge {
+                *b = behind - 1;
+            } else if *b > ge && *b < behind {
+                *b -= 1;
             }
         }
-        base.blocks.insert(behind - 1, block);
-        base.extents.insert(behind - 1, Extent { start: with_end, signal_end: with_end, end: with_end });
-        at -= 1;
     }
-    if pieces.0 {
-        base.findings.push(Finding::RawSignal { block: at - 1 });
-    }
-    if pieces.1 {
-        base.findings.push(Finding::RawSignal { block: behind });
-    }
-    for f in &donor.findings {
-        let said = matches!(
-            f,
-            Finding::RawSignal { .. }
-                | Finding::MergedSync { .. }
-                | Finding::ShortLeader { .. }
-                | Finding::Overrun { .. }
-                | Finding::StrayZero { .. }
-                | Finding::PartialFinalByte { .. }
-                | Finding::Asymmetric { .. }
-                | Finding::NearThreshold { .. }
-                | Finding::LostLobe { .. }
-                | Finding::Loader { .. }
-                | Finding::ReadBy { .. }
-                | Finding::Measured { .. }
-                | Finding::BadChecksum { .. }
-        );
-        let about = f.block().filter(|k| unit.contains(k));
-        if let (true, Some(k)) = (said, about) {
-            let mut f = f.clone();
-            *f.block_mut().expect("about a block") = at + (k - unit.start);
-            base.findings.push(f);
-        }
-    }
-    // A block alone is reported as placed; of a part, each block of data.
-    let placed = unit.clone().filter(|&k| !part || image(&donor.blocks[k]).is_some());
-    for k in placed {
-        let block = at + (k - unit.start);
-        base.findings.push(match source {
-            Source::Channel(channel) => Finding::FromChannel { block, channel },
-            Source::Baseline(baseline) => Finding::FromBaseline { block, baseline },
-            Source::BandPass => Finding::BandPass { block },
-        });
-    }
-    Some(at)
+    base.blocks.insert(behind - 1, block);
+    base.extents.insert(behind - 1, Extent { start: with_end, signal_end: with_end, end: with_end });
 }
 
 /// Whether the checksum tells `whole`, a reading of a block that proves itself, from `failed`, a
@@ -1071,8 +1228,10 @@ fn overlap(a: &Extent, b: &Extent) -> bool {
     a.start < b.signal_end && b.start < a.signal_end
 }
 
-/// `samples` at `rate_hz` in milliseconds, as a pause holds them.
-fn ms(samples: f64, rate_hz: u32) -> u16 {
+/// `samples` at `rate_hz` in milliseconds, as a pause holds them: rounded half away from zero, at
+/// most 65,535. Not `entry::ms_of_tstates`, which takes T-states, rounds half to even and has no
+/// bound: a pause the merge sets keeps the rounding it always had.
+fn ms_of_samples(samples: f64, rate_hz: u32) -> u16 {
     (samples.max(0.0) / f64::from(rate_hz) * 1000.0).round().min(f64::from(u16::MAX)) as u16
 }
 
@@ -1090,7 +1249,7 @@ fn end_pause_at(base: &mut Decoded, i: usize, at: f64) {
     if extent.end == at {
         return;
     }
-    let held = ms(at - extent.signal_end, base.rate_hz);
+    let held = ms_of_samples(at - extent.signal_end, base.rate_hz);
     if let Some(pause) = pause_mut(&mut base.blocks[i]) {
         *pause = if extent.end < at { (*pause).max(held) } else { (*pause).min(held) };
     }

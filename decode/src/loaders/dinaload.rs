@@ -214,7 +214,7 @@ pub(crate) fn next_sub_block(
         let Some(b) = next_block(pulses, start, Some(len), &DINALOAD, cancel) else {
             return failed.map(|f| (f, true));
         };
-        if let Some(f) = failed.take_if(|f| b.lock >= f.end) {
+        if let Some(f) = failed.take_if(|f| b.tone >= f.end) {
             return Some((f, true));
         }
         // In bytes nobody read a 1 bit is a leader pair to it and the next 0 a sync, so a lock counts only

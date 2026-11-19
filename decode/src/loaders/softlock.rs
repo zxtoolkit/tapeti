@@ -256,7 +256,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     // Written as the files in circulation are: a group, the first block a Turbo Speed block at the
     // saver's timings, each descriptor and sub-block Pure Data, the last block Pure Data with the
     // pause, the bytes as they play. The group starts where the pilot does, whose pulses the first block
-    // counts from `tone`: at `lock`, behind a break, the pulses in front would be the pause's as well.
+    // counts from `tone`.
     let mut blocks = vec![(Body::GroupStart { name: format!("{GROUP}{}", ask.group) }, lock.tone..lock.tone)];
     let mut findings = Vec::new();
     for (k, b) in pieces.into_iter().enumerate() {
@@ -292,8 +292,8 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
         scheme: *scheme,
         blocks,
         findings,
-        lock: lock.lock,
-        bits_from: lock.lock,
+        lock: lock.tone,
+        bits_from: lock.tone,
         end: at,
         bits_end: at,
         pilot_half: lock.pilot_half,

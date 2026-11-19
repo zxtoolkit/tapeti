@@ -12,7 +12,7 @@
 //! `part` reads a train (1 to 3) or a lead-in (4 to 7) as one group of blocks in Taper's form; only
 //! the signal decides what reads a part, the version in the name is output.
 
-use crate::entry::{ms, rom_reading, Finding, Reading};
+use crate::entry::{ms_of_tstates, rom_reading, Finding, Reading};
 use crate::fallback::{signal, PILOT_PACE, TONE_RUN, TONE_SPREAD};
 use crate::framing::{next_block_by, read_asked, read_bits, read_from, RawBlock, Scheme, Speed, ROM};
 use crate::loaders::Loader;
@@ -1370,7 +1370,7 @@ fn rom_between(
         })?;
     let pause = length(b.end..q) - if folded { half } else { 0.0 };
     let reading = rom_reading(b, None);
-    let ms = |t: f64| ms(t.max(0.0)).min(u64::from(u16::MAX)) as u16;
+    let ms = |t: f64| ms_of_tstates(t.max(0.0)).min(u64::from(u16::MAX)) as u16;
     Some((ms(before), reading, ms(pause), q..after, folded))
 }
 

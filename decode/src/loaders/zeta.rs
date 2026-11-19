@@ -316,7 +316,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
     // Written as the files in circulation are: a group, the pilot as a Pure Tone at the saver's half, the
     // sync pair as a Pulse Sequence, the flag as Pure Data of its bits, the bytes as Pure Data, and
     // Block 2's stretches and check byte inside its group. The group starts where the Pure Tone does, at
-    // `tone`: at `lock`, behind a break, the pulses in front would be the pause's as well.
+    // `tone`.
     let mut blocks: Vec<(Body, Range<usize>)> = vec![
         (Body::GroupStart { name: name.into() }, lock.tone..lock.tone),
         (
@@ -419,8 +419,8 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
         scheme: ZETA,
         blocks,
         findings,
-        lock: lock.lock,
-        bits_from: lock.lock,
+        lock: lock.tone,
+        bits_from: lock.tone,
         end: at,
         bits_end: at,
         pilot_half: lock.pilot_half,
