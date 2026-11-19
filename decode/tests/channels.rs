@@ -1506,3 +1506,33 @@ fn two_bits_one_channel_reads_across_the_threshold_are_read_from_the_channel_cle
     assert_eq!(datas(&got.blocks), datas(&tape), "{:?}", got.findings);
     assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
 }
+
+#[test]
+fn the_raw_signal_behind_each_block_put_in_is_copied_once_a_block() {
+    // A decode that read nothing keeps the whole recording as one block of raw signal; each block
+    // another reading puts in cuts it, and the part behind is the next one's. Its runs are copied, a byte
+    // each, once for each block put in: read again run by run into vectors, they would cost a hundred times.
+    let n = 40;
+    let runs = n * 100_000 / 20;
+    let raw = Block::new(Body::Csw {
+        pause: 0,
+        sample_rate: 44100,
+        compression: 1,
+        pulse_count: runs as u32,
+        data: vec![20; runs],
+    });
+    let whole = Extent { start: 0.0, signal_end: (20 * runs) as f64, end: (20 * runs) as f64 };
+    let base = Decoded {
+        blocks: vec![raw],
+        extents: vec![whole],
+        findings: Vec::new(),
+        rate_hz: 44100,
+        collapsed_ends: [0; 2],
+    };
+    let programs: Vec<Block> = (0..n / 2).flat_map(|k| program("P", &[k as u8; 30])).collect();
+    let donor = laid(programs.clone(), 0.0);
+    let (got, _, bytes) = common::work::allocations(|| combined(&base, &[(Source::BandPass, &donor)]));
+    assert_eq!(datas(&got.blocks), datas(&programs));
+    // The raw signal behind each block, a byte a run, and a little for each block.
+    assert!(bytes < n * runs, "{bytes} bytes for {n} blocks over {runs} runs");
+}

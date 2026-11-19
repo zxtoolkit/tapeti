@@ -689,6 +689,22 @@ fn only_edge_reads_a_recording_that_starts_past_the_basic_loader_and_only_rom_ke
     whole(&got, &t, &[]);
 }
 
+#[test]
+fn under_edge_alone_the_roms_search_goes_no_further_than_the_block_edge_reads() {
+    // Edge's pilots are too short for the ROM's lock, so the ROM reads none of these blocks. Each
+    // pilot is still read both ways, and a ROM block starting behind the block Edge reads could not
+    // prevail; searched on to its next block, the ROM would read every block behind each one again.
+    let work = |n: usize| {
+        let t: Vec<Block> = (0..n).map(|k| turbo(saved(&payload(k as u64, 40)), 250, 0)).collect();
+        let (got, allocations, _) = common::work::allocations(|| decode(&t, Loaders::Only(By::Edge)));
+        whole(&got, &t, &[]);
+        allocations
+    };
+    // Four times the blocks, about four times the work: not sixteen.
+    let (few, many) = (work(20), work(80));
+    assert!(many < 6 * few, "{few} allocations for 20 blocks, {many} for 80");
+}
+
 /// `blocks` as the Spectrum plays them, a square wave of ±0.5 at 44.1 kHz.
 fn render(blocks: &[Block]) -> Vec<f32> {
     let order = playback_order(blocks, FlowOptions::default());

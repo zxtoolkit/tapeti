@@ -907,3 +907,30 @@ fn the_sample_tape_reads_whole() {
     assert!(matches!(read.last().map(|b| &b.body), Some(Body::Standard { .. })), "{:?}", read.last());
     no_problem(&got);
 }
+
+#[test]
+fn under_biturbo_alone_a_scheme_that_reads_no_block_near_is_searched_no_further_than_one_that_does() {
+    // BITURBO II's blocks, the flag's second pair stretched to 3,400 T: a 1 to BITURBO II's loop and
+    // III's, which run out past 4,992 T, and past the first routine's, which runs out at 3,138 T and reads
+    // none. The earliest reading prevails; searched on, that scheme would read the tape behind each again.
+    let work = |n: usize| {
+        let t: Vec<Block> =
+            (0..n).map(|k| turbo(BITS_II, 600, 0, framed(0xFF, &payload(k as u64, 2)))).collect();
+        let mut l = common::lengths(&of_blocks(&t).unwrap());
+        for k in 1..l.len() - 5 {
+            if l[k - 1] == 2165 && l[k] == 714 && l[k + 1] == 714 {
+                (l[k + 4], l[k + 5]) = (1700, 1700);
+            }
+        }
+        let p = common::pulses(&l);
+        let (got, allocations, _) = common::work::allocations(|| {
+            decode_pulses_as(Loaders::Only(By::Biturbo), &p, 3_500_000, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap()
+        });
+        assert_eq!(turbo_blocks(&got).len(), n, "{:?}", got.blocks);
+        allocations
+    };
+    // Four times the blocks, about four times the work: not sixteen.
+    let (few, many) = (work(100), work(400));
+    assert!(many < 6 * few, "{few} allocations for 100 blocks, {many} for 400");
+}

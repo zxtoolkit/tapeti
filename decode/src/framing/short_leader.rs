@@ -9,7 +9,7 @@
 //! same pilot where a glitch or flutter broke it. The loader loads nothing there; the sync and
 //! the bits behind are read by its loops, and the block stands on its own proof ([`block`]).
 
-use super::{block_from, search, sync_behind, RawBlock, Scheme};
+use super::{block_from, search, sync_behind, Bound, RawBlock, Scheme};
 use crate::fallback::TONE_RUN;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
@@ -78,7 +78,7 @@ pub(super) fn block(
     // read it behind the header, at the length it asks for.
     let answered = |b: &RawBlock| {
         let asks = proof::asks(&b.data).filter(|_| look_behind && b.used_bits == 8);
-        asks.and_then(|n| search(pulses, b.end, usize::MAX, Some(n), scheme, cancel, false))
+        asks.and_then(|n| search(pulses, b.end, Bound::Leader(usize::MAX), Some(n), scheme, cancel, false))
             .is_some_and(|next| proof::between(None, &b.data, Some(&next.data)) >= enough)
     };
     // A saver that writes no ROM blocks gives a reader nothing to ask of the bytes: its loader was

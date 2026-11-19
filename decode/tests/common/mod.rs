@@ -15,6 +15,7 @@ pub mod degrade;
 pub mod rom;
 pub mod softlock;
 pub mod speedlock;
+pub mod work;
 pub mod zeta;
 
 use std::ops::{Range, RangeInclusive};

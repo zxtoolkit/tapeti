@@ -929,18 +929,22 @@ fn raw_around(
     let tol = POSITION_TOL.min((span.signal_end - span.start) / 4.0);
     let raw = |k: usize| matches!(base.blocks[k].body, Body::Csw { .. });
     let holds = |e: &Extent| starts.iter().any(|&start| e.start <= start && start < e.signal_end);
-    let signal = |piece: Option<(Block, Extent, bool)>| {
-        piece.filter(|(_, e, shaped)| *shaped || holds(e)).map(|(b, e, _)| (b, e))
+    // Where a reading starts a block in the part, its shape is not asked.
+    let signal = |k: usize, part: Extent| {
+        let held = holds(&part);
+        cut(&base.blocks[k], base.extents[k], base.rate_hz, part, !held)
+            .filter(|&(_, shaped)| held || shaped)
+            .map(|(b, _)| (b, part))
     };
     let head = Some(run.start)
         .filter(|&k| !tie && k < run.end && raw(k) && base.extents[k].start + tol < span.start)
-        .and_then(|k| signal(cut(&base.blocks[k], base.extents[k], base.rate_hz, ..span.start)));
+        .and_then(|k| signal(k, cut_extent(base.extents[k], ..span.start)));
     let tail = run
         .clone()
         .rev()
         .find(|&k| !is_pause(&base.blocks[k]))
         .filter(|&k| !tie && raw(k) && base.extents[k].signal_end > span.signal_end + tol)
-        .and_then(|k| signal(cut(&base.blocks[k], base.extents[k], base.rate_hz, span.signal_end..)));
+        .and_then(|k| signal(k, cut_extent(base.extents[k], span.signal_end..)));
     (head, tail)
 }
 
@@ -1158,36 +1162,10 @@ fn run_at(base: &Decoded, span: &Extent, within: Within) -> (Option<usize>, Rang
     (before, run)
 }
 
-/// The part of raw signal `b`, a CSW block at `extent` of a recording at `rate_hz`, that lies
-/// in `within`, in the recording's samples, and whether it is shaped like a block
-/// (`fallback::block_shaped`); `None` where nothing of it does.
-///
-/// A CSW block holds the run lengths of its pulses in samples, each in a byte or, where it is 0,
-/// in the four after it. The run across either end is cut there. The part keeps the block's
-/// pause where it reaches the block's end.
-fn cut(
-    b: &Block,
-    extent: Extent,
-    rate_hz: u32,
-    within: impl std::ops::RangeBounds<f64>,
-) -> Option<(Block, Extent, bool)> {
+/// Where the part of raw signal at `extent` that lies in `within` lies, in the recording's samples.
+/// It keeps the block's end where it reaches the end of the block's signal.
+fn cut_extent(extent: Extent, within: impl std::ops::RangeBounds<f64>) -> Extent {
     use std::ops::Bound;
-    let Body::Csw { pause, compression: 1, data, .. } = &b.body else { return None };
-    let mut runs = Vec::new();
-    let mut k = 0;
-    while k < data.len() {
-        match data[k] {
-            0 => {
-                let n = data.get(k + 1..k + 5)?;
-                runs.push(u64::from(u32::from_le_bytes([n[0], n[1], n[2], n[3]])));
-                k += 5;
-            }
-            n => {
-                runs.push(u64::from(n));
-                k += 1;
-            }
-        }
-    }
     let from = match within.start_bound() {
         Bound::Included(&t) | Bound::Excluded(&t) => t.max(extent.start),
         Bound::Unbounded => extent.start,
@@ -1196,31 +1174,83 @@ fn cut(
         Bound::Included(&t) | Bound::Excluded(&t) => t.min(extent.signal_end),
         Bound::Unbounded => extent.signal_end,
     };
-    let (mut kept, mut at) = (Vec::new(), extent.start);
-    for n in runs {
+    let end = if to >= extent.signal_end { extent.end } else { to };
+    Extent { start: from, signal_end: to, end }
+}
+
+/// The part of raw signal `b`, a CSW block at `extent` of a recording at `rate_hz`, that lies at
+/// `part` ([`cut_extent`]), and, where `shaped` asks, whether it is shaped like a block
+/// (`fallback::block_shaped`); `None` where `b` is no such block.
+///
+/// A CSW block holds the run lengths of its pulses in samples, each in a byte or, where it is 0,
+/// in the four after it. The run across either end is cut there. The part keeps the block's
+/// pause where it reaches the block's end.
+fn cut(b: &Block, extent: Extent, rate_hz: u32, part: Extent, shaped: bool) -> Option<(Block, bool)> {
+    let Body::Csw { pause, compression: 1, data, .. } = &b.body else { return None };
+    let (from, to) = (part.start, part.signal_end);
+    // The runs of the part, as `csw_of_runs` writes them, how many, and their lengths where the
+    // shape is asked: a run cut to less than half a sample is none, but a pulse of no length all the
+    // same to the shape.
+    let (mut held, mut count, mut kept) = (Vec::new(), 0u32, Vec::new());
+    // Where the runs copied whole since the last run written again begin in `data`. A decode's raw
+    // signal is `capture::csw_of_runs`'s, which writes no run of no length and each length in the
+    // fewest bytes, so a run that lies in the part whole is copied as the block holds it.
+    let mut whole = None;
+    let (mut at, mut k) = (extent.start, 0);
+    while k < data.len() && at < to {
+        let (n, len) = match data[k] {
+            0 => {
+                let n = data.get(k + 1..k + 5)?;
+                (u64::from(u32::from_le_bytes([n[0], n[1], n[2], n[3]])), 5)
+            }
+            n => (u64::from(n), 1),
+        };
         let (a, z) = (at.max(from), (at + n as f64).min(to));
-        if z > a {
-            kept.push((z - a).round() as u64);
+        let m = (z > a).then(|| (z - a).round() as u64);
+        if m == Some(n) {
+            whole.get_or_insert(k);
+        } else if let Some(w) = whole.take() {
+            held.extend_from_slice(&data[w..k]);
+        }
+        match m {
+            Some(m) if m != n && m > 0 => match u8::try_from(m) {
+                Ok(m) => held.push(m),
+                Err(_) => {
+                    held.push(0);
+                    held.extend((m.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+                }
+            },
+            _ => {}
+        }
+        if let Some(m) = m {
+            count += u32::from(m > 0);
+            // Only where asked: [`merge`] cuts the raw signal behind every unit it puts in, and of a
+            // recording a decode kept whole as one block the part behind each is all the rest.
+            if shaped {
+                kept.push(m);
+            }
         }
         at += n as f64;
+        k += len;
+    }
+    if let Some(w) = whole {
+        held.extend_from_slice(&data[w..k]);
     }
     let t = f64::from(TSTATES_PER_SEC) / f64::from(rate_hz);
-    let pulses: Vec<crate::pulses::Pulse> = kept
-        .iter()
-        .scan(from, |at, &n| {
-            let p = crate::pulses::Pulse { tstates: n as f64 * t, start: *at, quiet: false };
-            *at += n as f64;
-            Some(p)
-        })
-        .collect();
-    let shaped = crate::fallback::block_shaped(&pulses);
-    let mut part = crate::capture::csw_of_runs(rate_hz, &kept);
-    let reaches_end = to >= extent.signal_end;
-    if let (Body::Csw { pause: p, .. }, true) = (&mut part.body, reaches_end) {
-        *p = *pause;
-    }
-    let end = if reaches_end { extent.end } else { to };
-    Some((part, Extent { start: from, signal_end: to, end }, shaped))
+    let shaped = shaped && {
+        let pulses: Vec<crate::pulses::Pulse> = kept
+            .iter()
+            .scan(from, |at, &n| {
+                let p = crate::pulses::Pulse { tstates: n as f64 * t, start: *at, quiet: false };
+                *at += n as f64;
+                Some(p)
+            })
+            .collect();
+        crate::fallback::block_shaped(&pulses)
+    };
+    let pause = if to >= extent.signal_end { *pause } else { 0 };
+    let body = Body::Csw { pause, sample_rate: rate_hz, compression: 1, pulse_count: count, data: held };
+    Some((Block::new(body), shaped))
 }
 
 /// Whether the signals of two extents of one recording overlap.

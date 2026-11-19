@@ -8,8 +8,8 @@
 
 use super::{Finding, Loaders};
 use crate::framing::{
-    measure, next_block, pilot_run_at, RawBlock, Scheme, BYTE_PULSES, LEADER_PAIRS, ONE_PAIR_LEAST, ROM,
-    ZERO_PAIR_MOST,
+    measure, next_block, next_block_before, pilot_run_at, RawBlock, Scheme, BYTE_PULSES, LEADER_PAIRS,
+    ONE_PAIR_LEAST, ROM, ZERO_PAIR_MOST,
 };
 use crate::loaders::{
     biturbo, bleepload, dinaload, edge, softlock, speedlock, zeta, Loader, BLEEPLOAD, DINALOAD, EDGE,
@@ -17,7 +17,7 @@ use crate::loaders::{
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
 use std::sync::atomic::AtomicBool;
-use tapeti_core::types::{Block, Body};
+use tapeti_core::types::{Block, Body, RomTimings};
 
 /// Where the loader in force reads: the pulses from `search`, read where a header in front asked
 /// for `asked` bytes, behind `blocks`, the blocks read so far, whose code a loader's asks are read
@@ -70,22 +70,26 @@ pub(super) fn next_reading(at: &At, loader: Loader) -> InForce {
 /// What `loader` reads at `at`: the ROM's reading of the pilot there and the loader's own, of which
 /// [`by_loader`] keeps the one that prevails, the loader's read as its code asks where it asks.
 fn in_force(at: &At, loader: Loader) -> InForce {
-    // The ROM reads as a header in front asked, if one did: a loader's ask is not the ROM's.
-    let rom = next_block(at.pulses, at.search, at.asked, &ROM, at.cancel);
     match loader {
-        Loader::Rom => at.rom_in_force(rom, at.loaders == Loaders::Recognised),
-        Loader::SpeedLock => InForce::of(at.speedlock(rom)),
-        Loader::Bleepload => at.bleepload(rom),
-        Loader::Zeta => InForce::of(at.zeta(rom)),
-        Loader::Softlock => InForce::of(at.softlock(rom)),
-        Loader::Biturbo => at.biturbo(rom),
-        Loader::Edge => at.edge(rom),
-        Loader::Dinaload => at.dinaload(rom),
-        l => InForce::of(at.by_loader(rom, at.own(l), None)),
+        Loader::Rom => at.rom_in_force(at.rom(), at.loaders == Loaders::Recognised),
+        Loader::SpeedLock => InForce::of(at.speedlock(at.rom())),
+        Loader::Bleepload => at.bleepload(at.rom()),
+        Loader::Zeta => InForce::of(at.zeta()),
+        Loader::Softlock => InForce::of(at.softlock()),
+        Loader::Biturbo => at.biturbo(),
+        Loader::Edge => at.edge(),
+        Loader::Dinaload => at.dinaload(),
+        l => InForce::of(at.prevailing(at.own(l), None)),
     }
 }
 
 impl At<'_> {
+    /// The ROM's reading here, read as a header in front asked, if one did: a loader's ask is not the
+    /// ROM's.
+    fn rom(&self) -> Option<RawBlock> {
+        next_block(self.pulses, self.search, self.asked, &ROM, self.cancel)
+    }
+
     /// The loader in force's own reading here ([`own_reading`]).
     fn own(&self, loader: Loader) -> Option<Reading> {
         own_reading(self.pulses, self.search, loader, self.cancel, self.ahead)
@@ -93,6 +97,24 @@ impl At<'_> {
 
     /// Of the ROM's reading `rom` and the loader's `own`, the one that prevails ([`by_loader`]).
     fn by_loader(&self, rom: Option<RawBlock>, own: Option<Reading>, ask: Option<Ask>) -> Option<Reading> {
+        by_loader(self.pulses, rom, own, self.asked, ask)
+    }
+
+    /// Of the ROM's reading here and the loader's `own`, the one that prevails ([`by_loader`]), the
+    /// ROM's looked for no further than a block of it that could.
+    ///
+    /// A ROM block whose tone begins behind the loader's lock and at or behind its bits never
+    /// prevails (`by_loader`'s order, 1), so the ROM's search stops where no tone can begin in front
+    /// of them ([`next_block_before`]). Searched on to its next block, it would read every block
+    /// the loader reads in front of that once for each of them.
+    fn prevailing(&self, own: Option<Reading>, ask: Option<Ask>) -> Option<Reading> {
+        let rom = match &own {
+            Some(t) => {
+                let before = (t.lock + 1).max(t.bits_from);
+                next_block_before(self.pulses, self.search, before, self.asked, &ROM, self.cancel)
+            }
+            None => self.rom(),
+        };
         by_loader(self.pulses, rom, own, self.asked, ask)
     }
 
@@ -145,7 +167,7 @@ impl At<'_> {
     }
 
     /// ZetaLoad's part, read as its routine asks, or the pilot read by the row.
-    fn zeta(&self, rom: Option<RawBlock>) -> Option<Reading> {
+    fn zeta(&self) -> Option<Reading> {
         let ask = zeta::asks(self.blocks, self.loaders == Loaders::Only(Loader::Zeta));
         let part = ask.as_ref().and_then(|a| zeta::part(self.pulses, self.search, a, self.cancel));
         // Where the routine reads no part at the pilot (its flag is not the routine's: a
@@ -154,14 +176,14 @@ impl At<'_> {
         match part {
             Some((t, whole)) => {
                 let ask = Ask::of_part(&t, whole, &zeta::ZETA_DATA);
-                self.by_loader(rom, Some(t), Some(ask))
+                self.prevailing(Some(t), Some(ask))
             }
-            None => self.by_loader(rom, self.own(Loader::Zeta), None),
+            None => self.prevailing(self.own(Loader::Zeta), None),
         }
     }
 
     /// Softlock's stream, read as its copy loads it, or the pilot read by the row.
-    fn softlock(&self, rom: Option<RawBlock>) -> Option<Reading> {
+    fn softlock(&self) -> Option<Reading> {
         let ask = softlock::asks(self.blocks, self.loaders == Loaders::Only(Loader::Softlock));
         let part = ask.as_ref().and_then(|a| softlock::part(self.pulses, self.search, a, self.cancel));
         // Where the copy loads no stream at the pilot (its first block's bytes at 5B00
@@ -169,23 +191,23 @@ impl At<'_> {
         match part {
             Some((t, whole)) => {
                 let ask = Ask::of_part(&t, whole, &t.scheme);
-                self.by_loader(rom, Some(t), Some(ask))
+                self.prevailing(Some(t), Some(ask))
             }
-            None => self.by_loader(rom, self.own(Loader::Softlock), None),
+            None => self.prevailing(self.own(Loader::Softlock), None),
         }
     }
 
     /// Biturbo's block, read as a part header's code calls it, or behind a part as the ROM in
     /// force or the rows read it.
-    fn biturbo(&self, rom: Option<RawBlock>) -> InForce {
+    fn biturbo(&self) -> InForce {
         match biturbo::asks(self.blocks) {
             // Behind a part the menu's blocks are the ROM's or measured, as the ROM in force reads
             // them, and the next part header names the loader again; under the forced pick the rows
             // read them, as behind a part cut short at a block, whose blocks behind are its saver's.
             None if self.loaders == Loaders::Recognised && !biturbo::cut(self.blocks) => {
-                self.rom_in_force(rom, true)
+                self.rom_in_force(self.rom(), true)
             }
-            None => InForce::of(self.by_loader(rom, self.own(Loader::Biturbo), None)),
+            None => InForce::of(self.prevailing(self.own(Loader::Biturbo), None)),
             // BITURBO II's bits lie just past the ROM's threshold, so the ROM reads a clean
             // block of its byte for byte and proves it; the call's is the loader's all the
             // same, by its timing.
@@ -193,35 +215,35 @@ impl At<'_> {
                 let own = next_block(self.pulses, self.search, Some(call.len()), call.scheme(), self.cancel)
                     .map(|b| as_saved(self.pulses, self.search, b, call.scheme(), self.cancel));
                 let ask = own.as_ref().map(|b| Ask::of(call.len(), b, call.scheme()));
-                InForce::of(self.by_loader(rom, own.map(|b| biturbo_reading(b, &call)), ask))
+                InForce::of(self.prevailing(own.map(|b| biturbo_reading(b, &call)), ask))
             }
         }
     }
 
     /// Edge's block, read as its routine's table asks, or behind the table as the ROM in force or
     /// the row reads it.
-    fn edge(&self, rom: Option<RawBlock>) -> InForce {
+    fn edge(&self) -> InForce {
         match edge::asks(self.blocks) {
             // Behind the table's last block the game loads through the ROM: the ROM in force reads
             // what follows under the default, the row under the forced pick and behind a part cut
             // short at a block, whose blocks behind are still the routine's saver's.
             None if self.loaders == Loaders::Recognised && !edge::cut(self.blocks) => {
-                self.rom_in_force(rom, true)
+                self.rom_in_force(self.rom(), true)
             }
-            None => InForce::of(self.by_loader(rom, self.own(Loader::Edge), None)),
+            None => InForce::of(self.prevailing(self.own(Loader::Edge), None)),
             // The ROM reads every pair of the block as a 0 bit, bytes of 0x00 that prove
             // nothing; the entry's is the loader's at the same pilot.
             Some(len) => {
                 let own = next_block(self.pulses, self.search, Some(len), &EDGE, self.cancel);
                 let ask = own.as_ref().map(|b| Ask::of(len, b, &EDGE));
-                InForce::of(self.by_loader(rom, own.map(|b| edge_reading(b, len)), ask))
+                InForce::of(self.prevailing(own.map(|b| edge_reading(b, len)), ask))
             }
         }
     }
 
     /// Dinaload's sub-block, read at the length its loader block asks, and whether it is inside
     /// its group.
-    fn dinaload(&self, rom: Option<RawBlock>) -> InForce {
+    fn dinaload(&self) -> InForce {
         let stream = dinaload::in_force(self.blocks);
         // The sub-block at the length the loader block asks; with no loader block in
         // the recording (a second side under the forced pick) each pilot read to where
@@ -231,11 +253,11 @@ impl At<'_> {
                 let own = dinaload::next_sub_block(self.pulses, self.search, s.len, self.cancel);
                 let ask = own.as_ref().map(|&(_, whole)| Ask { len: s.len, whole, scheme: DINALOAD });
                 let own = own.map(|(b, whole)| dinaload_reading(b, s, whole, self.blocks));
-                self.by_loader(rom, own, ask)
+                self.prevailing(own, ask)
             }
             None => {
                 let own = self.own(Loader::Dinaload).map(|r| grouped(r, dinaload::GROUPS[0], self.blocks));
-                self.by_loader(rom, own, None)
+                self.prevailing(own, None)
             }
         };
         let sub_block = found.as_ref().is_some_and(|r| read_by(r, Loader::Dinaload));
@@ -635,12 +657,28 @@ fn own_reading(
         ((sum[0] + sum[1]) / saved).ln().abs()
     };
     let rank = |(b, scheme): &(RawBlock, &Scheme)| (std::cmp::Reverse(b.tone), -off(b, scheme));
-    loader
-        .schemes()
-        .iter()
-        .filter_map(|scheme| next_block(pulses, from, None, scheme, cancel).map(|b| (b, scheme)))
-        .reduce(|a, b| if rank(&b) > rank(&a) { b } else { a })
-        .map(|(b, scheme)| turbo_reading(b, loader, scheme))
+    let schemes = loader.schemes();
+    let prevailing = |before: usize| {
+        schemes
+            .iter()
+            .filter_map(|scheme| {
+                next_block_before(pulses, from, before, None, scheme, cancel).map(|b| (b, scheme))
+            })
+            .reduce(|a, b| if rank(&b) > rank(&a) { b } else { a })
+    };
+    // A block whose tone begins behind that of one another scheme read never prevails, so of several
+    // schemes each is searched no further than a reach behind `from`: on to its next block, one that
+    // reads none near would read every block the others read in front of that once for each of them.
+    let mut reach = if schemes.len() > 1 { usize::from(RomTimings::PILOT_HEADER) } else { usize::MAX };
+    loop {
+        let before = from.saturating_add(reach);
+        let found = prevailing(before);
+        if found.is_some() || before >= pulses.len() {
+            return found.map(|(b, scheme)| turbo_reading(b, loader, scheme));
+        }
+        // From as many pulses as a header's whole pilot, twice as far each time none reads a block.
+        reach = reach.saturating_mul(2);
+    }
 }
 
 /// The pairs of the bits of `b`'s whole bytes, summed and counted for 0 bits and for 1 bits.

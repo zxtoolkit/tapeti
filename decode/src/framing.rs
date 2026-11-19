@@ -371,7 +371,7 @@ pub fn next_block(
     scheme: &Scheme,
     cancel: &AtomicBool,
 ) -> Option<RawBlock> {
-    search(pulses, from, usize::MAX, expected, scheme, cancel, true)
+    search(pulses, from, Bound::Leader(usize::MAX), expected, scheme, cancel, true)
 }
 
 /// [`next_block`], its leader looked for from no pulse past `until`.
@@ -387,7 +387,24 @@ pub fn next_block_by(
     scheme: &Scheme,
     cancel: &AtomicBool,
 ) -> Option<RawBlock> {
-    search(pulses, from, until, expected, scheme, cancel, true)
+    search(pulses, from, Bound::Leader(until), expected, scheme, cancel, true)
+}
+
+/// [`next_block`] where the block it reads has its tone ([`RawBlock::tone`]) in front of `before`;
+/// `None` where it has not.
+///
+/// A caller to which a block whose tone begins at `before` or later makes no difference need not
+/// have the search go on to the recording's end: it stops at the first lock whose tone cannot reach
+/// back in front of `before`.
+pub fn next_block_before(
+    pulses: &[Pulse],
+    from: usize,
+    before: usize,
+    expected: Option<usize>,
+    scheme: &Scheme,
+    cancel: &AtomicBool,
+) -> Option<RawBlock> {
+    search(pulses, from, Bound::Tone(before), expected, scheme, cancel, true).filter(|b| b.tone < before)
 }
 
 /// A leader and sync found by a scheme's loader, with no byte read behind them: for a reader
@@ -428,25 +445,58 @@ pub(crate) fn next_lock(pulses: &[Pulse], from: usize, scheme: &Scheme, cancel: 
     }
 }
 
+/// How far [`search`] looks.
+#[derive(Clone, Copy)]
+enum Bound {
+    /// For a leader from no pulse past this one ([`next_block_by`]).
+    Leader(usize),
+    /// For a block whose tone begins in front of this pulse ([`next_block_before`]).
+    Tone(usize),
+}
+
 /// [`next_block`]'s search from pulse `from`, starting again behind each lock that breaks or reads
-/// no byte, as the ROM does (`LD-START`, `056C`).
+/// no byte, as the ROM does (`LD-START`, `056C`), as far as `bound`.
 ///
-/// No leader is looked for from past `until` ([`next_block_by`]), a block's tone reaches back no
-/// further than `from`, and a header behind a short leader asks the next block for its answer
-/// where `look_behind` is set ([`short_leader::block`]).
+/// A block's tone reaches back no further than `from`, and a header behind a short leader asks the
+/// next block for its answer where `look_behind` is set ([`short_leader::block`]).
 fn search(
     pulses: &[Pulse],
     from: usize,
-    until: usize,
+    bound: Bound,
     expected: Option<usize>,
     scheme: &Scheme,
     cancel: &AtomicBool,
     look_behind: bool,
 ) -> Option<RawBlock> {
     let (floor, mut start) = (from, from);
+    // Under `Bound::Tone`, the pulses up to this one are pilot to the sync loop, from the one in
+    // front of the bound on.
+    let mut pilot_to = match bound {
+        Bound::Tone(before) => floor.max(before.saturating_sub(1)),
+        Bound::Leader(_) => floor,
+    };
     loop {
-        if cancel.load(Ordering::Relaxed) || start > until {
+        if cancel.load(Ordering::Relaxed) {
             return None;
+        }
+        match bound {
+            Bound::Leader(until) if start > until => return None,
+            // A lock's tone reaches back from the pair it checks first over every pulse the sync loop
+            // takes for pilot, no further than `floor` ([`tone_start`]). Behind a pulse that is none,
+            // from the one in front of `before` on, this lock's tone and every later lock's begin there.
+            Bound::Tone(before) => {
+                if floor >= before {
+                    return None;
+                }
+                let first_checked = (start + 2).min(pulses.len());
+                while pilot_to < first_checked {
+                    if !scheme.pilot_pulse(pulses[pilot_to].tstates) {
+                        return None;
+                    }
+                    pilot_to += 1;
+                }
+            }
+            Bound::Leader(_) => {}
         }
         match lock(pulses, start, expected, scheme) {
             Ok(locked) => {
