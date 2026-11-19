@@ -11,9 +11,9 @@
 use crate::capture::{
     csw_block, csw_of_tstates, direct_recording, spacing, tzx_size, MAX_BLOCK_BYTES, MAX_CSW_RATE,
 };
-use crate::combine::{join, merge, vote, Heard, Source};
+use crate::combine::{checksum_holds, merge, Source};
 use crate::fallback::{
-    block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
+    bits_in, block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
 use crate::framing::{
     measure, next_block, pilot_run_at, RawBlock, Scheme, LEADER_PAIRS, ONE_PAIR_LEAST, ROM, ZERO_PAIR_MOST,
@@ -264,7 +264,9 @@ pub struct Extent {
 /// What of a block that did not read lies in a gap ([`Finding::Lost`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loss {
-    /// A pilot tone the ROM locks on, and signal behind it (`fallback::burst_behind`).
+    /// A pilot tone the ROM locks on, and signal behind it (`fallback::burst_behind`). Behind a
+    /// block that was read they are kept as raw signal, as they were heard, and the finding
+    /// names that raw block; before the first block they are left out with the lead-in.
     Pilot,
     /// The rest of the block in front, whose bits stopped short of its end: shorter than its
     /// header asked for, inside a byte, or with no header and its checksum wrong, and signal
@@ -273,6 +275,10 @@ pub enum Loss {
     /// A SpeedLock train, clicking or a composite lead-in and its tones, with its marker whole and
     /// no part read behind it (`speedlock::heard`).
     Train,
+    /// Bits of a block, pairs its bit loop reads as bits and no pilot a Spectrum locks on in front
+    /// (`fallback::bits_in`), kept as raw signal: `rest` where they lie right behind a block that
+    /// stopped short of its end, as [`Loss::Rest`] would be, and are its rest.
+    Bits { rest: bool },
 }
 
 /// What a recording that reads no block holds of a pilot tone ([`Finding::NoBlock`]), from
@@ -301,8 +307,10 @@ pub enum Finding {
     /// it to say a block was lost (`fallback::rom_pilot`).
     Collapsed { block: usize, pulses: usize, pilot: bool },
     /// Pulses in a gap that hold a block that did not read, `what` of it, played as the pause of
-    /// the block that holds them, or before the first block left out with the lead-in (`None`);
-    /// or raw signal holding a SpeedLock part that did not read ([`Loss::Train`]), the block itself.
+    /// the block that holds them ([`Loss::Rest`]), or before the first block left out with the
+    /// lead-in (`None`); or raw signal holding a block that did not read, the block itself: a
+    /// pilot with signal behind it ([`Loss::Pilot`]), a SpeedLock part ([`Loss::Train`]) or the
+    /// bits of a block ([`Loss::Bits`]).
     Lost { block: Option<usize>, pulses: usize, what: Loss },
     /// What lies before the first block, `ms` long, left out: a tape starts with its first
     /// block. `pulses` it holds that are not a plain pause, none where it is silence.
@@ -318,11 +326,6 @@ pub enum Finding {
     /// `completes` where the 0s make the checksum hold, which then proves nothing
     /// ([`proof::filled_out`]).
     PartialFinalByte { block: usize, used_bits: u8, completes: bool },
-    /// The bit loop stopped at bit `from` on a pair no bit makes, a dropout or a bit stretched past
-    /// its timeout, and the block was read on behind it, the length its header asks for saying
-    /// that `bits` bits did not read there: they are 0s, and the block proves nothing
-    /// ([`crate::framing::RawBlock::lost`]).
-    Dropout { block: usize, from: usize, bits: usize },
     /// A 0x00 byte read behind the header, a tape copier's, was left out
     /// ([`crate::framing::RawBlock::stray_zero`]).
     StrayZero { block: usize },
@@ -335,28 +338,16 @@ pub enum Finding {
     /// The block was read on `baseline`, which proves it more surely than the baseline kept
     /// ([`crate::combine::merge`]).
     FromBaseline { block: usize, baseline: edges::Baseline },
-    /// The block was read as two of the mix and the two channels both read it, where the one
-    /// kept read other bytes whose checksum held too ([`crate::combine::merge`]).
-    BothChannels { block: usize },
     /// The sync pair had merged into a half-wave beside it, or lay past the ROM's window, and the
     /// block was read where its bits are ([`crate::framing::DECIDE`]).
     MergedSync { block: usize },
-    /// The block was read again by a slicer that follows the signal's level down through a
-    /// dropout, where the first read stopped ([`edges::Slicer::Fade`]).
-    FadeSlicer { block: usize },
     /// The pilot tone in front held fewer pairs than the ROM locks on, and the block stands on
-    /// its own proof ([`crate::framing::SHORT_LEADER_PAIRS`]).
-    ShortLeader { block: usize },
+    /// its own proof ([`crate::framing::SHORT_LEADER_PAIRS`]). `checksum`: whether the block's
+    /// proof says its checksum holds, as it stands once the decode is done (`say_checksums`).
+    ShortLeader { block: usize, checksum: bool },
     /// The raw signal is the overrun of the block in front: the bits it reads past the length it
     /// was asked for ([`crate::framing::RawBlock::bits_end`]).
     Overrun { block: usize },
-    /// None of the readings read the block whole, and it was read byte by byte as most of them
-    /// read each byte, of `readings` that hold it ([`crate::combine::vote`]).
-    Voted { block: usize, readings: usize },
-    /// None of the readings read the block whole, and it was joined from two: the start of one
-    /// and the end of another, in step where they agree, and the checksum holds
-    /// ([`crate::combine::join`]).
-    Joined { block: usize },
     /// `bits` of the block were read from two half-waves that differ as no saver writes a bit's
     /// ([`crate::framing::Scheme::asymmetric_halves`]) or sum to more than any bit
     /// ([`crate::framing::Scheme::merged_pair_least`]): where the signal lost a lobe and three
@@ -372,14 +363,13 @@ pub enum Finding {
     /// them read so near and the other clear, the other's is the tape's
     /// ([`crate::combine::merge`]).
     NearThreshold { block: usize, bits: Vec<u32> },
-    /// A lobe the signal lost had merged a whole bit into a half-wave beside it, so the block read
-    /// a bit short and its check failed; that half-wave was read split into the three it held, and
-    /// the check holds ([`crate::loaders::speedlock`]).
-    LostLobe { block: usize },
-    /// The tape slowed inside the block past the speed its pilot measured, as drag in the
-    /// transport holds it back, and the block was read again at the speed of the bits before
-    /// each pair, where its checksum holds ([`crate::framing::SPEED_BITS`]).
-    Drag { block: usize },
+    /// A lobe the signal lost had merged a whole bit into a half-wave beside it, which a loader's
+    /// bit loop reads as one half-wave, a bit short; that half-wave was read as the three it
+    /// held (`Bits::lobe` in [`crate::framing`], and [`crate::loaders::speedlock`] for its
+    /// parts). `checksum` says whether the block's checksum, or its loader's own check, then
+    /// holds: a block whose scheme has one stands so read only where it does, and one whose
+    /// scheme has none is as read.
+    LostLobe { block: usize, checksum: bool },
     /// The block was read through the band-pass filter the apps offer, which proves it more
     /// surely than the signal as it is ([`tape_band`]).
     BandPass { block: usize },
@@ -415,20 +405,14 @@ macro_rules! block_of {
             | Finding::Collapsed { block, .. }
             | Finding::StrayZero { block }
             | Finding::PartialFinalByte { block, .. }
-            | Finding::Dropout { block, .. }
             | Finding::MergedSync { block }
             | Finding::FromChannel { block, .. }
             | Finding::FromBaseline { block, .. }
-            | Finding::BothChannels { block }
-            | Finding::FadeSlicer { block }
-            | Finding::ShortLeader { block }
+            | Finding::ShortLeader { block, .. }
             | Finding::Overrun { block }
-            | Finding::Voted { block, .. }
-            | Finding::Joined { block }
             | Finding::Asymmetric { block, .. }
             | Finding::NearThreshold { block, .. }
-            | Finding::LostLobe { block }
-            | Finding::Drag { block }
+            | Finding::LostLobe { block, .. }
             | Finding::BandPass { block }
             | Finding::Loader { block, .. }
             | Finding::ReadBy { block, .. }
@@ -461,7 +445,6 @@ impl Finding {
             Finding::BadChecksum { .. }
             | Finding::Short { .. }
             | Finding::PartialFinalByte { .. }
-            | Finding::Dropout { .. }
             | Finding::Lost { .. } => true,
             Finding::NoBlock { pilot, .. } => *pilot != PilotHeard::None,
             Finding::RawSignal { .. }
@@ -471,18 +454,13 @@ impl Finding {
             | Finding::TrackedBaseline
             | Finding::FromChannel { .. }
             | Finding::FromBaseline { .. }
-            | Finding::BothChannels { .. }
-            | Finding::FadeSlicer { .. }
             | Finding::ShortLeader { .. }
             | Finding::Overrun { .. }
             | Finding::StrayZero { .. }
             | Finding::MergedSync { .. }
-            | Finding::Voted { .. }
-            | Finding::Joined { .. }
             | Finding::Asymmetric { .. }
             | Finding::NearThreshold { .. }
             | Finding::LostLobe { .. }
-            | Finding::Drag { .. }
             | Finding::BandPass { .. }
             | Finding::BandPassOnly
             | Finding::Loader { .. }
@@ -520,7 +498,9 @@ impl Finding {
             }
             Finding::RawSignal { .. } => "Kept as raw signal.".into(),
             Finding::Collapsed { pulses, pilot: false, .. } => {
-                format!("The pause held {pulses} pulses of noise; they play as silence.")
+                // Not "noise": a few pulses of a block's bits, under the run that says bits
+                // (`fallback::bits_in`), collapse too.
+                format!("The pause held {pulses} pulses that read as no block; they play as silence.")
             }
             Finding::Collapsed { pulses, pilot: true, .. } => format!(
                 "The pause held {pulses} pulses that read as no block, a pilot tone a Spectrum locks on among them; they play as silence."
@@ -533,7 +513,13 @@ impl Finding {
                 "The lead-in holds a block that did not read: a pilot tone a Spectrum locks on, and signal behind it. Its {pulses} pulses are left out with it."
             ),
             Finding::Lost { block: Some(_), pulses, what: Loss::Pilot } => format!(
-                "The pause holds a block that did not read: a pilot tone a Spectrum locks on, and signal behind it. Its {pulses} pulses play as silence."
+                "A block that did not read: a pilot tone a Spectrum locks on, and signal behind it. Its {pulses} pulses are kept as they were heard."
+            ),
+            Finding::Lost { pulses, what: Loss::Bits { rest: true }, .. } => format!(
+                "The rest of the block in front, which stops short of its end: {pulses} pulses that read as bits. They are kept as they were heard."
+            ),
+            Finding::Lost { pulses, what: Loss::Bits { rest: false }, .. } => format!(
+                "Bits of a block that did not read: {pulses} pulses that read as bits, with no pilot tone in front of them that a Spectrum locks on. They are kept as they were heard."
             ),
             Finding::Lost { block: Some(_), pulses, what: Loss::Rest } => format!(
                 "The block stops short of its end: the {pulses} pulses behind where it stops play as its pause."
@@ -582,9 +568,6 @@ impl Finding {
                     "Read about the signal's own baseline, which proves it more surely than the zero line.".into()
                 }
             },
-            Finding::BothChannels { .. } => {
-                "Read as two of the mix and the two channels both read it: the one kept read other bytes, whose checksum held by chance.".into()
-            }
             Finding::TrackedBaseline => {
                 "Read about the signal's own baseline, which wanders off zero: it reads more.".into()
             }
@@ -593,28 +576,14 @@ impl Finding {
                 if used_bits == 1 { "" } else { "s" },
                 if completes { ", and they make the checksum hold: it proves nothing here." } else { "." }
             ),
-            Finding::Dropout { from, bits, .. } => format!(
-                "The bits stop at byte {}, where the signal drops out or a bit is stretched too long to read, and {bits} bit{} lost there; the block was read on behind, the length its header asks for saying how many. They are 0s here, never read, so the checksum proves nothing.",
-                from / 8,
-                if bits == 1 { " is" } else { "s are" }
-            ),
             Finding::StrayZero { .. } => {
                 "A stray 0x00 byte behind the header, which a tape copier leaves, is left out.".into()
-            }
-            Finding::FadeSlicer { .. } => {
-                "The signal fades out for a moment; the block was read again following its level down.".into()
             }
             Finding::MergedSync { .. } => {
                 "The sync pulses are merged into the signal beside them or distorted; the bits are read where the block is.".into()
             }
             Finding::Overrun { .. } => {
                 "The block in front reads on past the length it was asked for; the bits behind it are kept as raw signal.".into()
-            }
-            Finding::Voted { readings, .. } => format!(
-                "None of the {readings} readings of the channels and baselines reads it whole; each byte is the one most of them read where they are in step, and the checksum holds."
-            ),
-            Finding::Joined { .. } => {
-                "None of the readings of the channels and baselines reads it whole, each losing it at its own place; it is joined from the start of one and the end of another, which agree where one hands over to the other, and the checksum holds.".into()
             }
             Finding::Asymmetric { bits, .. } => format!(
                 "{bits} of its bits {} read from two half-waves no saver writes as a bit, which differ too far or sum to more than any bit: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
@@ -625,19 +594,18 @@ impl Finding {
                 bits.len(),
                 if bits.len() == 1 { "is" } else { "are" }
             ),
-            Finding::LostLobe { .. } => {
-                "The signal lost a lobe here, which merged a whole bit into the half-wave beside it; that half-wave is read as the three it held, and the loader's check holds.".into()
-            }
+            Finding::LostLobe { checksum, .. } => format!(
+                "The signal lost a lobe here, which merged a whole bit into the half-wave beside it; that half-wave is read as the three it held{}. A Spectrum takes it for one half-wave and does not load the block from this recording.",
+                if checksum { ", and the block's check holds" } else { "" }
+            ),
             Finding::BandPass { .. } => {
                 "Read through a band-pass filter, which proves it more surely than the signal as it is.".into()
             }
             Finding::BandPassOnly => "Read through a band-pass filter: the signal as it is reads no block.".into(),
-            Finding::Drag { .. } => {
-                "The tape slows inside the block, as drag in the transport holds it back; its bits were read at the speed of the bits before each one, and the checksum holds.".into()
-            }
-            Finding::ShortLeader { .. } => {
-                "The pilot tone in front is too short for the Spectrum's ROM to load the block: cut, broken by a dropout, or shortened by a game's own loader. It was read from what is left, and its checksum holds.".into()
-            }
+            Finding::ShortLeader { checksum, .. } => format!(
+                "The pilot tone in front is too short for the Spectrum's ROM to load the block: cut, broken by a dropout, or shortened by a game's own loader. It was read from what is left{}.",
+                if checksum { ", and its checksum holds" } else { "" }
+            ),
         }
     }
 }
@@ -664,18 +632,10 @@ impl Decoded {
         self.findings.iter().any(|f| matches!(f, Finding::PartialFinalByte { block, .. } if *block == i))
     }
 
-    /// The bits of block `i` a gap took, 0s never read ([`Finding::Dropout`]).
-    pub fn lost(&self, i: usize) -> Option<std::ops::Range<usize>> {
-        self.findings.iter().find_map(|f| match *f {
-            Finding::Dropout { block, from, bits } if block == i => Some(from..from + bits),
-            _ => None,
-        })
-    }
-
     /// What block `i` proves, given `proof` from its bytes: no more than [`proof::filled_out`]
-    /// allows where its last byte was filled out, or a gap's bits.
+    /// allows where its last byte was filled out.
     pub fn proof_of(&self, i: usize, proof: Proof) -> Proof {
-        if self.filled_out(i) || self.lost(i).is_some() {
+        if self.filled_out(i) {
             proof::filled_out(proof)
         } else {
             proof
@@ -823,6 +783,7 @@ pub fn decode_file(
             Err(_) => {}
         }
     }
+    say_checksums(&mut kept);
     progress(Progress { pulses_read: 0, pulses: 0, blocks: most, done: 1.0 });
     Ok(kept)
 }
@@ -833,9 +794,7 @@ const PLAIN_SHARE: f32 = 0.5;
 
 /// [`decode_file`] through `filter` alone; `stereo` whether the recording has two channels.
 ///
-/// A stereo recording with no channel chosen is decoded per channel (`best_channel`); one
-/// channel, or a mono recording, has the blocks none of its baselines reads whole joined from the
-/// start of one and the end of the other ([`crate::combine::join`]).
+/// A stereo recording with no channel chosen is decoded per channel (`best_channel`).
 #[allow(clippy::too_many_arguments)]
 fn decode_through(
     name: &str,
@@ -867,30 +826,28 @@ fn decode_through(
                     )
                 },
                 progress,
-            );
+            )
+            .map(|mut d| {
+                say_checksums(&mut d);
+                d
+            });
         }
         Channels::Best => Channel::Mix,
     };
-    let (mut kept, readings) =
-        decode_channel(name, bytes, channel, loaders, filter, window, inflate, progress, cancel)?;
-    // One channel's baselines each lose a lobe at their own places, as two channels do; with two
-    // readings at most there is no vote, and the same samples narrow no gap.
-    join(&mut kept, &readings.iter().collect::<Vec<&Decoded>>(), None);
+    let mut kept = decode_channel(name, bytes, channel, loaders, filter, window, inflate, progress, cancel)?;
+    say_checksums(&mut kept);
     Ok(kept)
 }
 
 /// The decode `decode` makes of the mix, the left or the right channel that delivers most, the
-/// other two merged into it ([`crate::combine::merge`]), and the blocks none of them reads whole
-/// joined from the start of one reading and the end of another ([`crate::combine::join`]) or read
-/// again byte by byte from every reading of every channel ([`crate::combine::vote`]). A
-/// channel that cannot be decoded delivers nothing; when none can, the mix's error stands.
+/// other two merged into it ([`crate::combine::merge`]). A channel that cannot be decoded
+/// delivers nothing; when none can, the mix's error stands.
 fn best_channel(
-    mut decode: impl FnMut(Channel, &mut dyn FnMut(Progress)) -> Result<Readings, DecodeError>,
+    mut decode: impl FnMut(Channel, &mut dyn FnMut(Progress)) -> Result<Decoded, DecodeError>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Decoded, DecodeError> {
     const ORDER: [Channel; 3] = [Channel::Mix, Channel::Left, Channel::Right];
     let mut decodes = Vec::with_capacity(ORDER.len());
-    let (mut readings, mut channels) = (Vec::new(), Vec::new());
     let mut most = 0;
     for (i, channel) in ORDER.into_iter().enumerate() {
         let got = decode(channel, &mut |p| {
@@ -901,16 +858,9 @@ fn best_channel(
         if matches!(got, Err(DecodeError::Cancelled)) {
             return Err(DecodeError::Cancelled);
         }
-        decodes.push(got.map(|(kept, read)| {
-            channels.extend(std::iter::repeat_n(channel, read.len()));
-            readings.extend(read);
-            kept
-        }));
+        decodes.push(got);
     }
     let (i, mut kept) = keep_and_merge(decodes, |k| Source::Channel(ORDER[k]))?;
-    let readings: Vec<&Decoded> = readings.iter().collect();
-    join(&mut kept, &readings, Some(Heard { channels: &channels, kept: ORDER[i] }));
-    vote(&mut kept, &readings);
     kept.findings.insert(0, Finding::Channel { kept: ORDER[i] });
     Ok(kept)
 }
@@ -947,10 +897,6 @@ fn best_index(
     Ok((i, decodes))
 }
 
-/// What `decode_channel` and `decode_sound` give: the decode, and the readings it was kept
-/// and merged from, one for each baseline it was read on (only one for pulses).
-type Readings = (Decoded, Vec<Decoded>);
-
 /// Decodes `channel` of a recording file, as [`decode_file`] says.
 #[allow(clippy::too_many_arguments)]
 fn decode_channel(
@@ -963,7 +909,7 @@ fn decode_channel(
     inflate: Inflate,
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
-) -> Result<Readings, DecodeError> {
+) -> Result<Decoded, DecodeError> {
     let in_window = |pulses: Vec<Pulse>| -> Result<Vec<Pulse>, DecodeError> {
         let pulses: Vec<Pulse> = match &window {
             Some(window) => pulses.into_iter().filter(|p| window.contains(&p.start)).collect(),
@@ -982,8 +928,7 @@ fn decode_channel(
         }
         Recording::Out(lengths) => (from_tstates(&lengths), TSTATES_PER_SEC),
     };
-    let read = decode_pulses_from(&in_window(pulses)?, rate_hz, loaders, progress, cancel, (0.0, 1.0))?;
-    Ok((read.clone(), vec![read]))
+    decode_pulses_from(&in_window(pulses)?, rate_hz, loaders, progress, cancel, (0.0, 1.0))
 }
 
 /// Decodes sampled audio, its edges found on the zero line and on the tracked baseline
@@ -997,9 +942,7 @@ fn decode_channel(
 /// block at all is not taken as whole and the tracked baseline is tried too. Nothing says beforehand which
 /// line reads best, so both are decoded and a block is kept from whichever proves it more surely;
 /// the tracked baseline is skipped only once the zero line's decode holds nothing but whole blocks and
-/// plain pauses, since neither the selection nor the merge could then take anything more from it. On
-/// either line, a block a header asks for that does not read whole is read again by the fade slicer
-/// (`read_faded`).
+/// plain pauses, since neither the selection nor the merge could then take anything more from it.
 fn decode_sound(
     sound: &Sound,
     loaders: Loaders,
@@ -1007,7 +950,7 @@ fn decode_sound(
     in_window: impl Fn(Vec<Pulse>) -> Result<Vec<Pulse>, DecodeError>,
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
-) -> Result<Readings, DecodeError> {
+) -> Result<Decoded, DecodeError> {
     use std::cell::{Cell, RefCell};
     const BASELINES: [edges::Baseline; 2] = [edges::Baseline::Zero, edges::Baseline::Tracked];
     // The samples run out when the flag is set, so a cancel ends the edge detector's passes too:
@@ -1029,287 +972,49 @@ fn decode_sound(
             }
         })
     };
-    let decodes =
-        edges::detect_pulses_each(samples, sound.rate_hz, filter, &BASELINES, |baseline, pulses| {
-            if cancel.load(Ordering::Relaxed) {
-                return ControlFlow::Break(Err(DecodeError::Cancelled));
-            }
-            let from = edges_done() + blocks_done.get();
-            blocks_done.set(blocks_done.get() + per_axis);
-            let mut each = |p: Progress| {
-                most.set(most.get().max(p.blocks));
-                (report.borrow_mut())(Progress { blocks: most.get(), ..p });
-            };
-            let got = in_window(pulses).and_then(|p| {
-                let read = decode_pulses_from(
-                    &p,
-                    sound.rate_hz,
-                    loaders,
-                    &mut each,
-                    cancel,
-                    (from, from + per_axis),
-                )?;
-                let faded = || {
-                    let fade_pulses = edges::detect_pulses_sliced(
-                        samples,
-                        sound.rate_hz,
-                        filter,
-                        baseline,
-                        edges::Slicer::Fade,
-                    );
-                    in_window(fade_pulses.map_err(ImportError::Filter)?)
-                };
-                read_faded(read, &p, faded, sound.rate_hz, loaders, cancel)
-            });
-            let whole = got.as_ref().is_ok_and(|d| {
-                !d.blocks.is_empty()
-                    && !d.findings.iter().any(|f| {
-                        matches!(
-                            f,
-                            Finding::BadChecksum { .. }
-                                | Finding::Short { .. }
-                                | Finding::PartialFinalByte { .. }
-                                | Finding::RawSignal { .. }
-                                | Finding::Collapsed { .. }
-                                | Finding::Lost { .. }
-                        )
-                    })
-            });
-            if whole {
-                ControlFlow::Break(got)
-            } else {
-                ControlFlow::Continue(got)
-            }
-        })
-        .map_err(ImportError::Filter)?;
+    let decodes = edges::detect_pulses_each(samples, sound.rate_hz, filter, &BASELINES, |_, pulses| {
+        if cancel.load(Ordering::Relaxed) {
+            return ControlFlow::Break(Err(DecodeError::Cancelled));
+        }
+        let from = edges_done() + blocks_done.get();
+        blocks_done.set(blocks_done.get() + per_axis);
+        let mut each = |p: Progress| {
+            most.set(most.get().max(p.blocks));
+            (report.borrow_mut())(Progress { blocks: most.get(), ..p });
+        };
+        let got = in_window(pulses).and_then(|p| {
+            decode_pulses_from(&p, sound.rate_hz, loaders, &mut each, cancel, (from, from + per_axis))
+        });
+        let whole = got.as_ref().is_ok_and(|d| {
+            !d.blocks.is_empty()
+                && !d.findings.iter().any(|f| {
+                    matches!(
+                        f,
+                        Finding::BadChecksum { .. }
+                            | Finding::Short { .. }
+                            | Finding::PartialFinalByte { .. }
+                            | Finding::RawSignal { .. }
+                            | Finding::Collapsed { .. }
+                            | Finding::Lost { .. }
+                    )
+                })
+        });
+        if whole {
+            ControlFlow::Break(got)
+        } else {
+            ControlFlow::Continue(got)
+        }
+    })
+    .map_err(ImportError::Filter)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(DecodeError::Cancelled);
     }
-    let readings = decodes.iter().filter_map(|d| d.as_ref().ok().cloned()).collect();
     let (i, mut kept) = keep_and_merge(decodes, |k| Source::Baseline(BASELINES[k]))?;
     if BASELINES[i] == edges::Baseline::Tracked {
         kept.findings.insert(0, Finding::TrackedBaseline);
     }
     progress(Progress { pulses_read: 0, pulses: 0, blocks: most.get(), done: 1.0 });
-    Ok((kept, readings))
-}
-
-/// `read`, the decode of the `peak_pulses`, with each block expected to hold bytes it does not
-/// (`unanswered`) read again from the fade slicer's pulses ([`edges::Slicer::Fade`]), which `faded`
-/// cuts when one is expected.
-///
-/// A dropout narrower than the peak slicer's window leaves no edge across it, so the block ends
-/// there and the bytes are not in those pulses at all; read again from the fade slicer at the length
-/// its header asks for, a block stands only where its checksum is good there, never as the
-/// peak slicer's read filled out with 0x00 bytes (which also keeps the checksum) or with a byte a
-/// lower-arming slicer reads past the block's end. Each answer's segment, from its pilot to where
-/// its bits stop, takes the fade slicer's pulses in place of the peak slicer's and the whole is
-/// decoded again, so the pauses and blocks around it are read as ever ([`Finding::FadeSlicer`]);
-/// what is still expected is asked again of that decode, and the passes end once none answers
-/// something new, since each answer takes a segment no other has taken.
-fn read_faded(
-    read: Decoded,
-    peak_pulses: &[Pulse],
-    faded: impl FnOnce() -> Result<Vec<Pulse>, DecodeError>,
-    grid_hz: u32,
-    loaders: Loaders,
-    cancel: &AtomicBool,
-) -> Result<Decoded, DecodeError> {
-    let to_t = f64::from(TSTATES_PER_SEC) / f64::from(grid_hz);
-    let end_of = |p: &Pulse| p.start + p.tstates / to_t;
-    let (mut faded, mut fade_pulses) = (Some(faded), Vec::new());
-    // Each answer: its bytes and the segment it takes, in order.
-    let mut answers: Vec<(Vec<u8>, f64, f64)> = Vec::new();
-    // The expected already looked for, by where and how much.
-    let mut asked: Vec<(u64, usize)> = Vec::new();
-    let (mut kept, mut merged_now): (Decoded, Option<Vec<Pulse>>) = (read, None);
-    loop {
-        let heard = merged_now.as_deref().unwrap_or(peak_pulses);
-        let expected: Vec<Expected> = unanswered(&kept, heard)
-            .into_iter()
-            .filter(|o| !asked.contains(&(o.from.to_bits(), o.want)))
-            .collect();
-        if expected.is_empty() {
-            return Ok(kept);
-        }
-        if let Some(cut) = faded.take() {
-            fade_pulses = cut()?;
-        }
-        let start_at =
-            |i: usize| fade_pulses.get(i).map_or_else(|| fade_pulses.last().map_or(0.0, end_of), |p| p.start);
-        let mut found = Vec::new();
-        for Expected { had, from: look, until, want, behind } in expected {
-            asked.push((look.to_bits(), want));
-            let Some(at) = fade_pulses.iter().position(|p| p.start >= look) else { continue };
-            let Some(b) = next_block(&fade_pulses, at, Some(want), &ROM, cancel) else { continue };
-            // From the run the leader locked on: a pilot's front before a break in it is the
-            // peak slicer's to read, the fade slicer only where the block was lost.
-            let (from, to) = (start_at(b.lock), start_at(b.bits_end));
-            let zeros_behind =
-                b.data.starts_with(had) && b.data[had.len().min(b.data.len())..].iter().all(|&d| d == 0);
-            // A header expected by its flag answers as a header in every field; a block behind one, as
-            // the block it asks for.
-            let answers_it = b.used_bits == 8
-                && b.lost.is_none()
-                && match behind {
-                    Some(_) => proof::between(None, &b.data, behind) >= Proof::Answer && to <= until,
-                    None if had.first() == Some(&0x00) && want == proof::HEADER_LEN => {
-                        proof::of(&b.data) == Proof::Header
-                    }
-                    None => proof::answering(&b.data, want) == Proof::Answer,
-                };
-            let free = |a: &(Vec<u8>, f64, f64)| a.2 <= from || to <= a.1;
-            if answers_it && !zeros_behind && from < until && answers.iter().chain(&found).all(free) {
-                found.push((b.data, from, to));
-            }
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DecodeError::Cancelled);
-        }
-        if found.is_empty() {
-            return Ok(kept);
-        }
-        let mut all = answers.clone();
-        all.extend(found);
-        all.sort_by(|a, b| a.1.total_cmp(&b.1));
-        // The peak slicer's pulses up to each segment, the fade slicer's inside it, the pulse that runs
-        // across either end cut there.
-        let mut merged = Vec::with_capacity(peak_pulses.len());
-        let mut rest = peak_pulses;
-        for (_, from, to) in &all {
-            let before = rest.partition_point(|p| p.start < *from);
-            merged.extend_from_slice(&rest[..before]);
-            if let Some(last) = merged.last_mut().filter(|p| end_of(p) > *from) {
-                last.tstates = (from - last.start) * to_t;
-            }
-            merged.extend(fade_pulses.iter().filter(|p| p.start >= *from && p.start < *to));
-            rest = &rest[before..];
-            let after = rest.partition_point(|p| p.start < *to);
-            if let Some(across) = after.checked_sub(1).map(|k| rest[k]).filter(|p| end_of(p) > *to) {
-                merged.push(Pulse {
-                    tstates: (end_of(&across) - to) * to_t,
-                    start: *to,
-                    quiet: across.quiet,
-                });
-            }
-            rest = &rest[after..];
-        }
-        merged.extend_from_slice(rest);
-        let mut again = decode_pulses_from(&merged, grid_hz, loaders, &mut |_| {}, cancel, (0.0, 1.0))?;
-        merged_now = Some(merged);
-        for (data, from, to) in &all {
-            let found = (0..again.blocks.len()).find(|&i| {
-                matches!(&again.blocks[i].body, Body::Standard { data: d, .. } if d == data)
-                    && again.extents[i].start < *to
-                    && *from < again.extents[i].end
-            });
-            // Read again from the same pulses, the answer is there; where it is not, nothing
-            // stands.
-            let Some(block) = found else { return Ok(kept) };
-            again.findings.push(Finding::FadeSlicer { block });
-        }
-        answers = all;
-        kept = again;
-    }
-}
-
-/// A block a decode expects: the bytes read in its place, where to look for it from, before where its
-/// pilot must start, and the length expected; and for a header expected in front of a block, that block,
-/// which must answer it.
-struct Expected<'a> {
-    had: &'a [u8],
-    from: f64,
-    until: f64,
-    want: usize,
-    behind: Option<&'a [u8]>,
-}
-
-/// The blocks expected to hold bytes they do not, in order.
-///
-/// Behind a ROM header, the block it asks for: from where the header's signal ends to the end of
-/// the next block of bytes, which does not answer it ([`proof::answering`]) whatever lies
-/// between, or to the end of the recording where no block of bytes follows: a block whose
-/// pilot or sync a dropout took was read as nothing. And each block under the header's flag
-/// `0x00` that is no header its fields prove, expected to hold a header's 19 bytes, which the ROM asks for
-/// by that flag.
-///
-/// And a header in front of a block under the data flag `0xFF` that no header asks for, where a
-/// block did not read in front of it: the pause before it holds a ROM pilot with bits behind
-/// ([`Finding::Lost`]), or `pulses`, the ones `d` was read from, show the raw signal before it
-/// does. The ROM loads such a block behind its header, and a dropout at the header's sync or flag
-/// leaves the peak slicer no block there to expect anything of. Nothing says how long the lost block
-/// was, so only a header the block behind it answers is taken ([`proof::between`]), which a
-/// chance checksum is not.
-fn unanswered<'a>(d: &'a Decoded, pulses: &[Pulse]) -> Vec<Expected<'a>> {
-    // A header and what answers it are standard blocks; a turbo loader's block is expected nothing of
-    // by its bytes.
-    let image = proof::standard;
-    let mut expected = Vec::new();
-    for (i, b) in d.blocks.iter().enumerate() {
-        let Some(data) = image(b) else { continue };
-        let extent = d.extents[i];
-        if data.first() == Some(&0x00) && d.proof_of(i, proof::of(data)) < Proof::Header {
-            expected.push(Expected {
-                had: data,
-                from: extent.start,
-                until: extent.end,
-                want: proof::HEADER_LEN,
-                behind: None,
-            });
-        }
-        if data.first() == Some(&0xFF) && d.proof_of(i, proof::at(&d.blocks, i)) == Proof::Verified {
-            let front = i.checked_sub(1);
-            let lost = d
-                .findings
-                .iter()
-                .any(|f| matches!(f, Finding::Lost { block, what: Loss::Pilot, .. } if *block == front));
-            let raw = front
-                .filter(|&k| matches!(d.blocks[k].body, Body::Csw { .. } | Body::Direct { .. }))
-                .is_some_and(|k| {
-                    let e = d.extents[k];
-                    let held = &pulses[pulses.partition_point(|p| p.start < e.start)
-                        ..pulses.partition_point(|p| p.start < e.signal_end)];
-                    rom_pilot(held).is_some_and(|pilot| burst_behind(held, pilot))
-                });
-            if lost || raw {
-                let from = match front {
-                    Some(k) if raw => d.extents[k].start,
-                    Some(k) => d.extents[k].signal_end,
-                    None => 0.0,
-                };
-                expected.push(Expected {
-                    had: &[],
-                    from,
-                    until: extent.start,
-                    want: proof::HEADER_LEN,
-                    behind: Some(data),
-                });
-            }
-        }
-        let Some(want) = proof::asks(data) else { continue };
-        let from = extent.signal_end;
-        match (i + 1..d.blocks.len()).find(|&j| image(&d.blocks[j]).is_some()) {
-            Some(leg) => {
-                let data = image(&d.blocks[leg]).expect("found by its bytes");
-                if d.proof_of(leg, proof::answering(data, want)) != Proof::Answer {
-                    expected.push(Expected {
-                        had: data,
-                        from,
-                        until: d.extents[leg].end,
-                        want,
-                        behind: None,
-                    });
-                }
-            }
-            None => expected.push(Expected { had: &[], from, until: f64::INFINITY, want, behind: None }),
-        }
-    }
-    // A block behind a header can be expected twice, as the header's answer and by its own flag: the
-    // header's request, the one the ROM loads it by, comes first, and an answer to it leaves no
-    // room for the second.
-    expected.sort_by(|a, b| a.from.total_cmp(&b.from));
-    expected.dedup_by(|b, a| a.from == b.from);
-    expected
+    Ok(kept)
 }
 
 /// The T-states a pause opens with: TZX plays one as 1 ms at the level the block left, then low.
@@ -1385,8 +1090,10 @@ fn decode_pulses_from(
     let mut expected = None;
     // Where the bits of the last block read stop, past its end when it ran on.
     let mut bits_end = 0;
-    // Whether the last block read stopped short of its end (`Loss::Rest`).
+    // Whether the last block read stopped short of its end (`Loss::Rest`), and the scheme it was
+    // read by, whose bits a gap behind it may hold (`Loss::Bits`).
     let mut cut = false;
+    let mut front: Option<Scheme> = None;
     let mut loader = match loaders {
         Loaders::Recognised => Loader::Rom,
         Loaders::Only(l) => l,
@@ -1593,7 +1300,7 @@ fn decode_pulses_from(
         let keep = bits_end.clamp(pos, segment_end) - pos;
         let stage =
             found.as_ref().and_then(|r| r.stage).map_or(0, |s| segment_end - s.clamp(pos, segment_end));
-        let collapsed = settle(&mut out, &segment, keep, stage, cut, at(segment_end), grid_hz);
+        let collapsed = settle(&mut out, &segment, keep, stage, (cut, front), at(segment_end), grid_hz);
         if pos == 0 {
             out.collapsed_ends[0] = collapsed;
         }
@@ -1618,7 +1325,7 @@ fn decode_pulses_from(
             }
             out.findings.push(f);
         }
-        cut = reading.cut;
+        (cut, front) = (reading.cut, Some(reading.scheme));
         expected = reading.asks;
         if train {
             loader = Loader::SpeedLock;
@@ -1680,7 +1387,31 @@ fn decode_pulses_from(
         blocks: out.blocks.len(),
         done: to,
     });
+    say_checksums(&mut out);
     Ok(out)
+}
+
+/// Says in each [`Finding::ShortLeader`] and [`Finding::LostLobe`] of `d` whether its block's
+/// checksum holds, by the block's proof as `d` holds it ([`crate::combine::checksum_holds`]): where
+/// a decode is done, since a merge can change the block's bytes.
+fn say_checksums(d: &mut Decoded) {
+    let holds: Vec<Option<bool>> = d
+        .findings
+        .iter()
+        .map(|f| match *f {
+            Finding::ShortLeader { block, .. } | Finding::LostLobe { block, .. } => {
+                Some(checksum_holds(d, block))
+            }
+            _ => None,
+        })
+        .collect();
+    for (f, holds) in d.findings.iter_mut().zip(holds) {
+        if let (Finding::ShortLeader { checksum, .. } | Finding::LostLobe { checksum, .. }, Some(holds)) =
+            (f, holds)
+        {
+            *checksum = holds;
+        }
+    }
 }
 
 /// What a loader read at one lock: one block, or the blocks of a part a loader reads as one (a
@@ -1753,7 +1484,7 @@ fn how_read(b: &RawBlock) -> Vec<Finding> {
         findings.push(Finding::MergedSync { block: 0 });
     }
     if b.short_leader {
-        findings.push(Finding::ShortLeader { block: 0 });
+        findings.push(Finding::ShortLeader { block: 0, checksum: false });
     }
     if b.asymmetric > 0 {
         findings.push(Finding::Asymmetric { block: 0, bits: b.asymmetric });
@@ -1761,8 +1492,8 @@ fn how_read(b: &RawBlock) -> Vec<Finding> {
     if !b.near.is_empty() {
         findings.push(Finding::NearThreshold { block: 0, bits: b.near.clone() });
     }
-    if b.drag {
-        findings.push(Finding::Drag { block: 0 });
+    if b.lost_lobes > 0 {
+        findings.push(Finding::LostLobe { block: 0, checksum: false });
     }
     findings
 }
@@ -1788,9 +1519,6 @@ pub(crate) fn rom_reading(b: RawBlock, expected: Option<usize>) -> Reading {
     if b.short {
         findings.push(Finding::Short { block: 0, expected: expected.unwrap_or(0), read: b.data.len() });
     }
-    if let Some(lost) = &b.lost {
-        findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
-    }
     Reading {
         scheme: ROM,
         findings,
@@ -1809,19 +1537,14 @@ pub(crate) fn rom_reading(b: RawBlock, expected: Option<usize>) -> Reading {
 /// `loader`'s reading `b` by `scheme`, as the block it is written at ([`Loader::block_at`]). A
 /// turbo loader's block ends where its bits stop, and says how many of its last byte's bits it
 /// holds; nothing says it stopped short, and nothing asks for the next. Where its loader checks
-/// the ROM's checksum, the whole bytes say whether it holds ([`Finding::ReadBy`]). Where the block
-/// was read on behind a gap to the length its loader asked ([`RawBlock::lost`]), the gap is said
-/// ([`Finding::Dropout`]) and the check cannot hold: the gap's bits are 0s never read.
+/// the ROM's checksum, the whole bytes say whether it holds ([`Finding::ReadBy`]).
 fn turbo_reading(b: RawBlock, loader: Loader, scheme: &Scheme) -> Reading {
     let mut findings = how_read(&b);
     let whole = &b.data[..b.data.len() - usize::from(b.used_bits < 8)];
-    let checked = scheme.checksum.then(|| b.lost.is_none() && proof::of(whole) != Proof::None);
+    let checked = scheme.checksum.then(|| proof::of(whole) != Proof::None);
     findings.push(Finding::ReadBy { block: 0, loader, checked });
     if checked == Some(false) {
         findings.push(Finding::BadChecksum { block: 0 });
-    }
-    if let Some(lost) = &b.lost {
-        findings.push(Finding::Dropout { block: 0, from: lost.start, bits: lost.len() });
     }
     Reading {
         scheme: *scheme,
@@ -2003,10 +1726,12 @@ fn biturbo_reading(b: RawBlock, ask: &biturbo::Ask) -> Reading {
 ///
 /// The same pilot is read once more by the ROM's loop at the measured pace
 /// ([`crate::framing::Measured::scheme`]) and written at the measurement: each length to the whole
-/// T-state under it, as [`Loader::block_at`] writes a scheme's, the pilot's pulses as counted and
-/// the bits of its last byte as read. Nothing says it stopped short or asks for the next. Each
-/// scheme of every loader but the ROM's and SpeedLock's, whose reader is no scheme, then reads the
-/// same pilot, and the first to read the same bytes is named ([`Finding::Measured`]).
+/// T-state under it, as [`Loader::block_at`] writes a scheme's, the sync pair in the order the ROM's
+/// sync loop reads it in step ([`crate::framing::Measured::written_sync`]), the pilot's pulses as
+/// counted and the bits of its last byte as read. Nothing says it stopped short or asks for the
+/// next. Each scheme of every loader but the ROM's and SpeedLock's, whose reader is no scheme,
+/// then reads the same pilot, and the first to read the same bytes is named
+/// ([`Finding::Measured`]).
 fn measured_reading(pulses: &[Pulse], b: &RawBlock, search: usize, cancel: &AtomicBool) -> Option<Reading> {
     let m = measure(pulses, b)?;
     let scheme = m.scheme();
@@ -2028,10 +1753,11 @@ fn measured_reading(pulses: &[Pulse], b: &RawBlock, search: usize, cancel: &Atom
     let t = |x: f64| x as u16;
     let signal = read.tone..read.end;
     let bits_from = bytes_from(&read);
+    let (sync1, sync2) = m.written_sync();
     let body = Body::Turbo {
         pilot: t(m.pilot),
-        sync1: t(m.sync1),
-        sync2: t(m.sync2),
+        sync1: t(sync1),
+        sync2: t(sync2),
         zero: t(m.zero),
         one: t(m.one),
         pilot_len: read.pilot_pulses.min(usize::from(u16::MAX)) as u16,
@@ -2185,48 +1911,6 @@ fn own_proof(t: &Reading) -> Proof {
     }
 }
 
-/// `t` with the bits of a gap its first block of data was read on behind ([`Finding::Dropout`])
-/// taken from `rom`, the ROM's reading of the same pulses, where `rom` holds the same bytes outside
-/// the gap; its check then said again ([`Finding::ReadBy`], [`Finding::BadChecksum`]) and the gap
-/// no longer said. As it is otherwise.
-fn filled(mut t: Reading, rom: &[u8]) -> Reading {
-    let Some(i) = t.blocks.iter().position(|(body, _)| proof::image_of(body).is_some()) else { return t };
-    let Some((from, bits)) = t.findings.iter().find_map(|f| match f {
-        Finding::Dropout { block, from, bits } if *block == i => Some((*from, *bits)),
-        _ => None,
-    }) else {
-        return t;
-    };
-    let checksum = t.scheme.checksum;
-    let (Body::Turbo { data, used_bits: 8, .. } | Body::PureData { data, used_bits: 8, .. }) =
-        &mut t.blocks[i].0
-    else {
-        return t;
-    };
-    let gap = from / 8..(from + bits).div_ceil(8);
-    let outside = |k: usize| !gap.contains(&k);
-    if rom.len() < data.len() || (0..data.len()).filter(|&k| outside(k)).any(|k| rom[k] != data[k]) {
-        return t;
-    }
-    let n = data.len();
-    data.copy_from_slice(&rom[..n]);
-    let holds = proof::of(data) != Proof::None;
-    t.findings.retain(
-        |f| !matches!(f, Finding::Dropout { block, .. } | Finding::BadChecksum { block } if *block == i),
-    );
-    for f in &mut t.findings {
-        if let Finding::ReadBy { block, checked, .. } = f {
-            if *block == i && checksum {
-                *checked = Some(holds);
-            }
-        }
-    }
-    if checksum && !holds {
-        t.findings.push(Finding::BadChecksum { block: i });
-    }
-    t
-}
-
 /// Of the ROM's reading `rom`, read where a header in front asked for `expected` bytes, and the
 /// loader in force's reading `own` of the pulses from one place, the one that prevails; `ask` what
 /// the loader's code asked of the pilot, where it asked.
@@ -2316,7 +2000,7 @@ fn by_loader(
             // or where it runs on as a block does over a reading at the ask whose check fails. The
             // timing says whose saver wrote the bits only where the ROM reads them to the same bytes:
             // its reading of a faster scheme's bits is 0s, whose lengths say nothing.
-            let ends = r.lost.is_none() && !r.short;
+            let ends = !r.short;
             saver != Saver::Loader
                 && (proves && (saver == Saver::Rom || longer)
                     || own_proof(&t) < Proof::Checksum && longer && ends && rom_reads(&ask.scheme))
@@ -2327,13 +2011,6 @@ fn by_loader(
         };
         if roms {
             return Some(rom_reading(r, expected));
-        }
-        // A whole reading read on behind a gap the loader's loop timed out on, where the ROM's loop,
-        // whose timeout is longer, read on through it: where the ROM reads the scheme's bits to the
-        // same bytes, proves its reading, and reads the loader's bytes outside the gap, the gap's
-        // bits are the ROM's.
-        if ask.whole && proves && rom_reads(&ask.scheme) {
-            return Some(filled(t, &r.data));
         }
         return Some(t);
     }
@@ -2386,14 +2063,13 @@ pub(crate) fn bytes_from(r: &RawBlock) -> usize {
 }
 
 /// How far the ROM's reading `r` proves itself, read where a header in front asked for `expected`
-/// bytes: a last byte filled out with 0s proves nothing ([`proof::filled_out`]), nor do a gap's
-/// bits ([`RawBlock::lost`]).
+/// bytes: a last byte filled out with 0s proves nothing ([`proof::filled_out`]).
 fn rom_proof(r: &RawBlock, expected: Option<usize>) -> Proof {
     let proof = match expected {
         Some(n) => proof::answering(&r.data, n),
         None => proof::of(&r.data),
     };
-    if r.used_bits < 8 || r.lost.is_some() {
+    if r.used_bits < 8 {
         proof::filled_out(proof)
     } else {
         proof
@@ -2473,17 +2149,12 @@ fn saved_by(pulses: &[Pulse], rom: &RawBlock, own: &Scheme) -> bool {
 /// pause; with none beside it, it is no block either, and goes into the pause in front as a gap.
 /// Before any block, a gap is the lead-in, left out and reported. How many pulses went into
 /// gaps that are not a plain pause.
-///
-/// A gap that holds a block that did not read says so ([`Finding::Lost`]): a pilot tone with
-/// signal behind it, or, `cut` where the block in front stopped short of its end, signal from
-/// where it stopped on, `BYTE_PULSES` pulses of it with no gap among them; a block's pause
-/// opens with its 1 ms level and then a gap. Its last `stage` pulses, a decryption stage, stay signal.
 fn settle(
     out: &mut Decoded,
     segment: &[Pulse],
     keep: usize,
     stage: usize,
-    cut: bool,
+    (cut, front): (bool, Option<Scheme>),
     end: f64,
     grid_hz: u32,
 ) -> usize {
@@ -2503,7 +2174,17 @@ fn settle(
     }
     let mut collapsed = 0;
     let mut parts: Vec<Part> = Vec::new();
-    let sorted = sort(segment, keep, stage);
+    let bits = |burst: &[Pulse]| {
+        front.is_some_and(|s| {
+            rom_pilot(burst).is_none()
+                && !speedlock::heard(burst)
+                && [s, ROM].iter().any(|s| bits_in(burst, s, s.pilot))
+        })
+    };
+    // Behind a block that was read: before the first, the burst is the lead-in's.
+    let pilot_led =
+        |burst: &[Pulse]| front.is_some() && rom_pilot(burst).is_some_and(|p| burst_behind(burst, p));
+    let sorted = sort(segment, keep, stage, |burst| bits(burst) || pilot_led(burst));
     let signal_at = |i: Option<usize>| matches!(i.and_then(|i| sorted.get(i)), Some(Part::Signal(_)));
     for (i, part) in sorted.iter().enumerate() {
         let part = match part {
@@ -2517,7 +2198,10 @@ fn settle(
             (_, part) => parts.push(part),
         }
     }
+    // Whether the part in front was a gap, played as a pause.
+    let mut behind_pause = false;
     for part in parts {
+        let behind = std::mem::replace(&mut behind_pause, matches!(part, Part::Gap(_)));
         match part {
             Part::Gap(r) => {
                 let gap = &segment[r.clone()];
@@ -2530,12 +2214,15 @@ fn settle(
                 let rest =
                     cut && r.start == 0 && gap.get(..BYTE_PULSES).is_some_and(|p| p.iter().all(signal));
                 let pilot = rom_pilot(gap);
+                // A pilot with signal behind it is a gap's only before the first block: behind
+                // one it is kept as raw signal.
                 let lost = if rest {
                     Some(Loss::Rest)
                 } else if pilot.is_none() && speedlock::heard(gap) {
                     Some(Loss::Train)
                 } else {
-                    pilot.clone().filter(|p| burst_behind(gap, p.clone())).map(|_| Loss::Pilot)
+                    let led = |p: &std::ops::Range<usize>| held.is_none() && burst_behind(gap, p.clone());
+                    pilot.clone().filter(led).map(|_| Loss::Pilot)
                 };
                 match (lost, held) {
                     (Some(what), block) => out.findings.push(Finding::Lost { block, pulses, what }),
@@ -2549,25 +2236,39 @@ fn settle(
                 // Raw signal holds what some loader can read: a burst shaped like a block, or a
                 // block's overrun past its header's length, whole bytes of it. A gap too short
                 // for a millisecond goes in only beside one of those.
+                let part = &segment[r.clone()];
+                let shaped = block_shaped(part);
                 debug_assert!(
                     (r.start < keep && keep >= BYTE_PULSES)
                         || r.end + stage > segment.len()
-                        || block_shaped(&segment[r.clone()]),
+                        || shaped
+                        || bits(part)
+                        || pilot_led(part),
                     "raw signal of {} pulses holds no block, {keep} kept",
                     r.len()
                 );
-                if let Some(block) = raw_signal(&segment[r.clone()], grid_hz) {
+                if let Some(block) = raw_signal(&segment[r.clone()], behind, grid_hz) {
                     out.findings.push(Finding::RawSignal { block: out.blocks.len() });
                     if r.start == 0 && keep > 0 {
                         out.findings.push(Finding::Overrun { block: out.blocks.len() });
                     }
-                    if speedlock::heard(&segment[r.clone()]) {
+                    if speedlock::heard(part) {
                         let lost = Finding::Lost {
                             block: Some(out.blocks.len()),
                             pulses: r.len(),
                             what: Loss::Train,
                         };
                         out.findings.push(lost);
+                    } else if r.start >= keep && r.end + stage <= segment.len() && !shaped {
+                        let what = if bits(part) {
+                            Some(Loss::Bits { rest: cut && r.start == 0 })
+                        } else {
+                            pilot_led(part).then_some(Loss::Pilot)
+                        };
+                        if let Some(what) = what {
+                            let block = Some(out.blocks.len());
+                            out.findings.push(Finding::Lost { block, pulses: r.len(), what });
+                        }
                     }
                     out.blocks.push(block);
                     out.extents.push(Extent { start: at(r.start), end: at(r.end), signal_end: at(r.end) });

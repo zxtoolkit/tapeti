@@ -11,7 +11,7 @@ mod common;
 use common::bounds::{holds, payload, short_halves, Frame, Nominal, Quantity};
 use common::degrade::{hiss, spacing_loss, speed as play_at, wow};
 use common::rom::Loop;
-use common::same_tape;
+use common::{lengths, pulses, same_tape};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
@@ -221,6 +221,36 @@ fn a_compilation_side_reads_each_game() {
     let got = decode(&tape, Loaders::Recognised);
     whole(&got, &tape, 1.0..=1.0).unwrap();
     assert_eq!(read_by(&got), (vec![3, 7], vec![1, 5]), "{:?}", got.findings);
+}
+
+#[test]
+fn a_stream_that_lost_lobes_reads_whole_with_no_checksum_to_ask() {
+    // A lobe that never crosses runs three half-waves into one pulse, and the pair that holds it is two
+    // bits. The routine reads it as one, every byte behind it a bit early, and checks nothing; so does no
+    // reading here, and the pair is read as its two bits at once. Four lobes lost, at either speed.
+    for scheme in [0, 1] {
+        let tape = vec![stream(scheme, 8000, 3, 2000)];
+        let mut lens = lengths(&of_blocks(&tape).unwrap());
+        let bits = lens.iter().position(|&t| t != 2168).unwrap() + 2;
+        for i in [60_003, 20_002, 5000, 1001] {
+            let merged = lens[bits + i - 1..bits + i + 2].iter().sum();
+            lens.splice(bits + i - 1..bits + i + 2, [merged]);
+        }
+        let got = decode_pulses_as(
+            Loaders::Only(By::PowerLoad),
+            &pulses(&lens),
+            3_500_000,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        whole(&got, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("scheme {scheme}: {e}\n{:?}", got.findings));
+        assert!(
+            got.findings.contains(&Finding::LostLobe { block: 0, checksum: false }),
+            "scheme {scheme}: {:?}",
+            got.findings
+        );
+    }
 }
 
 #[test]

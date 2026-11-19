@@ -405,7 +405,7 @@ fn the_loaders_lock_takes_101_leader_pairs_whole_and_99_as_a_short_leader() {
             "{pulses}: {:?}",
             got.blocks.get(5)
         );
-        let said = got.findings.iter().any(|f| matches!(f, Finding::ShortLeader { block: 5 }));
+        let said = got.findings.iter().any(|f| matches!(f, Finding::ShortLeader { block: 5, .. }));
         assert_eq!(said, short, "{pulses}: {:?}", got.findings);
     }
 }
@@ -497,69 +497,6 @@ fn a_rom_header_behind_a_chain_broken_off_follows_the_groups_end() {
         assert!(matches!(blocks[at - 1].body, Body::GroupEnd), "{count}, {pause}: {:?}", blocks);
         assert!(!got.findings.iter().any(Finding::is_problem), "{count}, {pause}: {:?}", got.findings);
     }
-}
-
-/// Where a sub-block of [`with_a_run`] holds two `FF` bytes in a row.
-const RUN: usize = 0x80;
-
-/// [`group_1`] with two `FF` bytes in a row at [`RUN`] of its second sub-block (0x112 bytes,
-/// the count 7 the first asks), its two checks and the parity made again over them.
-fn with_a_run() -> Vec<Block> {
-    let mut blocks = group_1();
-    let Body::Turbo { data: d, .. } = &mut blocks[2].body else { unreachable!() };
-    assert_eq!(d.len(), 0x112);
-    d[RUN..RUN + 2].copy_from_slice(&[0xFF, 0xFF]);
-    d[0x109] = d[2..0x109].iter().fold(0, |x, &b| x ^ b);
-    d[0x109 + 7] = d[1..0x109 + 7].iter().fold(0, |x, &b| x ^ b);
-    let last = d.len() - 1;
-    d[last] = d[..last].iter().fold(0, |x, &b| x ^ b);
-    blocks
-}
-
-fn decode_lengths(l: &[u64]) -> Decoded {
-    decode_pulses_as(Loaders::Recognised, &common::pulses(l), 3_500_000, &mut |_| {}, &AtomicBool::new(false))
-        .unwrap()
-}
-
-fn turbo_blocks(got: &Decoded) -> Vec<usize> {
-    (0..got.blocks.len()).filter(|&i| matches!(got.blocks[i].body, Body::Turbo { .. })).collect()
-}
-
-#[test]
-fn a_dropout_inside_a_sub_block_the_walk_asked_for_is_said_and_its_parity_does_not_hold() {
-    let mut tape = front([0x15, 0xFF]);
-    tape.extend(with_a_run());
-    let l = common::lengths(&of_blocks(&tape).unwrap());
-    // Undamaged, the chain reads whole, each sub-block's parity holding, and nothing is a problem.
-    let got = decode_lengths(&l);
-    same(&got, &tape).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
-    assert!(read_by(&got).0.iter().all(|&(_, c)| c == Some(true)), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
-
-    // The second sub-block's bits begin behind the sixth sync pair, the four ROM blocks' and the
-    // first sub-block's in front, the flag first. The 32 pulses of the two `FF` bytes' 16 bits
-    // become one gap as long as all of them, past the pair the bit loop times out at.
-    let sync = (0..l.len() - 1).filter(|&i| l[i] == 667 && l[i + 1] == 735).nth(5).unwrap();
-    let at = sync + 2 + 16 * RUN;
-    assert_eq!(&l[at..at + 32], &[1710; 32], "{:?}", &l[at - 4..at + 36]);
-    let gap: u64 = l[at..at + 32].iter().sum();
-    let mut cut = l.clone();
-    cut.splice(at..at + 32, [gap]);
-    let got = decode_lengths(&cut);
-    let sub = turbo_blocks(&got)[1];
-    assert!(
-        matches!(&got.blocks[sub].body, Body::Turbo { data, .. } if data.len() == 0x112),
-        "{:?}",
-        got.findings
-    );
-    // The two bytes were never read: the gap is said, and the parity cannot hold over them.
-    assert!(
-        got.findings.iter().any(|f| matches!(f, Finding::Dropout { block, .. } if *block == sub)),
-        "no Dropout on block {sub}: {:?}",
-        got.findings
-    );
-    let checked = read_by(&got).0.iter().find(|&&(b, _)| b == sub).map(|&(_, c)| c);
-    assert_ne!(checked, Some(Some(true)), "{:?}", got.findings);
 }
 
 #[test]

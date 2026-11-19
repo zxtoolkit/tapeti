@@ -1064,8 +1064,8 @@ fn a_decode_of_a_tape_whose_loader_s_code_or_tables_are_changed_ends_with_someth
 
 #[test]
 fn a_decode_of_a_damaged_recording_ends_with_something_to_show() {
-    // Through the samples: both baselines, the band-pass, and for two channels the merge, the
-    // join and the vote, each on blocks the other channel reads otherwise.
+    // Through the samples: both baselines, the band-pass, and for two channels the merge, each on
+    // blocks the other channel reads otherwise.
     let samples = samples();
     let corpus = corpus(&samples);
     // The short tapes: a second of sound is 44,100 samples through every pass.

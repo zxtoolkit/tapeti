@@ -5,14 +5,15 @@
 //! the gap around it.
 //!
 //! Signal is a burst shaped like a block, a tone with a payload behind it, which whatever loader
-//! made it can still read: it goes into a CSW block on the grid it came on, every pulse as it
-//! is. The rest loads as a gap on every machine: blank tape (pulses the edge detector found
-//! quiet), segments with no edge for longer than any block holds, and bursts with no tone and
-//! payload, such as clicks, hum, an orphaned pilot tone or a block's wreckage. It plays as the
-//! pause it lasts.
+//! made it can still read, or a block's bits, with no tone in front, the rest of a block that did
+//! not read (`bits_in`), or behind a pilot the ROM locks on, a block that did not read
+//! (`burst_behind`): it goes into a CSW block on the grid it came on, every pulse as it is. The
+//! rest loads as a gap on every machine: blank tape (pulses the edge detector found quiet),
+//! segments with no edge for longer than any block holds, and bursts with none of those, such as
+//! clicks, hum, hiss or an orphaned pilot tone. It plays as the pause it lasts.
 
 use crate::capture::csw_of_runs;
-use crate::framing::{BYTE_PULSES, GLITCH_MOST, LEADER_PAIRS, ROM, SHORT_LEADER_PAIRS};
+use crate::framing::{Scheme, BYTE_PULSES, GLITCH_MOST, LEADER_PAIRS, ROM, SHORT_LEADER_PAIRS};
 use crate::pulses::Pulse;
 use std::ops::Range;
 use tapeti_core::audio::TSTATES_PER_SEC;
@@ -55,9 +56,12 @@ pub enum Part {
     Signal(Range<usize>),
 }
 
-/// `segment` in gaps and signal, in order, with no two parts of one kind side by side. The first
-/// `keep` pulses and the last `tail` are signal whatever they are.
-pub fn sort(segment: &[Pulse], keep: usize, tail: usize) -> Vec<Part> {
+/// `segment` in gaps and signal, in order, with no two parts of one kind side by side.
+///
+/// The first `keep` pulses and the last `tail` are signal whatever they are, and a burst is signal
+/// where it is block-shaped (`block_shaped`) or `bits` says it holds a block's bits (`bits_in`,
+/// with a pilot in front of them or none).
+pub fn sort(segment: &[Pulse], keep: usize, tail: usize, bits: impl Fn(&[Pulse]) -> bool) -> Vec<Part> {
     let gap = |p: &Pulse| !signal(p);
     let mut parts = Vec::new();
     let mut push = |part: Part| match (parts.last_mut(), part) {
@@ -82,7 +86,8 @@ pub fn sort(segment: &[Pulse], keep: usize, tail: usize) -> Vec<Part> {
         while i < tail && !gap(&segment[i]) {
             i += 1;
         }
-        push(if block_shaped(&segment[start..i]) { Part::Signal(start..i) } else { Part::Gap(start..i) });
+        let burst = &segment[start..i];
+        push(if block_shaped(burst) || bits(burst) { Part::Signal(start..i) } else { Part::Gap(start..i) });
     }
     if tail < segment.len() {
         push(Part::Signal(tail..segment.len()));
@@ -186,31 +191,37 @@ pub(crate) fn pilot_in_pieces(gap: &[Pulse]) -> bool {
 pub(crate) const PILOT_PACE: f64 = 0.15;
 
 /// Whether behind `pilot`, a run of [`rom_pilot`] in `gap`, lies the signal of a block that did
-/// not read: at least a flag and a checksum of pairs the bit loop reads as bits, [`BYTE_PULSES`]
-/// pairs in a row, none of them a gap.
+/// not read ([`bits_in`] at the pilot's speed).
 ///
 /// A pilot alone says no block was lost: a recording that starts inside one, or ends inside one
 /// as the next program's pilot fades, or a block cut by a hole in its pilot and read from what
 /// follows the hole, leaves a pilot and at most fragments of it behind in the gap. A block that
 /// fades under the edge detector's minimum level leaves the same, and so does a pilot with no block
 /// behind it on the tape; the pulses cannot tell them apart ([`crate::entry::Finding::Collapsed`]
-/// names the pilot). A bit is a pair the ROM's bit loop takes before it runs out
-/// ([`crate::framing::Scheme::bit_timeout`]) at
-/// the pilot's speed, and longer than [`GLITCH_MOST`] twice, half the shortest 0 bit's pair the
-/// ROM loads: treble loss that merges a block's halves moves its edges but keeps its pairs about
-/// a bit long, where the tone of a motor or a deck's noise behind a pilot that a recording ends
-/// inside keeps pairs longer, and hiss shorter, than any bit. A pair at the pilot's pace
-/// ([`PILOT_PACE`]), such as the rest of a pilot behind a hole or its last pairs as it fades,
-/// neither counts nor breaks the run. Unlike [`block_shaped`], which keeps signal, this keeps
-/// nothing: the gap plays as it did, and the decode says what is in it.
+/// names the pilot). A pair at the pilot's pace, such as the rest of a pilot behind a hole or its
+/// last pairs as it fades, neither counts nor breaks the run. Such a burst is `crate::entry::Loss::Pilot`.
 pub(crate) fn burst_behind(gap: &[Pulse], pilot: Range<usize>) -> bool {
     let half = gap[pilot.clone()].iter().map(|p| p.tstates).sum::<f64>() / pilot.len() as f64;
-    let speed = ROM.speed(half);
-    let bit = |pair: f64| pair > speed.of(2.0 * GLITCH_MOST) && pair <= speed.of(ROM.bit_timeout(1));
+    bits_in(&gap[pilot.end..], &ROM, half)
+}
+
+/// Whether `pulses` hold the signal of a block's bits: at least a flag and a checksum of pairs
+/// `scheme`'s bit loop reads as bits at the speed a pilot half-wave of `half` T-states measures,
+/// [`BYTE_PULSES`] pairs in a row at either phase, none of them a gap.
+///
+/// A bit is a pair the bit loop takes before it runs out ([`crate::framing::Scheme::bit_timeout`])
+/// and longer than [`GLITCH_MOST`] twice, half the shortest 0 bit's pair the ROM loads: treble loss
+/// that merges a block's halves moves its edges but keeps its pairs about a bit long, where the
+/// tone of a motor or a deck's noise behind a pilot that a recording ends inside keeps pairs
+/// longer, and hiss shorter, than any bit. A pair at the pilot's pace ([`PILOT_PACE`]) is a tone,
+/// which the bit loop reads as 1 bits, and neither counts nor breaks the run.
+pub(crate) fn bits_in(pulses: &[Pulse], scheme: &Scheme, half: f64) -> bool {
+    let speed = scheme.speed(half);
+    let bit = |pair: f64| pair > speed.of(2.0 * GLITCH_MOST) && pair <= speed.of(scheme.bit_timeout(1));
     (0..2).any(|phase| {
         let mut run = 0;
-        for k in (pilot.end + phase..gap.len().saturating_sub(1)).step_by(2) {
-            let (a, b) = (&gap[k], &gap[k + 1]);
+        for k in (phase..pulses.len().saturating_sub(1)).step_by(2) {
+            let (a, b) = (&pulses[k], &pulses[k + 1]);
             let pair = a.tstates + b.tstates;
             if !signal(a) || !signal(b) || !bit(pair) {
                 run = 0;
@@ -264,8 +275,18 @@ pub(crate) fn block_shaped(burst: &[Pulse]) -> bool {
 
 /// `pulses` in a CSW block at `grid_hz`, the rate of the source they came from, or `None` when
 /// they round to nothing on it.
-pub fn raw_signal(pulses: &[Pulse], grid_hz: u32) -> Option<Block> {
+///
+/// A player plays each pulse to an edge at its end, the first at the level it finds. Behind a
+/// pause (`behind_pause`) the edge that ended it is the signal's first, and the half in front of
+/// it lay at the pause's level, as a pilot's first half does (`Reading::add_pilot_pulse`):
+/// a pulse as long as the first goes in front for it, or the block holds one edge too few and
+/// every block behind it plays on the other level.
+pub fn raw_signal(pulses: &[Pulse], behind_pause: bool, grid_hz: u32) -> Option<Block> {
     let scale = f64::from(grid_hz) / f64::from(TSTATES_PER_SEC);
-    let runs: Vec<u64> = pulses.iter().map(|p| (p.tstates * scale).round().max(0.0) as u64).collect();
-    runs.iter().any(|&n| n > 0).then(|| csw_of_runs(grid_hz, &runs))
+    let run = |p: &Pulse| (p.tstates * scale).round().max(0.0) as u64;
+    let runs: Vec<u64> = pulses.iter().map(run).collect();
+    let lead = pulses.first().filter(|_| behind_pause).map(|p| run(p).max(1));
+    runs.iter()
+        .any(|&n| n > 0)
+        .then(|| csw_of_runs(grid_hz, &lead.into_iter().chain(runs).collect::<Vec<_>>()))
 }

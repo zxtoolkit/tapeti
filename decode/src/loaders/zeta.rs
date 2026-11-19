@@ -403,9 +403,6 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
                 if !b.near.is_empty() {
                     findings.push(Finding::NearThreshold { block, bits: b.near });
                 }
-                if b.drag {
-                    findings.push(Finding::Drag { block });
-                }
                 let body = Body::PureData {
                     zero: t(ZERO),
                     one: t(ONE),
@@ -452,7 +449,6 @@ struct Bytes {
     asymmetric: usize,
     /// Its bits read near the threshold ([`Finding::NearThreshold`]).
     near: Vec<u32>,
-    drag: bool,
 }
 
 impl Bytes {
@@ -482,7 +478,6 @@ fn bytes_at(pulses: &[Pulse], at: usize, n: usize, runs_on: bool, pilot_half: f6
         short: read.short,
         asymmetric: read.asymmetric.len(),
         near: read.near,
-        drag: read.drag,
     }
 }
 

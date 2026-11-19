@@ -1152,8 +1152,6 @@ struct Chunk {
     asymmetric: Vec<(usize, bool)>,
     /// Its bits read near the threshold ([`Finding::NearThreshold`]).
     near: Vec<u32>,
-    /// Whether it was read at the speed of its own bits ([`Finding::Drag`]).
-    drag: bool,
     /// Whether a half-wave of it was read split where a lobe was lost ([`Finding::LostLobe`]).
     restored: bool,
 }
@@ -1254,7 +1252,6 @@ fn chunk_at(
         mid_sync,
         asymmetric: read.asymmetric,
         near: read.near,
-        drag: read.drag,
         restored: false,
     })
 }
@@ -1923,7 +1920,6 @@ fn first_call(pulses: &[Pulse], at: usize, pieces: &mut Vec<Piece>, pilot_half: 
         mid_sync: None,
         asymmetric,
         near,
-        drag: chunk.drag,
         restored: false,
     };
     let behind = Chunk {
@@ -1933,7 +1929,6 @@ fn first_call(pulses: &[Pulse], at: usize, pieces: &mut Vec<Piece>, pilot_half: 
         mid_sync: None,
         asymmetric: asymmetric_behind,
         near: near_behind.into_iter().map(|b| b - split).collect(),
-        drag: chunk.drag,
         restored: false,
     };
     pieces.insert(0, Piece::Bytes { at, chunk: first, pause: 0 });
@@ -2135,10 +2130,7 @@ fn written(
                     findings.push(Finding::NearThreshold { block, bits: chunk.near });
                 }
                 if chunk.restored {
-                    findings.push(Finding::LostLobe { block });
-                }
-                if chunk.drag {
-                    findings.push(Finding::Drag { block });
+                    findings.push(Finding::LostLobe { block, checksum: false });
                 }
                 let body = Body::PureData {
                     zero: scheme.zero as u16,

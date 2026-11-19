@@ -11,8 +11,8 @@
 
 mod common;
 
-use common::bounds::payload;
 use common::degrade::{hiss, spacing_loss, speed as play_at, wow};
+use common::rom::{Loader as RomLoader, Loop};
 use common::{same_tape, span, speed, stereo_wav, trash, wobble};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
@@ -20,7 +20,6 @@ use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, tape_band, Channels, Decoded, Finding};
 use tapeti_decode::framing::{measure, next_block, ROM};
-use tapeti_decode::loaders::speedlock::{group_name, Marker, MARKERS};
 use tapeti_decode::loaders::{Loader as By, Loaders};
 use tapeti_decode::pulses::{from_tstates, of_blocks, Pulse};
 use tapeti_decode::waveform::filter::Filter;
@@ -286,21 +285,84 @@ fn framed_wrongly(pilot: u16, sync: [u16; 2], zero: u16, one: u16, n: usize) -> 
 
 #[test]
 fn a_first_sync_pulse_the_rom_takes_for_pilot_is_measured_as_the_saver_s() {
-    // A first sync pulse past the ROM's 1,048 T and a short second: the ROM's loop takes the
-    // first for pilot, the second for its first sync pulse and the first data half for its
-    // second, and reads every bit half a bit out, as 0x00 bytes whose checksum holds.
-    for block in [
-        framed_wrongly(2083, [1050, 403], 571, 1144, 3000),
-        framed_wrongly(2179, [1368, 241], 625, 1250, 3000),
-        framed_wrongly(2066, [1050, 420], 575, 1123, 13),
+    // A first sync pulse past the ROM's 1,048 T and a short second: the ROM's loop takes the first for
+    // pilot, the second for its first sync pulse and the first data half for its second, and reads every
+    // bit half a bit out, as 0x00 bytes whose checksum holds. The block is written the other way round.
+    for (pilot, [first, second], zero, one, n) in [
+        (2083, [1050, 403], 571, 1144, 3000),
+        (2179, [1368, 241], 625, 1250, 3000),
+        (2066, [1050, 420], 575, 1123, 13),
     ] {
-        let tape = vec![block];
+        let tape = vec![framed_wrongly(pilot, [first, second], zero, one, n)];
         let got = decode(&tape, Loaders::Recognised);
-        whole(&got, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
+        let written = [framed_wrongly(pilot, [second, first], zero, one, n)];
+        whole(&got, &written, 1.0..=1.0).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
         assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
         no_problem(&got);
         let rom = decode(&tape, Loaders::Only(By::Rom));
         assert!(rom.blocks.iter().all(zeros), "{:?}", rom.blocks);
+    }
+}
+
+/// `pulses` played slower by `1 / k`: a block whose bits sum to `k` times the ROM's 855 + 1,710 T
+/// then has the ROM's.
+fn slowed(pulses: &[Pulse], k: f64) -> Vec<Pulse> {
+    pulses.iter().map(|p| Pulse { tstates: p.tstates / k, start: p.start / k, ..*p }).collect()
+}
+
+/// Whether the loader of `lp` loads `data` (its flag and checksum included) at every phase over
+/// `pulses`, with those bytes.
+fn loads_by(lp: Loop, pulses: &[Pulse], data: &[u8]) -> bool {
+    (0..59).all(|phase| {
+        let load = RomLoader::with(lp, pulses, f64::from(phase)).load(data[0], data.len() - 2);
+        load.loaded && load.bytes == data
+    })
+}
+
+#[test]
+fn a_measured_first_sync_pulse_the_rom_takes_for_pilot_is_written_behind_the_second() {
+    // The saver's pair, a first pulse past the ROM's sync window and a short second: the ROM's loop reads
+    // it half a bit out in the saver's order and in step with the shorter first (`Measured::written_sync`).
+    // A loop of its shape whose window holds the longer pulse, as these pairs' loaders have, reads both.
+    let mut wide = Loop::ROM;
+    wide.sync_pilot = 0xEC;
+    for (pilot, sync, zero, one) in
+        [(2083, [1050, 403], 571, 1144), (2179, [1368, 241], 625, 1250), (2250, [1500, 650], 630, 1250)]
+    {
+        let mut data = vec![0xFF];
+        data.extend(bytes(299, 5));
+        let data = checksummed(data);
+        let saved = Body::Turbo {
+            pilot,
+            sync1: sync[0],
+            sync2: sync[1],
+            zero,
+            one,
+            pilot_len: 3219,
+            used_bits: 8,
+            pause: 1000,
+            data: data.clone(),
+        };
+        let k = f64::from(zero + one) / (855.0 + 1710.0);
+        let tape = vec![Block::new(saved)];
+        assert!(loads_by(wide, &slowed(&of_blocks(&tape).unwrap(), k), &data), "{sync:?} as saved");
+        let got = decode(&tape, Loaders::Recognised);
+        assert_eq!(measured(&got).0.len(), 1, "{sync:?}: {:?}", got.findings);
+        let Some(Body::Turbo { sync1, sync2, zero, one, data: read, .. }) =
+            got.blocks.first().map(|b| &b.body)
+        else {
+            panic!("{sync:?}: {:?}", got.blocks)
+        };
+        assert_eq!(read, &data, "{sync:?}");
+        let written = slowed(&of_blocks(&got.blocks[..1]).unwrap(), f64::from(zero + one) / (855.0 + 1710.0));
+        for lp in [Loop::ROM, wide] {
+            assert!(
+                loads_by(lp, &written, &data),
+                "{sync:?} as written, sync window to {:#X}",
+                lp.sync_pilot
+            );
+        }
+        assert_eq!([*sync1, *sync2], [sync[1], sync[0]], "{sync:?}");
     }
 }
 
@@ -541,6 +603,24 @@ fn a_rom_block_with_a_bad_checksum_stays_the_rom_s() {
 }
 
 #[test]
+fn a_pilot_whose_halves_hiss_splits_is_no_block() {
+    // A ROM block, and behind its pause a pilot tone of 2,194 T half-waves the recording ends in, among
+    // which hiss splits a half now and then into 410, 525 and 1,259 T. The ROM's sync loop takes the first
+    // two pieces for its sync pair, and the bits behind pair as a 1 over three times its 0, a lost lobe's.
+    let d = checksummed([vec![0xFF], bytes(300, 5)].concat());
+    let mut tone = vec![2194u16; 3000];
+    for whole in [11, 1, 9, 5, 1, 1, 1, 1, 300] {
+        tone.extend([410, 525, 1259]);
+        tone.extend(std::iter::repeat_n(2194, whole));
+    }
+    let tape = vec![standard(d.clone(), 1000), Block::new(Body::PulseSeq { pulses: tone })];
+    let got = decode(&tape, Loaders::Recognised);
+    assert_eq!(bytes_of(&got.blocks)[0], d, "{:?}", got.blocks);
+    assert!(got.blocks.iter().all(|b| matches!(b.body, Body::Standard { .. })), "{:?}", got.blocks);
+    assert_eq!(measured(&got), (vec![], vec![]), "{:?}", got.findings);
+}
+
+#[test]
 fn a_header_asking_for_the_block_shuts_the_route() {
     // The header asks for 1,002 bytes and a loader's block follows: the ROM's reading answers it
     // or fails it, and either stands.
@@ -668,50 +748,6 @@ fn two_blocks_joined_with_no_pause_read_whole() {
 }
 
 // ---- SpeedLock -----------------------------------------------------------------------------
-
-#[test]
-fn a_clicking_train_whose_marker_is_broken_reads_from_where_the_rom_s_sync_falls() {
-    // The first burst is long enough for the ROM's lock, which takes each click pair for a sync with the
-    // pilot running on behind it (a glitch), the end pair and the marker's long halves for pilot, and the
-    // marker's first short pair for its sync; the bits behind are a loader's two classes.
-    let m: Marker = MARKERS[1];
-    let mut halves: Vec<u16> = (0..m.width())
-        .rev()
-        .flat_map(|k| if m.value >> k & 1 == 1 { [1129, 1129] } else { [564, 564] })
-        .collect();
-    // The first two halves merged into one, so that no SpeedLock part reads the marker.
-    halves.splice(0..2, [2258]);
-    let body = checksummed(payload(9, 400));
-    let tape = vec![
-        Block::new(Body::GroupStart { name: group_name(1, 1) }),
-        Block::new(Body::PureTone { pulse_len: 2168, count: 600 }),
-        Block::new(Body::PulseSeq { pulses: vec![715, 715] }),
-        Block::new(Body::PureTone { pulse_len: 2168, count: 212 }),
-        Block::new(Body::PulseSeq { pulses: vec![715, 715] }),
-        Block::new(Body::PureTone { pulse_len: 2168, count: 220 }),
-        Block::new(Body::PulseSeq { pulses: vec![3153, 3153] }),
-        Block::new(Body::PulseSeq { pulses: halves }),
-        Block::new(Body::PureData { zero: 564, one: 1129, used_bits: 8, pause: 1000, data: body.clone() }),
-        Block::new(Body::GroupEnd),
-    ];
-    let got = decode(&tape, Loaders::Recognised);
-    assert!(!got.blocks.iter().any(|b| matches!(b.body, Body::GroupStart { .. })), "{:?}", got.blocks);
-    assert!(
-        got.findings.iter().all(|f| !matches!(f, Finding::ReadBy { .. } | Finding::Loader { .. })),
-        "{:?}",
-        got.findings
-    );
-    assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
-    // The marker's last two bits, 10, then the bytes, from the first short pair on.
-    let mut played: Vec<bool> = vec![true, false];
-    played.extend(body.iter().flat_map(|&v| (0..8).map(move |k| v >> (7 - k) & 1 == 1)));
-    let want: Vec<u8> = played
-        .chunks(8)
-        .map(|c| c.iter().enumerate().fold(0, |a, (j, &x)| a | u8::from(x) << (7 - j)))
-        .collect();
-    let Body::Turbo { data, used_bits, .. } = &got.blocks[0].body else { panic!("{:?}", got.blocks[0]) };
-    assert_eq!((data, *used_bits), (&want, 2), "{:?}", got.findings);
-}
 
 // ---- recordings ---------------------------------------------------------------------------
 

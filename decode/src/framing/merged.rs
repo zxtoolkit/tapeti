@@ -15,7 +15,7 @@
 //! reading prevails wherever no reading proves more than it or displaces it at the right phase
 //! (`Boundary::half_a_bit_out`), and wherever nothing answers.
 
-use super::{read_bytes, Look, Scheme, Speed, Start, BYTE_PULSES, GLITCH_MOST, HALF_CREST};
+use super::{read_bytes, Long, Look, Scheme, Speed, Start, BYTE_PULSES, GLITCH_MOST, HALF_CREST};
 use crate::fallback::TONE_RUN;
 use crate::proof::{self, Proof};
 use crate::pulses::Pulse;
@@ -75,7 +75,7 @@ const FIT_BITS: usize = 96;
 /// ([`WIDTH`]) may be where the pilot ends, in order, up to `anchor`; the ROM's own sync ends
 /// the search. A pulse with the pilot running on behind it, there or behind bits that read as
 /// the pilot does, all 1s, is not where the pilot ends, but a glitch inside it
-/// ([`super::pilot_runs_on`]), whatever form its length fits.
+/// ([`super::look_for_pilot`]), whatever form its length fits.
 pub(super) fn bits_start(
     pulses: &[Pulse],
     from: usize,
@@ -378,7 +378,8 @@ impl Boundary<'_> {
     /// and what they prove ([`proof::of`]): nothing where they do not end at a byte, or run
     /// short of what the header asked.
     fn reading(&self, start: Start) -> (Proof, Vec<u8>) {
-        let read = read_bytes(self.pulses, start, self.expected, false, self.pilot_half, self.scheme);
+        let read =
+            read_bytes(self.pulses, start, self.expected, false, self.pilot_half, Long::Bit, self.scheme);
         if read.short || !read.whole {
             return (Proof::None, read.bytes);
         }

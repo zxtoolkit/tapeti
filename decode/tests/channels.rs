@@ -10,7 +10,7 @@ use common::{same_tape, span, stereo_wav, trash};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::combine::{delivered, join, merge, select, select_reading, shape, vote, Heard, Source};
+use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
 use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::readers::Channel;
@@ -334,58 +334,37 @@ fn a_block_one_reading_reads_whole_answers_the_header_another_read() {
 
 #[test]
 fn a_block_another_reading_puts_where_a_pilot_was_heard_is_no_longer_lost() {
-    // The tracked baseline heard the data block's pilot in the header's pause and read nothing of it;
-    // the zero line reads it there.
+    // The tracked baseline heard the data block's pilot behind the header and read nothing of it: the
+    // pilot and the signal behind it are raw signal there, said to be a block that did not read. The
+    // zero line reads the block, which enters over the raw signal and takes what was said of it along.
     let a = program("A", &(0..200u8).collect::<Vec<u8>>());
     let lost = |block| Finding::Lost { block, pulses: 4000, what: Loss::Pilot };
     let mut tracked = laid(a[..1].to_vec(), 0.0);
-    tracked.extents[0].end = 200_000.0;
-    tracked.findings = vec![lost(Some(0))];
+    let (raw, extent) = raw_signal(9000, 100_000.0, 227);
+    tracked.blocks.push(raw);
+    tracked.extents.push(extent);
+    tracked.findings = vec![Finding::RawSignal { block: 1 }, lost(Some(1))];
     let zero = laid(a.clone(), 0.0);
     let got = combined(&tracked, &[(Source::Baseline(Baseline::Zero), &zero)]);
+    assert_eq!(got.blocks.len(), 2, "{:?}", got.blocks);
     assert_eq!(datas(&got.blocks), datas(&a));
     assert_eq!(got.findings, [Finding::FromBaseline { block: 1, baseline: Baseline::Zero }]);
+    // A block put into the pause behind such raw signal leaves it, and what is said of it.
+    let mut tracked = laid(a[..1].to_vec(), 0.0);
+    let (raw, extent) = raw_signal(4000, 100_000.0, 2000);
+    tracked.blocks.push(raw);
+    tracked.extents.push(extent);
+    tracked.findings = vec![Finding::RawSignal { block: 1 }, lost(Some(1))];
+    let behind = laid(vec![lone_block(60)], 160_000.0);
+    let got = combined(&tracked, &[(Source::Baseline(Baseline::Zero), &behind)]);
+    assert_eq!(got.blocks.len(), 3, "{:?}", got.blocks);
+    assert!(got.findings.contains(&lost(Some(1))), "{:?}", got.findings);
     // Before the first block, where the lead-in held it.
     let mut tracked = laid(Vec::new(), 0.0);
     tracked.findings = vec![Finding::LeadIn { ms: 4000, pulses: 4000 }, lost(None)];
     let got = combined(&tracked, &[(Source::Baseline(Baseline::Zero), &zero)]);
     assert_eq!(datas(&got.blocks), datas(&a));
     assert!(!got.findings.contains(&lost(None)), "{:?}", got.findings);
-}
-
-#[test]
-fn a_block_no_reading_reads_whole_is_read_byte_by_byte_where_most_readings_agree() {
-    let a = program("A", &(0..200u8).map(|k| k.wrapping_mul(13).wrapping_add(1)).collect::<Vec<u8>>());
-    let wrong_at = |at: &[usize]| laid(flipped(&a, 1, at, 0x10), 0.0);
-    let voted = |base: &Decoded, readings: &[&Decoded]| {
-        let mut base = base.clone();
-        vote(&mut base, readings);
-        base
-    };
-    // Three readings, each wrong at a byte of its own: every byte has a majority.
-    let base = wrong_at(&[7]);
-    let (r1, r2, r3) = (wrong_at(&[7]), wrong_at(&[50]), wrong_at(&[120]));
-    let got = voted(&base, &[&r1, &r2, &r3]);
-    assert_eq!(datas(&got.blocks), datas(&a));
-    assert_eq!(got.findings, [Finding::Voted { block: 1, readings: 3 }]);
-    // Two are not a vote.
-    assert_eq!(voted(&base, &[&r1, &r2]).blocks, base.blocks);
-    // Two readings wrong alike at a byte outvote the one right there, and the checksum then
-    // fails: nothing is taken.
-    assert_eq!(voted(&base, &[&r1, &wrong_at(&[7, 50]), &r3]).blocks, base.blocks);
-    // A reading that slips out of step counts up to the slip: behind it three are left in step,
-    // two of them right.
-    let mut slipped = laid(a.clone(), 0.0);
-    if let Body::Standard { data, .. } = &mut slipped.blocks[1].body {
-        let tail: Vec<u8> = data[100..].iter().map(|&d| d.rotate_left(1) ^ 0x5A).collect();
-        data[100..].copy_from_slice(&tail);
-    }
-    let r4 = wrong_at(&[60]);
-    let got = voted(&base, &[&slipped, &r2, &r3, &r4]);
-    assert_eq!(datas(&got.blocks), datas(&a));
-    assert_eq!(got.findings, [Finding::Voted { block: 1, readings: 4 }]);
-    // Where the slip leaves two in step, a byte one of them misreads has no vote.
-    assert_eq!(voted(&base, &[&slipped, &r2, &r3]).blocks, base.blocks);
 }
 
 #[test]
@@ -433,8 +412,8 @@ fn at_one_rank_a_block_read_through_the_roms_sync_outranks_one_read_out_of_step_
 #[test]
 fn a_reading_through_the_sync_pair_with_two_bytes_wrong_does_not_outrank_one_through_a_form() {
     // A screen read through a merged sync, whole, and through the sync pair with bit 3 wrong in
-    // two attributes, the checksum holding: the same start, so the sync decides nothing; the
-    // two readings alike prevail over the one.
+    // two attributes, the checksum holding: the same start, so the sync decides nothing, and the
+    // reading kept stands.
     let a = program("SCREEN", &(0..6912u32).map(|k| (k * 7 + 3) as u8).collect::<Vec<u8>>());
     let mut whole = laid(a.clone(), 0.0);
     whole.findings.push(Finding::MergedSync { block: 1 });
@@ -447,13 +426,6 @@ fn a_reading_through_the_sync_pair_with_two_bytes_wrong_does_not_outrank_one_thr
         &[(Source::Channel(Channel::Left), &other), (Source::Channel(Channel::Right), &damaged)],
     );
     assert_eq!(datas(&got.blocks), datas(&a));
-    // Two alike against it, the damaged reading kept gives way to them.
-    let got = combined(
-        &damaged,
-        &[(Source::Channel(Channel::Left), &whole), (Source::Channel(Channel::Right), &other)],
-    );
-    assert_eq!(datas(&got.blocks), datas(&a));
-    assert_eq!(got.findings[1..], [Finding::BothChannels { block: 1 }]);
 }
 
 #[test]
@@ -477,12 +449,8 @@ fn at_one_rank_a_block_read_through_fewer_asymmetric_halves_outranks_the_other()
     let got = combined(&through(&a, 0, None), &[(Source::Channel(Channel::Left), &through(&out, 1, None))]);
     assert_eq!(datas(&got.blocks), datas(&a));
     assert!(got.findings.is_empty(), "{:?}", got.findings);
-    // Fewer, not none; and over a reading by the peak slicer.
+    // Fewer, not none.
     let got = combined(&through(&out, 2, None), &[(Source::Channel(Channel::Left), &through(&a, 1, None))]);
-    assert_eq!(datas(&got.blocks), datas(&a));
-    let faded = Some(Finding::FadeSlicer { block: 1 });
-    let got =
-        combined(&through(&out, 1, None), &[(Source::Baseline(Baseline::Tracked), &through(&a, 0, faded))]);
     assert_eq!(datas(&got.blocks), datas(&a));
 }
 
@@ -540,12 +508,7 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
     // One near it at each: likewise.
     let got = combined(&read(&wrong, &[first], 0), &[(left, &read(&a, &[second], 1))]);
     assert_eq!(datas(&got.blocks), datas(&wrong));
-    // A block voted byte by byte is no one reading's bits, and none of them is known to be clear.
-    let mut voted = read(&a, &[], 1);
-    voted.findings.push(Finding::Voted { block: 1, readings: 3 });
-    let got = combined(&read(&wrong, &near, 0), &[(left, &voted)]);
-    assert_eq!(datas(&got.blocks), datas(&wrong));
-    // Two readings alike that read the bits near the threshold do not outvote the one clear of it.
+    // Two readings alike that read the bits near the threshold do not outrank the one clear of it.
     let other = read(&wrong, &near, 0);
     let got = combined(&read(&a, &[], 0), &[(left, &other), (Source::Channel(Channel::Right), &other)]);
     assert_eq!(datas(&got.blocks), datas(&a));
@@ -637,8 +600,10 @@ fn one_track_lagging(lag: usize) -> Vec<usize> {
 fn a_segment_one_track_heard_comes_in_to_a_lag_of_4000_samples() {
     // The raw-signal rung takes another reading's segment matched to the blocks either side
     // within `POSITION_TOL`, 1,000 samples; past that, an extra header can enter the pause in
-    // front of it as a block too many. Two heads 0.9 mm apart lag 2.4 samples per 10' of azimuth.
-    assert_eq!(one_track_lagging(4000), [19, 66, 0, 19, 66]);
+    // front of it as a block too many. At 4,000 the segment comes in with raw signal in front of
+    // its data block, bits past a block's last whole byte that are no longer kept as a last byte
+    // filled out. Two heads 0.9 mm apart lag 2.4 samples per 10' of azimuth.
+    assert_eq!(one_track_lagging(4000), [19, 66, 0, 19, 0, 66]);
     assert_eq!(one_track_lagging(5000), [19, 19, 66, 0, 19, 19, 66]);
 }
 
@@ -722,39 +687,6 @@ fn raw_signal_goes_only_where_the_kept_decode_heard_silence_and_read_nothing_pro
         *pause = 0;
     }
     assert_eq!(combined(&heard, &donor(190_000.0)).blocks, heard.blocks, "no silence");
-}
-
-#[test]
-fn a_block_both_channels_read_alike_outvotes_the_mixs_other_reading() {
-    let channels = |left: &Decoded, right: &Decoded| {
-        [(Source::Channel(Channel::Left), left.clone()), (Source::Channel(Channel::Right), right.clone())]
-    };
-    let vote = |base: &Decoded, left: &Decoded, right: &Decoded| {
-        let donors = channels(left, right);
-        combined(base, &donors.iter().map(|(s, d)| (*s, d)).collect::<Vec<_>>())
-    };
-    // The mix reads bit 6 of two spaces in the header's name as a 1: "`", the checksum holding.
-    let tape = program("MACHINE", &[1, 2, 3, 4]);
-    let misread = flipped(&tape, 0, &[10, 11], 0x40);
-    let got = vote(&laid(misread.clone(), 0.0), &laid(tape.clone(), 2.0), &laid(tape.clone(), -2.0));
-    assert_eq!(datas(&got.blocks), datas(&tape));
-    assert_eq!(got.findings, [Finding::BothChannels { block: 0 }]);
-    // Not where the channels differ from each other, or one reads nothing whole there.
-    let other = flipped(&tape, 0, &[3, 4], 0x01);
-    let broken = flipped(&tape, 0, &[3], 0x01);
-    for right in [other, broken] {
-        let got = vote(&laid(misread.clone(), 0.0), &laid(tape.clone(), 0.0), &laid(right, 0.0));
-        assert_eq!(datas(&got.blocks), datas(&misread));
-        assert!(got.findings.is_empty());
-    }
-    // A block is met at its own place: the pause of the block before it, running 20 samples
-    // into it in one channel, does not make that block the one to compare.
-    let leg = flipped(&tape, 1, &[2, 3], 0x04);
-    let mut right = laid(tape.clone(), 0.0);
-    right.extents[0].end += 20.0;
-    let got = vote(&laid(leg, 0.0), &laid(tape.clone(), 0.0), &right);
-    assert_eq!(datas(&got.blocks), datas(&tape));
-    assert_eq!(got.findings, [Finding::BothChannels { block: 1 }]);
 }
 
 #[test]
@@ -901,12 +833,6 @@ fn a_block_whose_last_byte_was_filled_out_proves_nothing_where_the_0s_complete_i
     assert_eq!(got.blocks, failed.blocks);
     // Not kept for it: the two weigh alike, and the first prevails.
     assert_eq!(select_reading(&[Some(&failed), Some(&filled)]), 0);
-    // Read again byte by byte where it was kept, its filled-out byte no vote.
-    let wrong_at = |at: &[usize]| laid(flipped(&tape, 1, at, 0x10), 0.0);
-    let mut base = filled.clone();
-    vote(&mut base, &[&filled, &wrong_at(&[60]), &wrong_at(&[90]), &wrong_at(&[120])]);
-    assert_eq!(datas(&base.blocks), datas(&tape));
-    assert_eq!(base.findings, [Finding::Voted { block: 1, readings: 4 }]);
 }
 
 #[test]
@@ -1091,41 +1017,6 @@ fn a_turbo_loaders_block_enters_over_raw_signal_or_silence_and_never_over_a_chec
     assert_eq!(bytes(&got.blocks), bytes(&whole), "{:?}", got.findings);
 }
 
-#[test]
-fn turbo_readings_tie_by_how_many_read_alike_and_the_rest_is_voted_byte_by_byte() {
-    let a = program("A", &[1, 2, 3, 4]);
-    let tape: Vec<Block> = [a.clone(), vec![read_block(turbo_bytes(0))]].concat();
-    let other: Vec<Block> = [a.clone(), vec![read_block(turbo_bytes(0x40))]].concat();
-    let left = laid(tape.clone(), 2.0);
-    let right = laid(tape.clone(), -2.0);
-    // Two channels alike outvote the mix's reading.
-    let got = combined(
-        &laid(other.clone(), 0.0),
-        &[(Source::Channel(Channel::Left), &left), (Source::Channel(Channel::Right), &right)],
-    );
-    assert_eq!(bytes(&got.blocks), bytes(&tape));
-    assert_eq!(got.findings, [Finding::BothChannels { block: 2 }]);
-    // One channel alone does not: the reading kept prevails.
-    let got = combined(&laid(other.clone(), 0.0), &[(Source::Channel(Channel::Left), &left)]);
-    assert_eq!(bytes(&got.blocks), bytes(&other));
-    assert!(got.findings.is_empty(), "{:?}", got.findings);
-    // Three readings each wrong in one byte of their own: the majority of each byte is taken.
-    let wrong = |at: usize| {
-        let mut d = turbo_bytes(0);
-        d[at] ^= 0x10;
-        laid([a.clone(), vec![read_block(d)]].concat(), 0.0)
-    };
-    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
-    let mut base = mix.clone();
-    vote(&mut base, &[&mix, &l, &r]);
-    assert_eq!(bytes(&base.blocks), bytes(&tape));
-    assert_eq!(base.findings, [Finding::Voted { block: 2, readings: 3 }]);
-    // Two readings cannot vote.
-    let mut base = mix.clone();
-    vote(&mut base, &[&mix, &l]);
-    assert_eq!(bytes(&base.blocks), bytes(&mix.blocks));
-}
-
 /// A block as the Paul Owens Protection System's saver writes one: the flag `0x98`, 300 bytes
 /// from `seed`, the ROM's checksum.
 fn owens_bytes(seed: u8) -> Vec<u8> {
@@ -1196,28 +1087,6 @@ fn a_turbo_block_that_carries_the_roms_checksum_stands_by_it() {
     );
     let got = combined(&failed, &[(right, &other)]);
     assert_eq!(bytes(&got.blocks), bytes(&other.blocks), "{:?}", got.findings);
-    // Voted on only where its checksum fails, to bytes whose checksum holds.
-    let wrong = |at: usize| {
-        let mut d = data.clone();
-        d[at] ^= 0x10;
-        read_by_owens([a.clone(), vec![owens(d)]].concat(), 0.0)
-    };
-    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
-    let mut base = mix.clone();
-    vote(&mut base, &[&mix, &l, &r]);
-    assert_eq!(bytes(&base.blocks), bytes(&tape));
-    assert_eq!(
-        base.findings,
-        [
-            Finding::ReadBy { block: 2, loader: Loader::PaulOwens, checked: Some(true) },
-            Finding::Voted { block: 2, readings: 3 }
-        ]
-    );
-    let others = read_by_owens([a.clone(), vec![owens(owens_bytes(0x40))]].concat(), 0.0);
-    let mut base = own.clone();
-    vote(&mut base, &[&others, &others, &others]);
-    assert_eq!(bytes(&base.blocks), bytes(&tape));
-    assert_eq!(base.findings, own.findings);
 }
 
 /// A part a loader reads as one, written as a group named `name`: a train of two bursts behind
@@ -1359,23 +1228,6 @@ fn a_part_both_readings_hold_is_merged_block_of_data_by_block_of_data() {
     let got = combined(&donor, &[(right, &other)]);
     assert_eq!(got.blocks, donor.blocks);
     assert_eq!(got.findings, donor.findings);
-    // A block of data no reading's check holds is voted on byte by byte, as a turbo block is.
-    let wrong = |at: usize| {
-        let mut d = turbo_bytes(0);
-        d[at] ^= 0x10;
-        read_part(part(d), 0.0, None)
-    };
-    let (mix, l, r) = (wrong(5), wrong(9), wrong(200));
-    let mut voted = mix.clone();
-    vote(&mut voted, &[&mix, &l, &r]);
-    assert_eq!(bytes(&voted.blocks), bytes(&part(turbo_bytes(0))));
-    assert_eq!(
-        voted.findings,
-        [
-            Finding::ReadBy { block: 8, loader: Loader::Alkatraz, checked: None },
-            Finding::Voted { block: 8, readings: 3 }
-        ]
-    );
 }
 
 #[test]
@@ -1387,7 +1239,7 @@ fn a_block_of_data_read_split_where_a_lobe_was_lost_ranks_below_one_read_whole()
     let part = |d: Vec<u8>| [a.clone(), part_blocks("SpeedLock 1 block 1", d)].concat();
     let split = |d: Vec<u8>| {
         let mut r = read_part(part(d), 0.0, Some(true));
-        r.findings.push(Finding::LostLobe { block: 8 });
+        r.findings.push(Finding::LostLobe { block: 8, checksum: true });
         r
     };
     let whole = read_part(part(checksummed(turbo_bytes(0))), 0.0, Some(true));
@@ -1583,154 +1435,6 @@ fn a_marker_whose_zero_lobes_cancel_in_the_mix_is_read_on_a_channel() {
 /// The bits of `data`, each byte's top bit first.
 fn bits_of(data: &[u8]) -> Vec<bool> {
     data.iter().flat_map(|&d| (0..8).map(move |b| d & (0x80 >> b) != 0)).collect()
-}
-
-/// `bits` as bytes, the last filled out with 0s.
-fn bytes_of(bits: &[bool]) -> Vec<u8> {
-    bits.chunks(8).map(|c| (0..8).fold(0u8, |v, k| v << 1 | u8::from(c.get(k) == Some(&true)))).collect()
-}
-
-/// `blocks` with block `k`'s bytes replaced by `data`.
-fn with_data(blocks: &[Block], k: usize, data: Vec<u8>) -> Vec<Block> {
-    let mut blocks = blocks.to_vec();
-    if let Body::Standard { data: d, .. } = &mut blocks[k].body {
-        *d = data;
-    }
-    blocks
-}
-
-/// `base` joined from `readings`, heard by the channels `channels` in order, the first kept.
-fn joined_by(base: &Decoded, readings: &[&Decoded], channels: &[Channel]) -> Decoded {
-    let mut base = base.clone();
-    join(&mut base, readings, Some(Heard { channels, kept: channels[0] }));
-    base
-}
-
-/// `base` joined from `readings`, each heard by a channel of its own: the mix, the left, the right.
-fn joined(base: &Decoded, readings: &[&Decoded]) -> Decoded {
-    joined_by(base, readings, &[Channel::Mix, Channel::Left, Channel::Right][..readings.len()])
-}
-
-#[test]
-fn a_block_each_reading_loses_at_its_own_place_is_joined_from_the_start_of_one_and_the_end_of_another() {
-    // A block no header asks for. One reading stops at byte 250, where a lobe was lost; another
-    // reads on through a loss at byte 100 to the block's end, three bits short from there. Neither
-    // checks out.
-    let tape = [program("A", &[1, 2, 3]), vec![lone_block(400)]].concat();
-    let data = datas(&tape)[2].clone();
-    let mut stopped = laid(with_data(&tape, 2, data[..250].to_vec()), 0.0);
-    stopped.findings = vec![
-        Finding::BadChecksum { block: 2 },
-        Finding::Lost { block: Some(2), pulses: 999, what: Loss::Rest },
-    ];
-    let mut bits = bits_of(&data);
-    bits.drain(805..808);
-    let mut slipped = laid(with_data(&tape, 2, bytes_of(&bits)), 0.0);
-    slipped.findings = vec![
-        Finding::PartialFinalByte { block: 2, used_bits: 5, completes: false },
-        Finding::BadChecksum { block: 2 },
-    ];
-    let got = joined(&stopped, &[&stopped, &slipped]);
-    assert_eq!(datas(&got.blocks), datas(&tape));
-    assert_eq!(got.findings, [Finding::Joined { block: 2 }]);
-    // Stopped at byte 101, the first is in step with the second for 3 bits only: no join.
-    let mut early = laid(with_data(&tape, 2, data[..101].to_vec()), 0.0);
-    early.findings = stopped.findings.clone();
-    assert_eq!(joined(&early, &[&early, &slipped]), early);
-}
-
-#[test]
-fn a_gap_a_dropout_took_is_filled_from_a_reading_that_read_past_it() {
-    // A block a header asks 302 bytes for: one reading lost 37 bits from bit 803 to a dropout and
-    // read on behind it, another stopped at byte 140, past the gap. Its start and the first's end
-    // hold the block, and the checksum holds.
-    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
-    let data = datas(&tape)[1].clone();
-    let mut bits = bits_of(&data);
-    bits[803..840].fill(false);
-    let mut gapped = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
-    gapped.findings =
-        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 803, bits: 37 }];
-    let mut short = laid(with_data(&tape, 1, data[..140].to_vec()), 0.0);
-    short.findings =
-        vec![Finding::BadChecksum { block: 1 }, Finding::Short { block: 1, expected: 302, read: 140 }];
-    let got = joined(&gapped, &[&gapped, &short]);
-    assert_eq!(datas(&got.blocks), datas(&tape));
-    assert_eq!(got.findings, [Finding::Joined { block: 1 }]);
-}
-
-#[test]
-fn a_gap_no_reading_reads_through_narrows_to_the_bits_none_read() {
-    // Two readings lose one dropout, from bit 803 to 840 and from 808 to 836: neither reads
-    // through it, and the block keeps the bits either read, the gap the 28 neither did.
-    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
-    let data = datas(&tape)[1].clone();
-    let gapped = |from: usize, to: usize| {
-        let mut bits = bits_of(&data);
-        bits[from..to].fill(false);
-        let mut d = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
-        d.findings =
-            vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from, bits: to - from }];
-        d
-    };
-    let (wide, narrow) = (gapped(803, 840), gapped(808, 836));
-    let got = joined(&wide, &[&wide, &narrow]);
-    assert_eq!(got.blocks, narrow.blocks);
-    assert_eq!(got.findings, narrow.findings);
-    // The narrower one a reading of the same channel, the other baseline of the same samples: its
-    // bits at the hole's edge are no second hearing, and the gap stays.
-    let same = joined_by(&wide, &[&wide, &narrow], &[Channel::Left, Channel::Left]);
-    assert_eq!(same, wide);
-    // Both readings of the left channel, the one kept, and the block taken from the right: the left's
-    // readings are another hearing of it, and the gap narrows.
-    let mut taken = wide.clone();
-    taken.findings.push(Finding::FromChannel { block: 1, channel: Channel::Right });
-    let got = joined_by(&taken, &[&wide, &narrow], &[Channel::Left, Channel::Left]);
-    assert!(got.findings.contains(&Finding::Dropout { block: 1, from: 808, bits: 28 }), "{:?}", got.findings);
-}
-
-#[test]
-fn a_block_read_on_behind_a_dropout_enters_over_a_reading_that_stopped_at_it() {
-    // A block a header asks 302 bytes for: the reading kept stopped at byte 100, at the dropout,
-    // another read on behind it with 37 bits from bit 803 lost. No join proves the block, which
-    // still proves nothing, but it comes in at its length with the gap said, where the short one was.
-    let tape = program("A", &(0..300u32).map(|k| (k * 37 + 9) as u8).collect::<Vec<u8>>());
-    let data = datas(&tape)[1].clone();
-    let mut bits = bits_of(&data);
-    bits[803..840].fill(false);
-    let mut gapped = laid(with_data(&tape, 1, bytes_of(&bits)), 0.0);
-    gapped.findings =
-        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 803, bits: 37 }];
-    let mut short = laid(with_data(&tape, 1, data[..100].to_vec()), 0.0);
-    short.findings =
-        vec![Finding::BadChecksum { block: 1 }, Finding::Short { block: 1, expected: 302, read: 100 }];
-    let left = Source::Channel(Channel::Left);
-    let got = joined(&combined(&short, &[(left, &gapped)]), &[&short, &gapped]);
-    assert_eq!(datas(&got.blocks), datas(&gapped.blocks));
-    assert_eq!(
-        got.findings,
-        [
-            Finding::BadChecksum { block: 1 },
-            Finding::Dropout { block: 1, from: 803, bits: 37 },
-            Finding::FromChannel { block: 1, channel: Channel::Left },
-        ]
-    );
-    // A third reading, of the right channel, that lost the dropout from bit 810 to 830 narrows the
-    // gap to its 20 bits.
-    let mut narrower = bits_of(&data);
-    narrower[810..830].fill(false);
-    let mut third = laid(with_data(&tape, 1, bytes_of(&narrower)), 0.0);
-    third.findings =
-        vec![Finding::BadChecksum { block: 1 }, Finding::Dropout { block: 1, from: 810, bits: 20 }];
-    let got = joined(&combined(&short, &[(left, &gapped)]), &[&short, &gapped, &third]);
-    assert_eq!(datas(&got.blocks), datas(&third.blocks));
-    assert!(got.findings.contains(&Finding::Dropout { block: 1, from: 810, bits: 20 }), "{:?}", got.findings);
-    // Over a reading of the block at its length, failing, the gapped one does not enter: the bits
-    // the gap took were read there.
-    let failed = laid(flipped(&tape, 1, &[150], 1), 0.0);
-    let mut failed_said = failed.clone();
-    failed_said.findings = vec![Finding::BadChecksum { block: 1 }];
-    assert_eq!(combined(&failed_said, &[(left, &gapped)]), failed_said);
 }
 
 // ---- two bits read across the threshold on one channel -----------------------------------

@@ -71,7 +71,7 @@ turbo or protected loader's blocks among it, is kept as raw signal, which loads 
 dialog asks which loader to read with and which channel of a stereo recording, and offers a
 band-pass filter for hiss and hum that helps some recordings and costs others blocks. In the desktop
 app the Tape menu tries again: Decode Recording Again with another loader, channel or filter, Decode
-This Stretch Again on the selected blocks alone, and
+This Segment Again on the selected blocks alone, and
 Decode Signal into Blocks on the raw signal in any tape's Direct Recording or CSW blocks. Each is an
 edit that can be undone.
 

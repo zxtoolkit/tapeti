@@ -305,7 +305,7 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
 use tapeti_decode::loaders::softlock::{GROUP, HEAD};
-use tapeti_decode::pulses::{from_tstates, of_blocks, Pulse};
+use tapeti_decode::pulses::{from_tstates, of_blocks};
 use tapeti_decode::waveform::filter::Filter;
 
 /// The five tails as a sub-block's load writes them at `5B1C`, stored bytes: the first block's
@@ -652,8 +652,8 @@ fn a_tail_the_walk_does_not_know_cuts_the_stream() {
         .filter(|b| !matches!(b.body, Body::Csw { .. } | Body::Pause { .. }))
         .cloned()
         .collect();
-    // The bytes behind the cut are a gap the third step's four bytes carry as their pause, said
-    // to hold the rest of a block.
+    // The bytes behind the cut are bits: raw signal behind the third step's four bytes and the
+    // group's end, said to be the rest of the block that stopped short.
     let n = 2 + 2 + 4 + 2;
     let Some(Body::PureData { pause, .. }) = kept.get(n - 2).map(|b| &b.body) else {
         panic!("{:?}", got.findings)
@@ -664,8 +664,8 @@ fn a_tail_the_walk_does_not_know_cuts_the_stream() {
     same(&Decoded { blocks: kept[..n.min(kept.len())].to_vec(), ..got.clone() }, &want)
         .unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
     check_folds(&got, &[Some(true), None, Some(true), None, Some(true), None]);
-    let lost =
-        |f: &Finding| matches!(f, Finding::Lost { block: Some(b), what: Loss::Rest, .. } if *b == n - 2);
+    let lost = |f: &Finding| matches!(f, Finding::Lost { block: Some(b), what: Loss::Bits { rest: true }, .. } if *b == n);
+    assert!(matches!(got.blocks[n].body, Body::Csw { .. }), "{:?}", got.blocks[n]);
     assert!(got.findings.iter().any(lost), "{:?}", got.findings);
 }
 
@@ -750,58 +750,6 @@ fn a_rom_header_behind_the_stream_hands_the_tape_back_to_the_rom() {
     same(&got, &tape).unwrap_or_else(|e| panic!("{e}\n{:?}", got.findings));
     check_folds(&got, &folds(&s));
     assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
-}
-
-#[test]
-fn a_pilot_broken_long_before_the_lock_is_the_streams_not_the_pause_in_front() {
-    let s = walked(20);
-    let mut tape = front();
-    tape.extend(written(&s, 1, 2000));
-    let pulses = of_blocks(&tape).unwrap();
-    let decode = |p: &[Pulse]| {
-        decode_pulses_as(Loaders::Recognised, p, 3_500_000, &mut |_| {}, &AtomicBool::new(false)).unwrap()
-    };
-    let program_pause = |got: &Decoded| {
-        got.blocks.iter().find_map(|b| match &b.body {
-            Body::Standard { pause, data } if data.len() == 357 => Some(*pause),
-            _ => None,
-        })
-    };
-    let pilot_len = |got: &Decoded| {
-        got.blocks.iter().find_map(|b| match &b.body {
-            Body::Turbo { pilot_len, .. } => Some(*pilot_len),
-            _ => None,
-        })
-    };
-    let pilot_said =
-        |got: &Decoded| got.findings.iter().any(|f| matches!(f, Finding::Collapsed { pilot: true, .. }));
-
-    // Undamaged: the program keeps its 2 s, the first block its 8,300 pilot pulses.
-    let got = decode(&pulses);
-    same(&got, &tape).unwrap_or_else(|e| panic!("clean: {e}\n{:?}", got.findings));
-    check_folds(&got, &folds(&s));
-    assert!(!pilot_said(&got), "clean: {:?}", got.findings);
-
-    // Three pilot pulses 2,000 into the pilot merged into one: two edges lost, the lock well behind.
-    let k0 = of_blocks(&tape[..front().len() + 1]).unwrap().len();
-    let k = (k0..).find(|&i| pulses[i].tstates == 2165.0).unwrap() + 2000;
-    assert!(pulses[k - 5..k + 3000].iter().all(|p| p.tstates == 2165.0));
-    let mut lengths: Vec<u64> = pulses.iter().map(|p| p.tstates as u64).collect();
-    lengths.splice(k..k + 3, [3 * 2165]);
-    let got = decode(&from_tstates(&lengths));
-    // The pause in front keeps its 2 s, and the pulses in front of the merge are counted once, in
-    // the pilot.
-    let pause = program_pause(&got).unwrap_or_else(|| panic!("no program block: {:?}", got.findings));
-    let pilot = pilot_len(&got).unwrap();
-    assert!(pause.abs_diff(2000) <= 22, "program pause {pause} ms, pilot {pilot}: {:?}", got.findings);
-    assert!(!pilot_said(&got), "{:?}", got.findings);
-    let accounted = f64::from(pause) * 3500.0 + f64::from(pilot) * 2165.0;
-    assert!(
-        accounted <= 2000.0 * 3500.0 + 8300.0 * 2165.0 + 50.0 * 3500.0,
-        "{accounted} T in pause and pilot"
-    );
-    same(&got, &tape).unwrap_or_else(|e| panic!("merged: {e}\n{:?}", got.findings));
-    check_folds(&got, &folds(&s));
 }
 
 #[test]

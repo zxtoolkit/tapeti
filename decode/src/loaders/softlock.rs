@@ -273,9 +273,6 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
         if !b.near.is_empty() {
             findings.push(Finding::NearThreshold { block, bits: b.near });
         }
-        if b.drag {
-            findings.push(Finding::Drag { block });
-        }
         if k == 0 {
             let body = Loader::Softlock.block_at(scheme, b.data, lock.pilot_pulses, b.used_bits);
             blocks.push((body, lock.tone..b.end));
@@ -318,7 +315,6 @@ struct Bytes {
     asymmetric: usize,
     /// Its bits read near the threshold ([`Finding::NearThreshold`]).
     near: Vec<u32>,
-    drag: bool,
     /// Whether the fold holds, on a block that has one.
     checked: Option<bool>,
 }
@@ -341,7 +337,6 @@ impl Bytes {
             short: read.short,
             asymmetric: read.asymmetric.len(),
             near: read.near,
-            drag: read.drag,
             checked: None,
         }
     }

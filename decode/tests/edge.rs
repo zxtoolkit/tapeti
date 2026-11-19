@@ -455,8 +455,23 @@ fn pilots_of_158_and_122_half_waves_lock_whole_and_one_of_121_reads_behind_a_sho
         let got = decode(&t, Loaders::Recognised);
         same(&got, &t).unwrap_or_else(|e| panic!("{pilot}: {e}\n{:?}", got.findings));
         assert_eq!(read_by(&got).0, vec![(2, Some(true)), (3, Some(true))], "{pilot}: {:?}", got.findings);
-        assert!(got.findings.contains(&Finding::ShortLeader { block: 2 }), "{pilot}: {:?}", got.findings);
+        assert!(
+            got.findings.contains(&Finding::ShortLeader { block: 2, checksum: true }),
+            "{pilot}: {:?}",
+            got.findings
+        );
     }
+    // With a byte of it wrong, the loader's check fails, and the short leader does not say it holds.
+    let mut t = tape(&[SCREEN, GAME], 121, 1000, 21);
+    match &mut t[2].body {
+        Body::Turbo { data, .. } | Body::PureData { data, .. } => data[5] ^= 0x01,
+        body => panic!("{body:?}"),
+    }
+    let got = decode(&t, Loaders::Recognised);
+    assert_eq!(read_by(&got).0[0], (2, Some(false)), "{:?}", got.findings);
+    let said = got.findings.iter().find(|f| matches!(f, Finding::ShortLeader { block: 2, .. }));
+    assert_eq!(said, Some(&Finding::ShortLeader { block: 2, checksum: false }), "{:?}", got.findings);
+    assert!(said.unwrap().text().ends_with("It was read from what is left."));
 }
 
 #[test]
@@ -637,42 +652,6 @@ fn the_blocks_the_game_loads_behind_the_part_are_the_roms_and_a_header_hands_the
     assert_eq!(read_by(&got).0.len(), 2, "{:?}", got.findings);
     assert_eq!(read_blocks(&got).len(), t.len() - 1, "{:?}", got.blocks);
     assert!(got.blocks.iter().any(|b| matches!(b.body, Body::Csw { .. })), "{:?}", got.blocks);
-}
-
-#[test]
-fn a_dropout_inside_a_block_is_read_on_behind_it_and_the_next_block_reads() {
-    let t = tape(&[SCREEN, GAME], 250, 1000, 80);
-    let p = of_blocks(&t).unwrap();
-    let mut l = lengths(&p);
-    // Inside the first block, three 1 bits of one byte replaced by one gap as long as all three, 6,600 T,
-    // past the pair the loader's bit loop times out at; a gap of two, 4,400 T, is a 1 pair to it still.
-    // The bits begin behind the third sync pair, the header's and the loader's coming first, with no flag.
-    let sync = (0..l.len() - 1).filter(|&i| l[i] == 667 && l[i + 1] == 735).nth(2).unwrap();
-    let first = saved(&payload(80, 300));
-    let ones: Vec<bool> =
-        first[8..].iter().flat_map(|&b| (0..8).map(move |k| b >> (7 - k) & 1 == 1)).collect();
-    let k = (0..ones.len() - 2).find(|&k| ones[k..k + 3].iter().all(|&o| o) && k % 8 <= 5).unwrap();
-    let at = sync + 2 + 16 * 8 + 2 * k;
-    assert_eq!(&l[at..at + 6], &[1100; 6], "{:?}", &l[at - 4..at + 8]);
-    l.splice(at..at + 6, [6600]);
-    let got = decode_pulses_as(
-        Loaders::Recognised,
-        &common::pulses(&l),
-        3_500_000,
-        &mut |_| {},
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert_eq!(read_blocks(&got).len(), t.len(), "{:?}", got.findings);
-    let Body::Turbo { data, .. } = &got.blocks[2].body else { panic!("{:?}", got.blocks[2].body) };
-    let mut want = first.clone();
-    let bit = 64 + k;
-    want[bit / 8] &= !(0xE0 >> (bit % 8));
-    assert_eq!(data, &want, "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::Dropout { block: 2, from: bit, bits: 3 }), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::BadChecksum { block: 2 }), "{:?}", got.findings);
-    assert_eq!(read_by(&got).0, vec![(2, Some(false)), (3, Some(true))], "{:?}", got.findings);
-    assert_eq!(bytes_of(&got.blocks[3]), bytes_of(&t[3]));
 }
 
 #[test]

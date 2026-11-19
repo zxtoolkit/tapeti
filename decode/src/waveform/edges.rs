@@ -7,8 +7,7 @@
 //! each crossing: a comparator with hysteresis whose slicing level follows the loudest sample
 //! within 10 ms (`ENV_HALF_WINDOW_MS`), never below a minimum level that keeps it off the hiss in
 //! a pause, timing each edge at the zero line between samples. A weak lobe between two strong
-//! ones of the other sign counts, one with a strong neighbour on one side only is noise. A block
-//! a dropout ended is cut again by a slicer that follows the level down ([`Slicer::Fade`]). The
+//! ones of the other sign counts, one with a strong neighbour on one side only is noise. The
 //! samples are walked three times, never held as floats: for statistics over the whole recording,
 //! for the edges and the half-waves the slicer dropped, and to mark pulses under the noise floor.
 
@@ -143,47 +142,6 @@ const NOISE_MULT: f32 = 1.0;
 /// f / sqrt(f² + 10²).
 const DC_CORNER_HZ: f64 = 10.0;
 
-/// The block whose peak the fade slicer's median takes ([`Slicer::Fade`]).
-///
-/// From below, the median is the lobes' level only while more than half the blocks hold a
-/// lobe's peak, about block / half-wave of them: over half the longest half-wave the ROM's
-/// saver writes, the pilot's 2,168 T, 0.31 ms; under it the median sinks toward the lobes'
-/// flanks and the slicing level with it, until a pilot with noise a fifth of its level chatters (from
-/// 0.15 ms). From above, the median follows a dropout only while more than half its window's
-/// blocks lie inside it: a 12.4 ms dropout is not followed at 2 ms. 0.5 ms is chosen between.
-const FADE_BLOCK_MS: f64 = 0.5;
-
-/// The fade slicer's minimum level as a share of the peak slicer's ([`MIN_LEVEL_FRAC`]).
-///
-/// The minimum level must come down with the envelope, or the slicing level does not follow a dropout at all.
-/// From above, it must stay under a dropout's lobes, a share under 1.2 (0.06 of the level over
-/// 0.05); at 1.5 such a block is not read again. From below, the median lets go of a block at
-/// once, so the minimum level meets the DC blocker's residue behind its last half-wave, 0.0124 of the
-/// scale behind a ROM pilot: a share under 0.25 cuts that residue into an edge, bits out of
-/// silence that can answer a header asking a byte too many with a 0x00 no checksum catches.
-/// Half is chosen between, and it is not tied
-/// to the recording's quiet level, since a dropout is local.
-const FADE_MIN_LEVEL_SPAN: f32 = 0.5;
-
-/// The data slicer: what the level the comparator arms at follows.
-///
-/// The slicing level is a share of the loudest sample within `ENV_HALF_WINDOW_MS` either side; a
-/// dropout narrower than that window cannot pull the maximum down, so no edge is cut there and
-/// the block ends at the dropout instead. The fade slicer's median of `FADE_BLOCK_MS` block peaks
-/// over the same window follows the dropout down, agreeing with the peak slicer on steady
-/// signal. It is never a whole decode: a block a header asks for that the peak slicer cannot
-/// read whole is read again on it, kept only at the length asked for with a good checksum
-/// ([`crate::entry`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Slicer {
-    /// The loudest sample in the window.
-    #[default]
-    Peak,
-    /// The median of the window's block peaks, with a minimum level `FADE_MIN_LEVEL_SPAN` of the peak
-    /// slicer's.
-    Fade,
-}
-
 /// The baseline the comparator measures the signal against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Baseline {
@@ -212,7 +170,7 @@ pub fn detect_on<I: Iterator<Item = f32>>(
     baseline: Baseline,
 ) -> Result<Vec<Edge>, FilterError> {
     let stats = measure(&samples, rate_hz, filter)?;
-    edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak, None)
+    edges_on(&samples, rate_hz, filter, &stats, baseline, None)
 }
 
 /// The pulses of a recording at `rate_hz` on the zero line, each marked quiet where it never
@@ -247,7 +205,7 @@ pub fn detect_pulses_each<I: Iterator<Item = f32>, T>(
     let mut out = Vec::with_capacity(baselines.len());
     for &baseline in baselines {
         let mut about = (baseline == Baseline::Tracked).then(Vec::new);
-        let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, Slicer::Peak, about.as_mut())?;
+        let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, about.as_mut())?;
         let mut pulses = pulses(&edges, rate_hz, stats.samples);
         drop(edges);
         mark_quiet_on(&mut pulses, &samples, rate_hz, filter, &stats, about)?;
@@ -260,23 +218,6 @@ pub fn detect_pulses_each<I: Iterator<Item = f32>, T>(
         }
     }
     Ok(out)
-}
-
-/// The pulses of a recording at `rate_hz` on `baseline`, cut by `slicer`, each marked quiet as
-/// [`detect_pulses`] marks them. `samples` is called three times, twice for the tracked baseline.
-pub fn detect_pulses_sliced<I: Iterator<Item = f32>>(
-    samples: impl Fn() -> I,
-    rate_hz: u32,
-    filter: Filter,
-    baseline: Baseline,
-    slicer: Slicer,
-) -> Result<Vec<Pulse>, FilterError> {
-    let stats = measure(&samples, rate_hz, filter)?;
-    let mut about = (baseline == Baseline::Tracked).then(Vec::new);
-    let edges = edges_on(&samples, rate_hz, filter, &stats, baseline, slicer, about.as_mut())?;
-    let mut pulses = pulses(&edges, rate_hz, stats.samples);
-    mark_quiet_on(&mut pulses, &samples, rate_hz, filter, &stats, about)?;
-    Ok(pulses)
 }
 
 /// Marks quiet each of `pulses` that never rises over the noise floor of the signal its baseline
@@ -302,7 +243,7 @@ fn mark_quiet_on<I: Iterator<Item = f32>>(
         None => mark_quiet(pulses, condition(samples(), rate_hz, filter)?, rate_hz, floor),
         Some(about) => {
             let mut env = Vec::new();
-            walk(about.iter().copied(), stats.half_win, None, 0, |i, e, _| {
+            walk(about.iter().copied(), stats.half_win, 0, |i, e, _| {
                 if i.is_multiple_of(stats.stride) {
                     env.push(e);
                 }
@@ -322,8 +263,6 @@ struct Stats {
     /// The reference level, `None` where the recording is silent and holds no edge.
     peak: Option<f32>,
     min_levels: MinLevels,
-    /// The minimum levels of the fade slicer ([`Slicer::Fade`]).
-    fade_min_levels: MinLevels,
     /// The recording's noise floor, `None` where it has none.
     noise: Option<f32>,
     /// How many samples it holds.
@@ -348,7 +287,7 @@ fn measure<I: Iterator<Item = f32>>(
     let mut moved = Moved::default();
     let mut env = Vec::new();
     let conditioned = condition(samples().inspect(|&v| moved.see(v, stride)), rate_hz, filter)?;
-    walk(conditioned, half_win, None, 0, |i, e, _| {
+    walk(conditioned, half_win, 0, |i, e, _| {
         if i.is_multiple_of(stride) {
             env.push(e);
         }
@@ -360,12 +299,10 @@ fn measure<I: Iterator<Item = f32>>(
     let peak = at_pctile(&sorted, PEAK_PCTILE);
     if peak <= 0.0 {
         let min_levels = MinLevels { blk: 1, v: vec![0.0] };
-        let fade_min_levels = MinLevels { blk: 1, v: vec![0.0] };
         return Ok(Stats {
             half_win,
             peak: None,
             min_levels,
-            fade_min_levels,
             noise: None,
             samples: count,
             stride,
@@ -374,23 +311,12 @@ fn measure<I: Iterator<Item = f32>>(
         });
     }
     let mark = quiet_level(&sorted, &env, &moved, per_sec, peak);
-    let min_levels = MinLevels::local(&env, per_sec, stride, peak, mark, Slicer::Peak);
-    let fade_min_levels = MinLevels::local(&env, per_sec, stride, peak, mark, Slicer::Fade);
+    let min_levels = MinLevels::local(&env, per_sec, stride, peak, mark);
     let noise = noise_floor(&env, &moved, per_sec, peak);
-    Ok(Stats {
-        half_win,
-        peak: Some(peak),
-        min_levels,
-        fade_min_levels,
-        noise,
-        samples: count,
-        stride,
-        per_sec,
-        moved,
-    })
+    Ok(Stats { half_win, peak: Some(peak), min_levels, noise, samples: count, stride, per_sec, moved })
 }
 
-/// The edges of the recording on `baseline`, by `slicer`. On the tracked baseline `about`, if given,
+/// The edges of the recording on `baseline`. On the tracked baseline `about`, if given,
 /// keeps the samples about it as they are walked, so they are not made again to be marked quiet.
 fn edges_on<I: Iterator<Item = f32>>(
     samples: &impl Fn() -> I,
@@ -398,45 +324,29 @@ fn edges_on<I: Iterator<Item = f32>>(
     filter: Filter,
     stats: &Stats,
     baseline: Baseline,
-    slicer: Slicer,
     about: Option<&mut Vec<f32>>,
 ) -> Result<Vec<Edge>, FilterError> {
     let Some(peak) = stats.peak else { return Ok(Vec::new()) };
     let conditioned = condition(samples(), rate_hz, filter)?;
-    let min_levels = match slicer {
-        Slicer::Peak => &stats.min_levels,
-        Slicer::Fade => &stats.fade_min_levels,
-    };
     Ok(match baseline {
-        Baseline::Zero => find_edges(conditioned, rate_hz, filter, stats, slicer),
+        Baseline::Zero => find_edges(conditioned, rate_hz, filter, stats),
         Baseline::Tracked => {
-            let tracked = BaselineTracker::new(conditioned, rate_hz, peak, min_levels);
+            let tracked = BaselineTracker::new(conditioned, rate_hz, peak, &stats.min_levels);
             match about {
                 Some(kept) => {
                     kept.reserve(stats.samples);
-                    find_edges(tracked.inspect(|&x| kept.push(x)), rate_hz, filter, stats, slicer)
+                    find_edges(tracked.inspect(|&x| kept.push(x)), rate_hz, filter, stats)
                 }
-                None => find_edges(tracked, rate_hz, filter, stats, slicer),
+                None => find_edges(tracked, rate_hz, filter, stats),
             }
         }
     })
 }
 
 /// The edges in `xs`, the conditioned samples measured against the baseline they are given on.
-fn find_edges(
-    xs: impl Iterator<Item = f32>,
-    rate_hz: u32,
-    filter: Filter,
-    stats: &Stats,
-    slicer: Slicer,
-) -> Vec<Edge> {
+fn find_edges(xs: impl Iterator<Item = f32>, rate_hz: u32, filter: Filter, stats: &Stats) -> Vec<Edge> {
     let half_win = stats.half_win;
-    let (min_levels, fade_blk) = match slicer {
-        Slicer::Peak => (&stats.min_levels, None),
-        Slicer::Fade => {
-            (&stats.fade_min_levels, Some(((FADE_BLOCK_MS / 1000.0 * f64::from(rate_hz)) as usize).max(1)))
-        }
-    };
+    let min_levels = &stats.min_levels;
     let mut d = Detector {
         edges: Vec::new(),
         state: State::Idle,
@@ -448,13 +358,13 @@ fn find_edges(
     };
     // A crossing is timed from the samples behind it, never more than a second back: any
     // half-wave is far shorter.
-    let keep = rate_hz as usize + half_win + fade_blk.unwrap_or(0) + 2;
+    let keep = rate_hz as usize + half_win + 2;
     // A filter removes the low tones a short half-wave rides on, so behind one the shape
     // `Notches` looks for is the filter's own ringing, and splitting it would cut real
     // half-waves in two.
     let mut notches = (filter == Filter::None).then(|| Notches::new(rate_hz));
     let mut envs = Ring { v: VecDeque::with_capacity(keep), first: 0, cap: keep };
-    walk(xs, half_win, fade_blk, keep, |i, e, x| {
+    walk(xs, half_win, keep, |i, e, x| {
         envs.push(e);
         if i > 0 {
             d.step(x, i, e, min_levels.at(i));
@@ -969,149 +879,39 @@ impl Ring {
 /// Calls `f` for every index in order with the envelope there and the last `keep` samples read,
 /// which reach past it as far as the envelope looks.
 ///
-/// The envelope is the loudest `|x|` within `half_win` either side, or with `fade_blk` the fade
-/// slicer's ([`Slicer::Fade`]): the median of the peaks of the `fade_blk`-sample blocks within as
-/// many blocks either side as `half_win` holds, the same for every index of a block.
+/// The envelope is the loudest `|x|` within `half_win` either side.
 fn walk(
     mut xs: impl Iterator<Item = f32>,
     half_win: usize,
-    fade_blk: Option<usize>,
     keep: usize,
     mut f: impl FnMut(usize, f32, &Ring),
 ) {
     let mut ring = Ring { v: VecDeque::with_capacity(keep), first: 0, cap: keep };
     // Indices with their `|x|`, falling from front to back: the front is the window's loudest.
     let mut loud: VecDeque<(usize, f32)> = VecDeque::new();
-    let mut fade = fade_blk.map(|blk| FadeScan::new(blk, half_win));
-    let ahead = half_win + fade_blk.unwrap_or(0);
     let (mut read, mut done) = (0usize, false);
     for i in 0.. {
-        while !done && read <= i + ahead {
+        while !done && read <= i + half_win {
             match xs.next() {
                 Some(x) => {
                     ring.push(x);
-                    match fade.as_mut() {
-                        Some(fade) => fade.see(x),
-                        None => {
-                            while loud.back().is_some_and(|&(_, a)| a <= x.abs()) {
-                                loud.pop_back();
-                            }
-                            loud.push_back((read, x.abs()));
-                        }
+                    while loud.back().is_some_and(|&(_, a)| a <= x.abs()) {
+                        loud.pop_back();
                     }
+                    loud.push_back((read, x.abs()));
                     read += 1;
                 }
-                None => {
-                    done = true;
-                    if let Some(fade) = fade.as_mut() {
-                        fade.close();
-                    }
-                }
+                None => done = true,
             }
         }
         if i >= read {
             break;
         }
-        let env = match fade.as_mut() {
-            Some(fade) => fade.at(i),
-            None => {
-                while loud.front().is_some_and(|&(j, _)| j + half_win < i) {
-                    loud.pop_front();
-                }
-                loud.front().map_or(0.0, |&(_, a)| a)
-            }
-        };
+        while loud.front().is_some_and(|&(j, _)| j + half_win < i) {
+            loud.pop_front();
+        }
+        let env = loud.front().map_or(0.0, |&(_, a)| a);
         f(i, env, &ring);
-    }
-}
-
-/// The fade slicer's envelope, walked: block peaks as the samples are read, and the median of
-/// those within `reach` blocks either side of the block being judged, kept sorted as the window
-/// moves on by a block.
-struct FadeScan {
-    blk: usize,
-    reach: usize,
-    /// The peaks of the blocks read whole, from block `first`.
-    peaks: VecDeque<f32>,
-    first: usize,
-    /// The peak of the block being read so far, and how many of its samples are read.
-    open: f32,
-    open_n: usize,
-    /// The peaks of blocks `lo` up to, not including, `hi`, sorted.
-    window: Vec<f32>,
-    lo: usize,
-    hi: usize,
-    /// The block judged last and its median.
-    k: Option<usize>,
-    median: f32,
-}
-
-impl FadeScan {
-    fn new(blk: usize, half_win: usize) -> Self {
-        FadeScan {
-            blk,
-            reach: (half_win / blk).max(1),
-            peaks: VecDeque::new(),
-            first: 0,
-            open: 0.0,
-            open_n: 0,
-            window: Vec::new(),
-            lo: 0,
-            hi: 0,
-            k: None,
-            median: 0.0,
-        }
-    }
-
-    fn see(&mut self, x: f32) {
-        self.open = self.open.max(x.abs());
-        self.open_n += 1;
-        if self.open_n == self.blk {
-            self.peaks.push_back(self.open);
-            (self.open, self.open_n) = (0.0, 0);
-        }
-    }
-
-    /// The samples have run out: a block read in part is a block.
-    fn close(&mut self) {
-        if self.open_n > 0 {
-            self.peaks.push_back(self.open);
-            (self.open, self.open_n) = (0.0, 0);
-        }
-    }
-
-    fn peak(&self, block: usize) -> f32 {
-        self.peaks[block - self.first]
-    }
-
-    /// The envelope at sample `i`, which the samples read reach `reach + 1` blocks past, or
-    /// past which they have run out.
-    fn at(&mut self, i: usize) -> f32 {
-        let k = i / self.blk;
-        if self.k == Some(k) {
-            return self.median;
-        }
-        let (lo, hi) =
-            (k.saturating_sub(self.reach), (k + self.reach + 1).min(self.first + self.peaks.len()));
-        while self.hi < hi {
-            let v = self.peak(self.hi);
-            let at = self.window.partition_point(|a| a.total_cmp(&v).is_lt());
-            self.window.insert(at, v);
-            self.hi += 1;
-        }
-        while self.lo < lo {
-            let v = self.peak(self.lo);
-            let at = self.window.partition_point(|a| a.total_cmp(&v).is_lt());
-            self.window.remove(at);
-            self.lo += 1;
-        }
-        while self.first < self.lo {
-            self.peaks.pop_front();
-            self.first += 1;
-        }
-        self.k = Some(k);
-        self.median = self.window.get(self.window.len().saturating_sub(1) / 2).copied().unwrap_or(0.0);
-        self.median
     }
 }
 
@@ -1296,9 +1096,8 @@ struct MinLevels {
 }
 
 impl MinLevels {
-    /// The minimum levels for `slicer`: the fade slicer's are [`FADE_MIN_LEVEL_SPAN`] of the peak
-    /// slicer's share.
-    fn local(env: &[f32], per_block: usize, stride: usize, peak: f32, mark: f32, slicer: Slicer) -> Self {
+    /// The minimum levels.
+    fn local(env: &[f32], per_block: usize, stride: usize, peak: f32, mark: f32) -> Self {
         let nb = env.len().div_ceil(per_block).max(1);
         let mut buf = Vec::with_capacity(per_block);
         let block: Vec<f32> = (0..nb)
@@ -1334,12 +1133,7 @@ impl MinLevels {
             }
         }
         let lowest = (NOISE_MULT * mark / MIN_LEVEL_FRAC).min(peak);
-        // The fade slicer's envelope follows a dropout down, so inside one its levels are shares
-        // of the dropout's level, and the minimum level decides in signal at any scale.
-        let (share, bind) = match slicer {
-            Slicer::Peak => (MIN_LEVEL_FRAC, MIN_LEVEL_FRAC / REV_FRAC * peak),
-            Slicer::Fade => (FADE_MIN_LEVEL_SPAN * MIN_LEVEL_FRAC, f32::INFINITY),
-        };
+        let (share, bind) = (MIN_LEVEL_FRAC, MIN_LEVEL_FRAC / REV_FRAC * peak);
         let v =
             scale.into_iter().map(|s| share * if s < bind { s.clamp(lowest, peak) } else { peak }).collect();
         MinLevels { blk: per_block * stride, v }

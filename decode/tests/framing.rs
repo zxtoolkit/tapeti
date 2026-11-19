@@ -12,13 +12,11 @@ use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{block_duration, TSTATES_PER_SEC};
 use tapeti_core::types::{Block, Body, RomTimings};
 use tapeti_decode::entry::{
-    decode_file, decode_pulses, Channels, DecodeError, Decoded, Finding, Loss, PilotHeard,
+    decode_file, decode_pulses, decode_pulses_as, Channels, DecodeError, Decoded, Finding, Loss, PilotHeard,
 };
 use tapeti_decode::fallback::{sort, Part, TONE_RUN};
-use tapeti_decode::framing::{
-    pilot_run_at, Scheme, GLITCH_MOST, HALF_CREST, LOADER_LEADER_PAIRS, ONE_ABOVE, ROM, WOW_PEAK,
-};
-use tapeti_decode::loaders::Loaders;
+use tapeti_decode::framing::{pilot_run_at, Scheme, GLITCH_MOST, LOADER_LEADER_PAIRS, ONE_ABOVE, ROM};
+use tapeti_decode::loaders::{Loader as By, Loaders};
 use tapeti_decode::pulses::{of_blocks, Pulse};
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::filter::Filter;
@@ -260,11 +258,10 @@ fn a_tape_too_fast_for_the_rom_is_kept_as_raw_signal_of_the_same_length() {
 }
 
 #[test]
-fn a_pilot_whose_block_did_not_read_is_said_lost() {
-    // A pilot with its sync gone, and behind it pairs as long as bits whose halves are all too
-    // long for a sync pulse, as treble loss leaves a block, loads nothing and is no block-shaped
-    // burst to keep as raw signal: a block lost. A pilot fragment that a gap ends, with the block
-    // saved again behind it, loses nothing.
+fn a_pilot_whose_block_did_not_read_is_kept_as_raw_signal_and_said_lost() {
+    // A pilot with its sync gone, and behind it pairs as long as bits whose halves are all too long for
+    // a sync pulse, as treble loss leaves a block, loads nothing and is no block-shaped burst. Behind a
+    // block the pilot and the bits are kept as raw signal, and the pause in front stays the pause.
     let [h, d] = code_pair(b"again     ", 20, 9);
     let pilot = Block::new(Body::PureTone { pulse_len: 2168, count: 1200 });
     let merged = Block::new(Body::PulseSeq { pulses: [1100, 2200, 1400, 1300].repeat(16) });
@@ -272,48 +269,91 @@ fn a_pilot_whose_block_did_not_read_is_said_lost() {
     let lost = |got: &Decoded, at: Option<usize>| {
         got.findings
             .iter()
-            .any(|f| matches!(*f, Finding::Lost { block, pulses: 1264.., what: Loss::Pilot } if block == at))
+            .any(|f| matches!(*f, Finding::Lost { block, pulses: 1263.., what: Loss::Pilot } if block == at))
     };
+    let silence = |got: &Decoded| got.findings.iter().any(|f| matches!(f, Finding::Collapsed { .. }));
     let got =
         decode(&of_blocks(&[h.clone(), pilot.clone(), merged.clone(), gap.clone(), d.clone()]).unwrap());
     assert_eq!(datas(&got.blocks), datas(&[h.clone(), d.clone()]));
-    assert!(lost(&got, Some(0)), "{:?}", got.findings);
+    assert_eq!(got.blocks.len(), 3, "{:?}", got.findings);
+    // The pilot's first half-wave rises out of the pause with no edge of its own, and is the pause's.
+    assert!(matches!(got.blocks[0].body, Body::Standard { pause: 1000..=1001, .. }), "{:?}", got.blocks[0]);
+    assert!(
+        matches!(got.blocks[1].body, Body::Csw { pause: 499..=501, pulse_count: 1263.., .. }),
+        "{:?}",
+        got.blocks[1].body
+    );
+    assert!(got.findings.contains(&Finding::RawSignal { block: 1 }), "{:?}", got.findings);
+    assert!(lost(&got, Some(1)), "{:?}", got.findings);
+    assert!(!silence(&got), "{:?}", got.findings);
+    // Before the first block they are left out with the lead-in.
     let got = decode(&of_blocks(&[pilot.clone(), merged, gap.clone(), h.clone(), d.clone()]).unwrap());
+    assert_eq!(got.blocks, [h.clone(), d.clone()], "{:?}", got.findings);
     assert!(lost(&got, None), "{:?}", got.findings);
-    let got = decode(&of_blocks(&[pilot, gap, h.clone(), d.clone()]).unwrap());
-    assert_eq!(datas(&got.blocks), datas(&[h, d]));
+    // A pilot fragment that a gap ends, with the block saved again behind it, loses nothing.
+    let got = decode(&of_blocks(&[pilot.clone(), gap.clone(), h.clone(), d.clone()]).unwrap());
+    assert_eq!(datas(&got.blocks), datas(&[h.clone(), d.clone()]));
+    assert!(!got.findings.iter().any(|f| matches!(f, Finding::Lost { .. })), "{:?}", got.findings);
+    // A pilot with nothing behind it plays as the pause that holds it.
+    let got = decode(&of_blocks(&[h.clone(), pilot, gap, d.clone()]).unwrap());
+    assert_eq!(got.blocks.len(), 2, "{:?}", got.findings);
+    let pilot_in_pause = |f: &Finding| matches!(f, Finding::Collapsed { block: 0, pilot: true, .. });
+    assert!(got.findings.iter().any(pilot_in_pause), "{:?}", got.findings);
     assert!(!got.findings.iter().any(|f| matches!(f, Finding::Lost { .. })), "{:?}", got.findings);
 }
 
 #[test]
-fn a_pilot_a_dropout_breaks_starts_where_its_front_does() {
-    // A header's pilot, its 8,063 half-waves broken 3,000 in by a dropout where 18 should be,
-    // behind a block and a second of silence. The ROM locks on the part behind the dropout; the
-    // part in front is the same pilot's front, not something the pause holds, so the pause is
-    // the second.
-    let bits = |data: &[u8]| -> Vec<u64> {
-        data.iter()
-            .flat_map(|&b| (0..8).rev().map(move |k| if b >> k & 1 == 1 { 1710 } else { 855 }))
-            .flat_map(|t| [t, t])
-            .collect()
+fn the_bits_of_a_block_that_did_not_read_are_kept_as_raw_signal_with_or_without_its_front() {
+    // A block's bits are no noise and no silence, wherever no pilot leads them. A headerless block
+    // of 800 bytes, some 4.7 s, cut at byte 100 by a hole, two 1 bits and the half-wave behind
+    // them run into one pulse, more than any pair with a lost lobe lasts: the ROM stops there,
+    // and the block behind is its rest. And a block whose pilot, sync and first bytes are gone, its 700 bytes of bits
+    // alone behind a block read whole and its pause. Both come out as raw signal, said to be
+    // bits of a block that did not read, and the pause in front stays the pause.
+    let body: Vec<u8> = (0..800usize).map(|i| (i as u8).wrapping_mul(37).wrapping_add(9)).collect();
+    let data = with_checksum(0xFF, &body);
+    let one_one =
+        |lens: &[u64], from: usize| (from..).step_by(2).find(|&i| lens[i..i + 4] == [1710; 4]).unwrap();
+    let raw = |got: &Decoded, k: usize| matches!(got.blocks.get(k).map(|b| &b.body), Some(Body::Csw { .. }));
+    let silence = |got: &Decoded| {
+        got.findings.iter().any(|f| {
+            matches!(f, Finding::Collapsed { .. } | Finding::Lost { what: Loss::Rest | Loss::Pilot, .. })
+        })
     };
-    let block = with_checksum(0xFF, &[1, 2, 3]);
-    let [header, _] = code_pair(b"broken    ", 20, 9);
-    let Body::Standard { data: head, .. } = &header.body else { unreachable!() };
-    let mut l = vec![2168u64; 3223];
-    l.extend([667, 735]);
-    l.extend(bits(&block));
-    // The pause leaves the level low, so the pilot's first half has no edge of its own.
-    l.extend([3500, 3_496_500 + 2168]);
-    l.extend(vec![2168; 2999]);
-    l.extend([7431, 31593]);
-    l.extend(vec![2168; 5045]);
-    l.extend([667, 735]);
-    l.extend(bits(head));
-    l.push(3_500_000);
-    let got = decode(&pulses(&l));
-    assert_eq!(got.blocks, [standard(1000, block), standard(1000, head.clone())]);
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::Collapsed { .. })), "{:?}", got.findings);
+
+    let mut lens = lengths(&of_blocks(&[standard(1000, data.clone())]).unwrap());
+    let at = one_one(&lens, sync_of(&lens, 0) + 2 + 2 * 8 * 100);
+    let merged = lens[at..at + 5].iter().sum();
+    lens.splice(at..at + 5, [merged]);
+    let got = decode(&pulses(&lens));
+    assert_eq!(datas(&got.blocks)[0][..100], data[..100], "{:?}", got.findings);
+    assert!(raw(&got, 1), "{:?}", got.findings);
+    let pulses_behind = lens.len() - at - 2;
+    assert!(
+        got.findings.iter().any(|f| matches!(
+            *f,
+            Finding::Lost { block: Some(1), pulses, what: Loss::Bits { rest: true } } if pulses + 64 >= pulses_behind
+        )),
+        "{:?}",
+        got.findings
+    );
+    assert!(!silence(&got), "{:?}", got.findings);
+
+    let [header, whole] = code_pair(b"in front  ", 20, 9);
+    let mut lens = lengths(&of_blocks(&[header.clone(), whole.clone()]).unwrap());
+    let other = lengths(&of_blocks(&[standard(1000, with_checksum(0xFF, &body[..700]))]).unwrap());
+    lens.extend(&other[sync_of(&other, 0) + 2 + 2 * 8 * 4..]);
+    let got = decode(&pulses(&lens));
+    assert_eq!(got.blocks[..2], [header, whole], "{:?}", got.findings);
+    assert!(raw(&got, 2), "{:?}", got.findings);
+    assert!(
+        got.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Lost { block: Some(2), what: Loss::Bits { rest: false }, .. })),
+        "{:?}",
+        got.findings
+    );
+    assert!(!silence(&got), "{:?}", got.findings);
 }
 
 #[test]
@@ -370,12 +410,14 @@ fn a_block_shaped_segment_between_blocks_is_kept_as_it_is() {
     assert_eq!(got.blocks.len(), 3, "{:?}", got.blocks);
     assert_eq!(got.blocks[0], h);
     assert_eq!(got.blocks[2], d);
-    // Every pulse as it was, but the first pilot pulse, which the silence before it ends, and the
-    // pause; and the whole as long to a millisecond.
+    // Every pulse as it was, the first pilot pulse too, which the silence before it ends with the
+    // signal's first edge: as many edges, so the blocks behind play on the tape's levels. Then
+    // the pause; and the whole as long to a millisecond.
     let played = lengths(&of_blocks(&got.blocks[1..2]).unwrap());
     let want = lengths(&of_blocks(std::slice::from_ref(&turbo)).unwrap());
-    let inner = &want[1..want.len() - 1];
-    assert!(played.windows(inner.len()).any(|w| w == inner));
+    let edges = want.len() - 1;
+    assert_eq!(played[..edges], want[..edges]);
+    assert_eq!(played.len(), want.len(), "{:?}", &played[edges..]);
     let (kept, was) = (block_duration(&got.blocks[1]), block_duration(&turbo));
     assert!(kept.abs_diff(was) <= 3500, "{kept} against {was}");
     assert_eq!(got.findings, vec![Finding::RawSignal { block: 1 }]);
@@ -398,21 +440,21 @@ fn a_burst_is_kept_only_block_shaped() {
         |p: &[Pulse]| vec![Part::Gap(0..1), Part::Signal(1..p.len() - 1), Part::Gap(p.len() - 1..p.len())];
     // A tone with nothing behind it is an orphan, which no loader loads.
     let p = tone_then(&[]);
-    assert_eq!(sort(&p, 0, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), gap(&p));
     // With TONE_RUN faster pulses behind it, it has a payload; with one fewer, it has none.
     let p = tone_then(&n(1710, TONE_RUN));
-    assert_eq!(sort(&p, 0, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), kept(&p));
     let p = tone_then(&n(1710, TONE_RUN - 1));
-    assert_eq!(sort(&p, 0, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), gap(&p));
     // Behind a pair that ends the tone, pulses under nine tenths of it (1,951 T) are a payload, and
     // pulses over it a second tone.
     let p = tone_then(&[[1200, 1200].as_slice(), &n(1900, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), kept(&p));
     let p = tone_then(&[[1200, 1200].as_slice(), &n(2000, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0, 0), gap(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), gap(&p));
     // A tone is within ±10%: the ROM's pilot does not run on into its 1 bits.
     let p = tone_then(&[n(1710, TONE_RUN), n(2168, TONE_RUN), n(855, TONE_RUN)].concat());
-    assert_eq!(sort(&p, 0, 0), kept(&p));
+    assert_eq!(sort(&p, 0, 0, |_| false), kept(&p));
 }
 
 #[test]
@@ -422,15 +464,15 @@ fn quiet_pulses_and_long_ones_are_gaps_and_kept_pulses_are_signal() {
     for q in &mut p[195..201] {
         q.quiet = true;
     }
-    assert_eq!(sort(&p, 0, 0), vec![Part::Gap(0..p.len())]);
+    assert_eq!(sort(&p, 0, 0, |_| false), vec![Part::Gap(0..p.len())]);
     // What the caller keeps, at the front or the end, is signal whatever it is.
-    assert_eq!(sort(&p, 3, 0), vec![Part::Signal(0..3), Part::Gap(3..p.len())]);
+    assert_eq!(sort(&p, 3, 0, |_| false), vec![Part::Signal(0..3), Part::Gap(3..p.len())]);
     let n = p.len();
-    assert_eq!(sort(&p, 0, 5), vec![Part::Gap(0..n - 5), Part::Signal(n - 5..n)]);
-    assert_eq!(sort(&p, 3, n), vec![Part::Signal(0..n)]);
+    assert_eq!(sort(&p, 0, 5, |_| false), vec![Part::Gap(0..n - 5), Part::Signal(n - 5..n)]);
+    assert_eq!(sort(&p, 3, n, |_| false), vec![Part::Signal(0..n)]);
     // Past 65,535 T a pulse is a gap even inside a burst.
     let p = pulses(&[[2168; 100].as_slice(), &[65536], &[2168; 100]].concat());
-    assert_eq!(sort(&p, 0, 0), vec![Part::Gap(0..p.len())]);
+    assert_eq!(sort(&p, 0, 0, |_| false), vec![Part::Gap(0..p.len())]);
 }
 
 #[test]
@@ -1055,20 +1097,18 @@ fn a_last_half_wave_run_into_the_gap_is_read_from_its_first_half() {
 }
 
 #[test]
-fn bits_past_the_last_whole_byte_are_kept_only_behind_a_block_that_does_not_prove_its_end() {
+fn bits_past_the_last_whole_byte_are_none_of_a_block_whose_saver_ends_it_in_a_checksum() {
     // A dropout five bits into a damaged block's last byte, with the tape going on behind it:
-    // the five are kept as a last byte filled with 0s, said on the block.
+    // the block is its whole bytes, and the five are not kept as a byte of it.
     let mut bad = with_checksum(0xFF, &[1, 2, 3, 4, 5]);
     bad[3] ^= 0x10;
     let mut p = of_blocks(&[standard(1000, bad.clone())]).unwrap();
     let level = p.iter().position(|q| q.tstates == 3500.0).unwrap();
     p[level - 6].tstates = 6000.0;
     let got = decode(&p);
-    let mut want = bad.clone();
-    *want.last_mut().unwrap() &= 0xF8;
-    assert_eq!(datas(&got.blocks)[0], want);
+    assert_eq!(datas(&got.blocks)[0], bad[..bad.len() - 1]);
     assert!(
-        got.findings.contains(&Finding::PartialFinalByte { block: 0, used_bits: 5, completes: false }),
+        !got.findings.iter().any(|f| matches!(f, Finding::PartialFinalByte { .. })),
         "{:?}",
         got.findings
     );
@@ -1122,7 +1162,7 @@ fn a_block_behind_a_pilot_shorter_than_the_roms_stands_on_its_own_proof() {
     let got = decode(&pulses(&cut));
     assert_eq!(datas(&got.blocks), datas(&[header, data.clone()]), "{:?}", got.findings);
     for block in [0, 1] {
-        assert!(got.findings.contains(&Finding::ShortLeader { block }), "{:?}", got.findings);
+        assert!(got.findings.contains(&Finding::ShortLeader { block, checksum: true }), "{:?}", got.findings);
     }
     // A block no header asks for proves no more than its checksum, which a misread can hold, and
     // behind so short a pilot it stays raw signal; behind 100 pairs, a game loader's leader, it stands
@@ -1133,7 +1173,7 @@ fn a_block_behind_a_pilot_shorter_than_the_roms_stands_on_its_own_proof() {
     assert!(got.findings.contains(&Finding::RawSignal { block: 0 }), "{:?}", got.findings);
     let got = decode(&pulses(&lens[sync_of(&lens, 0) - 2 * LOADER_LEADER_PAIRS - 2..]));
     assert_eq!(datas(&got.blocks), datas(std::slice::from_ref(&data)), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::ShortLeader { block: 0 }), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::ShortLeader { block: 0, checksum: true }), "{:?}", got.findings);
     let mut bad = data.clone();
     if let Body::Standard { data, .. } = &mut bad.body {
         data[5] ^= 0x01;
@@ -1156,74 +1196,13 @@ fn a_header_behind_a_short_leader_is_proven_by_the_block_that_answers_it() {
     let lens = lengths(&of_blocks(&[header.clone(), data.clone()]).unwrap());
     let got = decode(&pulses(&lens[sync_of(&lens, 0) - 40..]));
     assert_eq!(datas(&got.blocks), datas(&[header.clone(), data]), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::ShortLeader { block: 0 }), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::ShortLeader { block: 0, checksum: true }), "{:?}", got.findings);
     // Behind it a block of another length, which answers it not: the header stays raw signal.
     let other = standard(2000, with_checksum(0xFF, &[7; 60]));
     let lens = lengths(&of_blocks(&[header, other.clone()]).unwrap());
     let got = decode(&pulses(&lens[sync_of(&lens, 0) - 40..]));
     assert_eq!(datas(&got.blocks), datas(&[other]), "{:?}", got.findings);
     assert!(got.findings.contains(&Finding::RawSignal { block: 0 }), "{:?}", got.findings);
-}
-
-#[test]
-fn bits_inside_a_pilot_whose_block_locks_right_behind_them_are_a_glitch_in_it() {
-    // A stretch of other signal 34 pulses before the header's sync, in its pilot: the ROM's lock on the
-    // pilot reads those bits; the header locks on the pilot behind them, 17 pairs, and its block answers it.
-    let [header, data] = code_pair(b"\xC2CHANGE   ", 100, 3);
-    let mut lens = lengths(&of_blocks(&[header.clone(), data.clone()]).unwrap());
-    let first = sync_of(&lens, 0);
-    let mut glitch = vec![667, 735];
-    for k in 0..17 {
-        let one = [0x42u8, 0x00, 0x80][k / 8] & (0x80 >> (k % 8)) != 0;
-        glitch.extend(if one { [1710, 1710] } else { [855, 855] });
-    }
-    glitch.extend([8668, 1393, 1368]);
-    let at = first - 34 - glitch.len();
-    lens.splice(at..first - 34, glitch);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), datas(&[header, data]), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
-    // A header that proves itself only by its block, behind a pause, keeps its own bits: the
-    // block's tone does not reach back over the pause.
-    let [header, data] = code_pair(b"\x11\x05DALLAS  ", 100, 3);
-    let got = decode(&of_blocks(&[header.clone(), data.clone()]).unwrap());
-    assert_eq!(datas(&got.blocks), datas(&[header, data]), "{:?}", got.findings);
-    // So does one behind a pause of 1 ms, a pulse the sync loop takes for pilot, and its checksum's
-    // five 1 bits in front of it: the block's tone reaches back over those, not over the header.
-    let [header, data] = code_pair(b"\x11\x05DALLAS  ", 95, 3);
-    let header = match header.body {
-        Body::Standard { data, .. } => standard(1, data),
-        _ => unreachable!(),
-    };
-    let got = decode(&of_blocks(&[header.clone(), data.clone()]).unwrap());
-    assert_eq!(datas(&got.blocks), datas(&[header, data]), "{:?}", got.findings);
-}
-
-#[test]
-fn a_click_in_a_pilot_taken_for_the_sync_is_a_glitch_in_it() {
-    // The sync loop takes the first click for a sync pair; the pilot's pairs behind it read as 1 bits and
-    // the second click as a 0. The bit loop stops at the second byte boundary, where the pilot runs on
-    // clean; at the first the second click spoils the run.
-    let [header, data] = code_pair(b"CLICK     ", 100, 3);
-    let clean = lengths(&of_blocks(&[header.clone(), data.clone()]).unwrap());
-    let mut lens = clean.clone();
-    let at = sync_of(&lens, 0) - 600;
-    lens.splice(at + 22..at + 22, [400, 400]);
-    lens.splice(at..at, [667, 735]);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), datas(&[header.clone(), data.clone()]), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
-    // A dropout 400 pairs before the sync, ten half-waves gone into one pulse: the header's leader
-    // locks on the run behind it, not right behind the bytes, and its tone still reaches back over
-    // the dropout, the clicks and the bytes.
-    let mut lens = clean;
-    let at = sync_of(&lens, 0) - 800;
-    lens.splice(at..at + 10, [21680]);
-    lens.splice(at - 1000 + 22..at - 1000 + 22, [400, 400]);
-    lens.splice(at - 1000..at - 1000, [667, 735]);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), datas(&[header, data]), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
 }
 
 #[test]
@@ -1250,46 +1229,15 @@ fn a_reading_out_of_step_is_not_cut_at_its_runs_of_1_bits() {
             _ => None,
         })
         .collect();
-    // The last half-wave, left over, reads one bit more from its first half alone.
-    assert_eq!(read, [data.len() + 1], "{:?}", got.findings);
+    // The last half-wave, left over, reads one bit more from its first half alone, none of a
+    // block whose saver ends it in a checksum.
+    assert_eq!(read, [data.len()], "{:?}", got.findings);
     assert!(
         !got.findings.iter().any(|f| matches!(f, Finding::Asymmetric { bits, .. } if *bits > 8)),
         "{:?}",
         got.findings
     );
     assert!(got.findings.iter().any(|f| matches!(f, Finding::BadChecksum { .. })), "{:?}", got.findings);
-}
-
-#[test]
-fn a_block_a_dropout_cuts_is_read_on_behind_the_gap() {
-    // 37 bits of the data block, from bit 3 of byte 100, lost to one pulse as long as they
-    // were: the bit loop stops there, and the bits behind read again to the block's end, the
-    // header's length saying how many the gap took. They are 0s, and the block proves nothing.
-    let [header, data] = code_pair(b"gap       ", 300, 9);
-    let mut lens = lengths(&of_blocks(&[header.clone(), data.clone()]).unwrap());
-    let (from, bits) = (8 * 100 + 3, 37);
-    let first = sync_of(&lens, 1) + 2 + 2 * from;
-    let gap: u64 = lens[first..first + 2 * bits].iter().sum();
-    lens.splice(first..first + 2 * bits, [gap]);
-    let got = decode(&pulses(&lens));
-    let mut want = datas(std::slice::from_ref(&data))[0].clone();
-    for b in from..from + bits {
-        want[b / 8] &= !(0x80 >> (b % 8));
-    }
-    assert_eq!(datas(&got.blocks), vec![datas(std::slice::from_ref(&header))[0].clone(), want]);
-    assert!(got.findings.contains(&Finding::Dropout { block: 1, from, bits }), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::Short { .. })), "{:?}", got.findings);
-    // A gap too short for the bits the length leaves it, as where tape was cut out, is none: the
-    // block stops there.
-    let mut lens = lengths(&of_blocks(&[header, data]).unwrap());
-    lens.splice(first..first + 2 * bits, [8000]);
-    let got = decode(&pulses(&lens));
-    assert!(
-        got.findings.contains(&Finding::Short { block: 1, expected: 302, read: 101 }),
-        "{:?}",
-        got.findings
-    );
-    assert!(!got.findings.iter().any(|f| matches!(f, Finding::Dropout { .. })), "{:?}", got.findings);
 }
 
 #[test]
@@ -1312,7 +1260,7 @@ fn a_game_loader_with_a_shorter_leader_reads_its_rom_blocks() {
     });
     let got = decode(&of_blocks(&[stub.clone(), level]).unwrap());
     assert_eq!(datas(&got.blocks), vec![datas(&[stub])[0].clone(), with_checksum(0xFF, &body)]);
-    assert_eq!(got.findings, vec![Finding::ShortLeader { block: 1 }]);
+    assert_eq!(got.findings, vec![Finding::ShortLeader { block: 1, checksum: true }]);
 }
 
 #[test]
@@ -1356,24 +1304,27 @@ fn a_recording_that_starts_at_a_sync_or_inside_a_byte_leaves_its_rest_in_the_lea
 #[test]
 fn a_recording_that_ends_inside_a_block_says_it_stops_short() {
     // Fifty bytes into the data block, at a byte's end or five bits into the next: the block is
-    // as far as it goes, short of what its header asked, its checksum wrong, a last byte of
-    // five bits filled out with 0s.
+    // its whole bytes, short of what its header asked, its checksum wrong; five bits behind them
+    // are none of a block whose saver ends it in a checksum, and play as its pause.
     let [h, d] = code_pair(b"ends      ", 300, 1);
     let lens = lengths(&of_blocks(&[h.clone(), d]).unwrap());
     let s = sync_of(&lens, 1);
-    for (bits, read) in [(0, 50), (5, 51)] {
+    for bits in [0, 5] {
         let mut cut = lens[..s + 2 + 16 * 50 + 2 * bits].to_vec();
         cut.push(3_500_000);
         let got = decode(&pulses(&cut));
         assert_eq!(datas(&got.blocks)[0], datas(std::slice::from_ref(&h))[0]);
         assert!(
-            got.findings.contains(&Finding::Short { block: 1, expected: 302, read }),
+            got.findings.contains(&Finding::Short { block: 1, expected: 302, read: 50 }),
             "{:?}",
             got.findings
         );
         assert!(got.findings.contains(&Finding::BadChecksum { block: 1 }), "{:?}", got.findings);
-        let filled = Finding::PartialFinalByte { block: 1, used_bits: 5, completes: false };
-        assert_eq!(got.findings.contains(&filled), bits == 5, "{:?}", got.findings);
+        assert!(
+            !got.findings.iter().any(|f| matches!(f, Finding::PartialFinalByte { .. })),
+            "{:?}",
+            got.findings
+        );
     }
 }
 
@@ -1478,8 +1429,58 @@ fn bit_of(data: &Block, k: usize) -> bool {
     }
 }
 
+/// `lens` with the lobe at pulse `i` lost: it and the half-wave either side run into one pulse.
+fn without_lobe(lens: &[u64], i: usize) -> Vec<u64> {
+    let mut lost = lens[..i - 1].to_vec();
+    lost.push(lens[i - 1] + lens[i] + lens[i + 1]);
+    lost.extend(&lens[i + 2..]);
+    lost
+}
+
 #[test]
-fn a_bit_read_across_a_lost_lobe_is_counted_and_read_by_its_sum() {
+fn a_pair_that_holds_a_lost_lobe_is_read_as_its_two_bits() {
+    // Each of the four lobes of two bits side by side lost in turn, for every two bits: the first lobe
+    // runs into the bit in front and the last into the bit behind, the two inside stay in the pair. The
+    // ROM's loop reads the pair as one bit, or runs out at four 1 halves, and loads nothing.
+    let (pair, lens, at) = program_bits();
+    let lost_lobe = |got: &Decoded| got.findings.contains(&Finding::LostLobe { block: 1, checksum: true });
+    for two in [[false, false], [false, true], [true, false], [true, true]] {
+        let k = (16..64 * 8).find(|&k| [bit_of(&pair[1], k), bit_of(&pair[1], k + 1)] == two).unwrap();
+        for lobe in 0..4 {
+            let got = decode(&pulses(&without_lobe(&lens, at + 2 * k + lobe)));
+            assert_eq!(got.blocks, pair, "{two:?}, lobe {lobe}: {:?}", got.findings);
+            assert!(lost_lobe(&got), "{two:?}, lobe {lobe}: {:?}", got.findings);
+            assert!(
+                !got.findings.iter().any(Finding::is_problem),
+                "{two:?}, lobe {lobe}: {:?}",
+                got.findings
+            );
+        }
+    }
+    // Two lobes lost in one block, a byte apart and far apart, each pair its two bits.
+    for (first, second) in [(100, 117), (40, 400)] {
+        let lost = without_lobe(&without_lobe(&lens, at + second), at + first);
+        let got = decode(&pulses(&lost));
+        assert_eq!(got.blocks, pair, "{first}, {second}: {:?}", got.findings);
+        assert!(lost_lobe(&got), "{first}, {second}: {:?}", got.findings);
+    }
+    // With no header in front nothing asks a length, and the block ends where its bits do.
+    let alone = [pair[1].clone()];
+    let lens = lengths(&of_blocks(&alone).unwrap());
+    let at = sync_of(&lens, 0) + 2;
+    for i in [100, 201, 302, 403] {
+        let got = decode(&pulses(&without_lobe(&lens, at + i)));
+        assert_eq!(got.blocks, alone, "{i}: {:?}", got.findings);
+        assert!(
+            got.findings.contains(&Finding::LostLobe { block: 0, checksum: true }),
+            "{i}: {:?}",
+            got.findings
+        );
+    }
+}
+
+#[test]
+fn a_bit_whose_halves_part_as_a_lost_lobes_is_read_by_its_sum_where_the_checksum_then_holds() {
     let (pair, lens, at) = program_bits();
     let asymmetric = |got: &Decoded| {
         got.findings.iter().find_map(|f| match f {
@@ -1487,18 +1488,9 @@ fn a_bit_read_across_a_lost_lobe_is_counted_and_read_by_its_sum() {
             _ => None,
         })
     };
-    // A lobe lost between two 0 bits merges three half-waves into one, 2,565 T: its pair sums to
-    // a 1, the bits behind it are one out, and the pair's halves part by a 0 bit's pair.
-    let k = (8..64 * 8).find(|&k| !bit_of(&pair[1], k) && !bit_of(&pair[1], k + 1)).unwrap();
-    let i = at + 2 * k + 1;
-    let mut lost = lens[..i - 1].to_vec();
-    lost.push(lens[i - 1] + lens[i] + lens[i + 1]);
-    lost.extend(&lens[i + 2..]);
-    let got = decode(&pulses(&lost));
-    assert!(!datas(&got.blocks).contains(&datas(&pair)[1]));
-    assert_eq!(asymmetric(&got), Some(1), "{:?}", got.findings);
-    // A 1 behind a 0 on a recording whose one kind of edge comes late parts as far, and is read
-    // by its sum, as the ROM reads it: counted, never refused. Just under the bound, uncounted.
+    // A 1 behind a 0 on a recording whose one kind of edge comes late parts as far as two 0 bits a lobe
+    // was lost between, and lasts as long. The ROM reads it by its sum, and where the block's checksum
+    // then holds that is the reading: counted, never refused, no lost lobe said; under the bound, uncounted.
     let k = (8..64 * 8).find(|&k| bit_of(&pair[1], k) && !bit_of(&pair[1], k - 1)).unwrap();
     for (halves, counted) in [([1030, 2345], Some(1)), ([1085, 2335], None)] {
         let mut skewed = lens.clone();
@@ -1506,11 +1498,12 @@ fn a_bit_read_across_a_lost_lobe_is_counted_and_read_by_its_sum() {
         let got = decode(&pulses(&skewed));
         assert_eq!(datas(&got.blocks), datas(&pair), "{halves:?}");
         assert_eq!(asymmetric(&got), counted, "{halves:?}: {:?}", got.findings);
+        assert!(!got.findings.iter().any(|f| matches!(f, Finding::LostLobe { .. })), "{:?}", got.findings);
     }
 }
 
 #[test]
-fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_counted_by_its_sum() {
+fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_told_by_its_sum() {
     let (pair, lens, at) = program_bits();
     let asymmetric = |got: &Decoded| {
         got.findings.iter().find_map(|f| match f {
@@ -1524,9 +1517,9 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_counted_by_
             *t = if (j + merged).is_multiple_of(2) { *t - 300 } else { *t + 300 };
         }
     };
-    // A lobe lost where a 0 bit meets a 1 merges the 0 and the 1's first half into one half,
-    // 3,420 T, paired with the 1's second: 5,130 T, over any bit. Skewed, the halves part by
-    // 1,110 T, under what the halves alone count.
+    // A lobe lost where a 0 bit meets a 1 merges the 0 and the 1's first half into one half, 3,420 T,
+    // paired with the 1's second: 5,130 T, over any bit. Skewed, the halves part by 1,110 T, under what
+    // the halves alone count; the sum is two bits', a 0 and a 1, and the lone half, 2,010 T, the 1's.
     let k = (8..64 * 8).find(|&k| !bit_of(&pair[1], k) && bit_of(&pair[1], k + 1)).unwrap();
     let i = at + 2 * k;
     let mut lost = lens[..i].to_vec();
@@ -1534,8 +1527,9 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_counted_by_
     lost.extend(&lens[i + 3..]);
     skew(&mut lost, at, i);
     let got = decode(&pulses(&lost));
-    assert!(!datas(&got.blocks).contains(&datas(&pair)[1]));
-    assert_eq!(asymmetric(&got), Some(1), "{:?}", got.findings);
+    assert_eq!(datas(&got.blocks), datas(&pair), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::LostLobe { block: 1, checksum: true }), "{:?}", got.findings);
+    assert_eq!(asymmetric(&got), None, "{:?}", got.findings);
     // The same skew with no lobe lost reads whole and counts nothing.
     let mut whole = lens.clone();
     skew(&mut whole, at, i);
@@ -1544,153 +1538,144 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_counted_by_
     assert_eq!(asymmetric(&got), None, "{:?}", got.findings);
 }
 
-/// A headerless block of 256 pseudo-random bytes (xorshift, the same for every `seed`) under
-/// flag 0xFF, with its checksum.
-fn drag_block(seed: u64) -> Vec<u8> {
-    let mut s = seed;
-    let bytes: Vec<u8> = (0..256)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 24) as u8
+// A block's pilot found from the lock back no further than the block in front: a block no loader
+// in force reads, then a short pause, then a block at the ROM's timings behind a long pilot.
+
+/// `bytes` and the parity byte that XORs them to 0.
+fn saved(bytes: &[u8]) -> Vec<u8> {
+    let mut d = bytes.to_vec();
+    d.push(d.iter().fold(0, |x, &v| x ^ v));
+    d
+}
+
+fn turbo(zero: u16, one: u16, data: Vec<u8>, pilot: u16, pause: u16) -> Block {
+    Block::new(Body::Turbo {
+        pilot: 2168,
+        sync1: 667,
+        sync2: 735,
+        zero,
+        one,
+        pilot_len: pilot,
+        used_bits: 8,
+        pause,
+        data,
+    })
+}
+
+/// A block at Edge's saver's timings: 301 bytes behind 250 half-waves.
+fn edge_block(pause: u16) -> Block {
+    turbo(550, 1100, saved(&common::bounds::payload(7, 300)), 250, pause)
+}
+
+/// A block at Alkatraz's timings: a flag, 300 bytes and parity behind `pilot` half-waves.
+fn alkatraz_block(pilot: u16, pause: u16) -> Block {
+    turbo(565, 1129, with_checksum(0xFF, &common::bounds::payload(9, 300)), pilot, pause)
+}
+
+/// A block at the ROM's timings behind `pilot` half-waves: a flag, 500 bytes and parity.
+fn rom_timed(pilot: u16, pause: u16) -> Block {
+    turbo(855, 1710, with_checksum(0xFF, &common::bounds::payload(11, 500)), pilot, pause)
+}
+
+fn decode_as(tape: &[Block], loaders: Loaders) -> Decoded {
+    let lengths = lengths(&of_blocks(tape).unwrap());
+    decode_pulses_as(loaders, &pulses(&lengths), 3_500_000, &mut |_| {}, &AtomicBool::new(false)).unwrap()
+}
+
+fn duration(blocks: &[Block]) -> f64 {
+    of_blocks(blocks).unwrap().iter().map(|p| p.tstates).sum()
+}
+
+fn show(got: &Decoded) -> String {
+    let blocks: Vec<String> = got
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match &b.body {
+            Body::Standard { data, pause } => format!("{i}: standard {} pause {pause}", data.len()),
+            Body::Turbo { data, zero, one, pilot_len, pause, .. } => {
+                format!("{i}: turbo {} at {zero}/{one} behind {pilot_len} pause {pause}", data.len())
+            }
+            Body::Csw { .. } => format!("{i}: raw signal"),
+            Body::Pause { pause } => format!("{i}: pause {pause}"),
+            other => format!("{i}: {other:?}"),
         })
         .collect();
-    with_checksum(0xFF, &bytes)
+    format!("{}\n{:?}", blocks.join("\n"), got.findings)
 }
 
-/// The bits of `data`, from the flag's top bit.
-fn bits_of(data: &[u8]) -> Vec<bool> {
-    data.iter().flat_map(|&b| (0..8).map(move |k| b >> (7 - k) & 1 == 1)).collect()
-}
-
-/// The lengths of `data` saved as a block, its bit `k` played at `speed(k)` of the saver's
-/// timing, and where its first bit's first half lies.
-fn played_at(data: &[u8], speed: impl Fn(usize) -> f64) -> (Vec<u64>, usize) {
-    let mut lens = lengths(&of_blocks(&[standard(1000, data.to_vec())]).unwrap());
-    let at = sync_of(&lens, 0) + 2;
-    for (k, one) in bits_of(data).into_iter().enumerate() {
-        let half = (if one { 1710.0 } else { 855.0 } * speed(k)).round() as u64;
-        lens[at + 2 * k..at + 2 * k + 2].copy_from_slice(&[half, half]);
-    }
-    (lens, at)
-}
-
-/// Drag: the pilot's speed to bit 600, slowing to `depth` over 100 bits, held there over
-/// `hold`, let go over `release` (at once where it is 0).
-fn drag(k: usize, depth: f64, hold: usize, release: usize) -> f64 {
-    let (from, held) = (600, 700);
-    let free = held + hold;
-    match k {
-        k if k < from => 1.0,
-        k if k < held => 1.0 + (depth - 1.0) * (k - from) as f64 / (held - from) as f64,
-        k if k < free => depth,
-        k if k < free + release => depth - (depth - 1.0) * (k - free) as f64 / release as f64,
-        _ => 1.0,
+fn bytes_of(b: &Block) -> Option<&[u8]> {
+    match &b.body {
+        Body::Standard { data, .. } | Body::Turbo { data, .. } => Some(data),
+        _ => None,
     }
 }
 
-/// What the read at the pilot's speed makes of `lens`'s bits from `at`: each pair against the
-/// threshold.
-fn at_the_pilots_speed(lens: &[u64], at: usize, len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| {
-            (0..8).fold(0u8, |byte, b| {
-                let k = 8 * i + b;
-                byte << 1 | u8::from((lens[at + 2 * k] + lens[at + 2 * k + 1]) as f64 > ONE_ABOVE)
-            })
-        })
-        .collect()
+/// What a decode of a block at the ROM's timings, `middle` 8 ms before a block at the ROM's
+/// timings behind `pilot` half-waves, must give back: the first and the last block's bytes, and
+/// between them the middle block's signal, read, kept as raw signal or said as a gap that held at
+/// least half its pulses. The middle block lasts more than a second; a pilot of 1,000 half-waves
+/// lasts 0.6 s.
+fn middle_holds(middle: Block, loaders: Loaders, pilot: u16) -> Result<String, String> {
+    let held = of_blocks(std::slice::from_ref(&middle)).unwrap().len();
+    let lead = standard(1000, with_checksum(0xFF, &common::bounds::payload(3, 100)));
+    let tape = [lead, middle, rom_timed(pilot, 1000)];
+    let got = decode_as(&tape, loaders);
+    let shown = format!(
+        "{}\nmiddle block {held} pulses; duration {:.1} ms of {:.1} ms",
+        show(&got),
+        duration(&got.blocks) / 3500.0,
+        duration(&tape) / 3500.0
+    );
+    let find = |want: &Block| got.blocks.iter().position(|b| bytes_of(b) == bytes_of(want));
+    let (Some(first), Some(last)) = (find(&tape[0]), find(&tape[2])) else {
+        return Err(format!("the first or the last block did not read\n{shown}"));
+    };
+    let said = got.findings.iter().any(|f| {
+        matches!(f, Finding::Lost { pulses, .. } | Finding::Collapsed { pulses, .. } if *pulses >= held / 2)
+    });
+    if last > first + 1 || said {
+        Ok(shown)
+    } else {
+        Err(format!("the middle block's signal is in neither a block nor a finding\n{shown}"))
+    }
 }
 
-fn dragged(got: &Decoded) -> bool {
-    got.findings.iter().any(|f| matches!(f, Finding::Drag { .. }))
+fn each_middle_holds(cases: &[(&str, Block, Loaders, u16)]) {
+    let mut failed = Vec::new();
+    for (name, middle, loaders, pilot) in cases {
+        let what = format!("{name}, then a pilot of {pilot}, {loaders:?}");
+        match middle_holds(middle.clone(), *loaders, *pilot) {
+            Ok(shown) => println!("== {what}: holds\n{shown}"),
+            Err(e) => {
+                println!("== {what}: FAILS, {e}");
+                failed.push(what);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Drag holds the tape back inside a block, by tens of percent, and lets it go: at 1.6 of the
-/// pilot's speed a 0 bit's pair, 2,736 T, lies past the threshold the pilot gives, and reads as a 1.
-/// The read at the pilot's speed fails its checksum; read again at the speed of the bits before
-/// each pair, the block is the one saved.
 #[test]
-fn a_snag_past_the_split_is_read_at_the_speed_of_the_bits_before() {
-    let data = drag_block(7);
-    let (lens, at) = played_at(&data, |k| drag(k, 1.6, 20, 20));
-    assert_ne!(at_the_pilots_speed(&lens, at, data.len()), data, "the pilot's speed misreads it");
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![data], "{:?}", got.findings);
-    assert!(dragged(&got), "{:?}", got.findings);
+fn a_pilot_does_not_reach_back_over_an_edge_block_in_front() {
+    let mut cases = Vec::new();
+    for pilot in [1000, 1100, 1200, 2000] {
+        for loaders in [Loaders::Only(By::Rom), Loaders::Recognised] {
+            cases.push(("an Edge block", edge_block(8), loaders, pilot));
+        }
+    }
+    each_middle_holds(&cases);
 }
 
-/// Inside the noise reach every bit is read at the pilot's speed: bits moved either way by up
-/// to the reach, and among them a 0 disturbed past the threshold (a pair of 2,600 T, which reads as
-/// a 1 and fails the checksum), stay read so. The reach on a grid of T-states: the crest of a
-/// pair's two outer crossings, the wow's peak, and a T-state against a 0 bit's pair.
 #[test]
-fn inside_the_noise_reach_the_bits_are_read_at_the_pilots_speed() {
-    let data = drag_block(11);
-    let bits = bits_of(&data);
-    let reach = 0.99 * (HALF_CREST / 2.0 + WOW_PEAK + 1.0 / 1710.0);
-    let (mut lens, at) = played_at(&data, |k| 1.0 + reach * if (k / 5) % 2 == 0 { 1.0 } else { -1.0 });
-    let zero = (600..).find(|&k| !bits[k] && (k / 5) % 2 == 0).unwrap();
-    lens[at + 2 * zero..at + 2 * zero + 2].copy_from_slice(&[1300, 1300]);
-    let pilots = at_the_pilots_speed(&lens, at, data.len());
-    assert_ne!(pilots, data);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![pilots], "{:?}", got.findings);
-    assert!(!dragged(&got), "{:?}", got.findings);
-}
-
-/// Three bits are the fewest whose median holds the drag's speed through one disturbed bit: a
-/// 0 played at the pilot's speed inside the drag's hold, in front of another 0 at the drag's,
-/// which a window of one bit would read at the pilot's speed, as a 1.
-#[test]
-fn one_disturbed_bit_moves_no_speed() {
-    let data = drag_block(7);
-    let bits = bits_of(&data);
-    let k = (703..720).find(|&k| !bits[k - 1] && !bits[k]).unwrap();
-    let (mut lens, at) = played_at(&data, |k| drag(k, 1.6, 20, 20));
-    lens[at + 2 * (k - 1)..at + 2 * k].copy_from_slice(&[855, 855]);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![data], "{:?}", got.findings);
-}
-
-/// Drag let go at once: the window holds the drag's speed over the first bits past it and
-/// reads a 1 there as a 0, the checksum refuses the read again, and the read at the pilot's
-/// speed stands.
-#[test]
-fn a_snag_let_go_at_once_leaves_the_read_at_the_pilots_speed() {
-    let data = drag_block(7);
-    let bits = bits_of(&data);
-    let hold = (20..).find(|&h| bits[700 + h]).unwrap();
-    let (lens, at) = played_at(&data, |k| drag(k, 1.6, hold, 0));
-    let pilots = at_the_pilots_speed(&lens, at, data.len());
-    assert_ne!(pilots, data);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![pilots], "{:?}", got.findings);
-    assert!(!dragged(&got), "{:?}", got.findings);
-}
-
-/// Drag slows a block that ran at its pilot's speed, and never runs the tape faster than the
-/// capstan the pilot measured: bits that open off the pilot's speed, or run faster than it, are
-/// read at the pilot's speed.
-#[test]
-fn bits_that_open_off_the_pilots_speed_or_run_faster_are_no_snag() {
-    // At 1.4 from the first bit, the 0 bits' pairs, 2,394 T, lie under the threshold; any slower
-    // and the 1 bits' would pass the bit loop's timeout.
-    let data = drag_block(7);
-    let (mut lens, at) = played_at(&data, |_| 1.4);
-    let bits = bits_of(&data);
-    let zero = (600..).find(|&k| !bits[k]).unwrap();
-    lens[at + 2 * zero..at + 2 * zero + 2].copy_from_slice(&[1300, 1300]);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![at_the_pilots_speed(&lens, at, data.len())], "{:?}", got.findings);
-    assert!(!dragged(&got), "{:?}", got.findings);
-    // The drag's shape mirrored to 0.6 of the pilot's speed.
-    let data = drag_block(7);
-    let (lens, at) = played_at(&data, |k| 1.0 - (drag(k, 1.6, 20, 20) - 1.0) * 0.4 / 0.6);
-    let pilots = at_the_pilots_speed(&lens, at, data.len());
-    assert_ne!(pilots, data);
-    let got = decode(&pulses(&lens));
-    assert_eq!(datas(&got.blocks), vec![pilots], "{:?}", got.findings);
-    assert!(!dragged(&got), "{:?}", got.findings);
+fn a_pilot_does_not_reach_back_over_an_alkatraz_block_in_front() {
+    let mut cases = Vec::new();
+    for pilot in [1000, 2000] {
+        for front in [250, 500] {
+            let name =
+                if front == 250 { "an Alkatraz block behind 250" } else { "an Alkatraz block behind 500" };
+            cases.push((name, alkatraz_block(front, 8), Loaders::Only(By::Rom), pilot));
+        }
+    }
+    each_middle_holds(&cases);
 }

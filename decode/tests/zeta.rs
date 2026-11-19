@@ -1269,7 +1269,8 @@ fn a_body_block_behind_a_block_2_that_did_not_read_is_still_the_games_own() {
 #[test]
 fn stretches_lost_behind_a_stretch_flag_that_reads_wrong_are_said_to_be_lost() {
     // Stretches so long that the ROM's reading of the pilot is no standard block, with no byte of
-    // 00 or FF, so that no run of their bits looks like a tone and makes them raw signal.
+    // 00 or FF, so that no run of their bits looks like a tone. Lost, they are bits all the same,
+    // kept as raw signal and said to be the rest of the part.
     let mut p = part(300, &[40_000, 30_000], &[0x10, 0x10], 5);
     for b in p.stretches.iter_mut().flatten() {
         *b = match *b {
@@ -1288,8 +1289,9 @@ fn stretches_lost_behind_a_stretch_flag_that_reads_wrong_are_said_to_be_lost() {
         tape.push(standard(rom, 1000));
         tape
     };
-    let lost =
-        |got: &Decoded| got.findings.iter().any(|f| matches!(f, Finding::Lost { what: Loss::Rest, .. }));
+    let lost = |got: &Decoded| {
+        got.findings.iter().any(|f| matches!(f, Finding::Lost { what: Loss::Bits { rest: true }, .. }))
+    };
     let got = decode(&tape(0xB4), Loaders::Recognised);
     let lens: Vec<usize> = in_group(&got, GROUP_2).iter().map(|d| d.len()).collect();
     assert_eq!(lens, vec![300, 40_000, 30_000, 1], "{:?}", got.findings);

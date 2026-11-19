@@ -778,7 +778,7 @@ fn a_0_bit_merged_by_a_lost_lobe_into_the_1_beside_it_is_read_split_where_the_ch
         let got = decode_on(&lobe_lost(&tape, behind), Loaders::Only(By::SpeedLock));
         assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {behind}: {:?}", got.findings);
         assert_eq!(read_by(&got).0, [(8, Some(true))], "behind {behind}");
-        assert!(got.findings.contains(&Finding::LostLobe { block: 8 }), "{:?}", got.findings);
+        assert!(got.findings.contains(&Finding::LostLobe { block: 8, checksum: true }), "{:?}", got.findings);
     }
 }
 
@@ -803,7 +803,7 @@ fn every_half_too_long_for_one_is_read_split_at_once_where_more_lobes_are_lost_t
     let got = decode_on(&pulses(&l), Loaders::Only(By::SpeedLock));
     assert_eq!(data_of(&got.blocks), data_of(&tape), "{:?}", got.findings);
     assert_eq!(read_by(&got).0, [(8, Some(true))]);
-    assert!(got.findings.contains(&Finding::LostLobe { block: 8 }), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::LostLobe { block: 8, checksum: true }), "{:?}", got.findings);
 }
 
 /// A SpeedLock 2 part of three sub-blocks chained behind mid-syncs, each with its own parity byte:
@@ -843,7 +843,7 @@ fn a_lobe_lost_in_the_first_sub_block_of_a_chained_part_is_read_split_and_the_ch
         assert_eq!(data_of(&got.blocks), data_of(&tape), "behind {behind}: {:?}", got.findings);
         assert_eq!(read_by(&got).0, [(8, Some(true)), (10, Some(true)), (12, Some(true))], "behind {behind}");
         assert!(
-            got.findings.contains(&Finding::LostLobe { block: 8 }),
+            got.findings.contains(&Finding::LostLobe { block: 8, checksum: true }),
             "behind {behind}: {:?}",
             got.findings
         );

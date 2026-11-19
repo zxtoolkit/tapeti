@@ -456,7 +456,7 @@ fn a_turbo_block_behind_a_short_pilot_reads_on_the_loaders_word() {
     let got = decode(&tape, Loaders::Recognised);
     whole(&got, &tape, 1.0..=1.0).unwrap();
     assert_eq!(read_by(&got), (vec![2, 3], vec![1]), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::ShortLeader { block: 3 }), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::ShortLeader { block: 3, checksum: false }), "{:?}", got.findings);
     assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
     let rom = decode(&tape, Loaders::Only(By::Rom));
     assert!(rom.findings.contains(&Finding::RawSignal { block: 3 }), "{:?}", rom.findings);
@@ -471,7 +471,7 @@ fn a_clean_recording_gives_back_every_pilot_count_the_saver_wrote() {
             .concat();
     let got = decode_wav(&render(&tape));
     same_tape(&got.blocks, &tape, 0.97..=1.03).unwrap();
-    assert!(got.findings.contains(&Finding::ShortLeader { block: 4 }), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::ShortLeader { block: 4, checksum: false }), "{:?}", got.findings);
 }
 
 #[test]

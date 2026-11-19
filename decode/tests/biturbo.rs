@@ -203,7 +203,6 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding};
-use tapeti_decode::framing;
 use tapeti_decode::loaders::biturbo::{
     calls, Call, BITURBO_AT, BITURBO_III_BORDER, BITURBO_II_AT, BITURBO_II_BORDER, BITURBO_II_PIECES,
     BITURBO_PIECES, TAIL_OTHER, TAIL_SCREEN,
@@ -620,55 +619,6 @@ fn a_block_of_biturbo_ii_or_iii_saved_longer_than_its_call_stays_the_loaders() {
     }
 }
 
-/// Where the screen of [`with_a_run`] holds two `FF` bytes in a row.
-const RUN: usize = 0x100;
-
-/// [`type2_part`] with two `FF` bytes in a row at [`RUN`] of the screen's payload.
-fn with_a_run(seed: u64) -> Vec<Block> {
-    let mut tape = type2_part(seed);
-    let mut screen = payload(seed, 0x300);
-    screen[RUN..RUN + 2].copy_from_slice(&[0xFF, 0xFF]);
-    tape[2] = turbo(BITS, 3230, 0, framed(0xFF, &screen));
-    tape
-}
-
-fn decode_lengths(l: &[u64]) -> Decoded {
-    decode_pulses_as(Loaders::Recognised, &common::pulses(l), 3_500_000, &mut |_| {}, &AtomicBool::new(false))
-        .unwrap()
-}
-
-#[test]
-fn a_dropout_inside_a_parts_block_is_said_and_its_check_does_not_hold() {
-    let t = with_a_run(1);
-    let l = common::lengths(&of_blocks(&t).unwrap());
-    // Undamaged, both blocks are Biturbo's with their checks holding, and nothing is a problem.
-    let got = decode_lengths(&l);
-    let turbos = turbo_blocks(&got);
-    assert_eq!(turbos.len(), 2, "{:?}", got.findings);
-    assert_eq!(read_by(&got).0, vec![(turbos[0], Some(true)), (turbos[1], Some(true))], "{:?}", got.findings);
-    no_problem(&got);
-
-    // The screen's bits begin behind its sync pair, 714 / 714, the flag first. The 32 pulses of
-    // the two `FF` bytes' 16 bits become one gap as long as all of them.
-    let sync = (0..l.len() - 1).position(|i| l[i] == 714 && l[i + 1] == 714).unwrap();
-    let at = sync + 2 + 16 * (1 + RUN);
-    assert_eq!(&l[at..at + 32], &[833; 32], "{:?}", &l[at - 4..at + 36]);
-    let gap: u64 = l[at..at + 32].iter().sum();
-    assert_eq!(gap, 26_656);
-    let mut cut = l.clone();
-    cut.splice(at..at + 32, [gap]);
-    let got = decode_lengths(&cut);
-    let screen = turbo_blocks(&got)[0];
-    // The two bytes were never read: the gap is said, and the check cannot hold over them.
-    assert!(
-        got.findings.iter().any(|f| matches!(f, Finding::Dropout { block, .. } if *block == screen)),
-        "no Dropout on block {screen}: {:?}",
-        got.findings
-    );
-    let checked = read_by(&got).0.iter().find(|&&(b, _)| b == screen).map(|&(_, c)| c);
-    assert_ne!(checked, Some(Some(true)), "{:?}", got.findings);
-}
-
 #[test]
 fn a_part_of_type_1_loads_one_block_where_the_screens_call_is_nopped() {
     let mut tape = front("part 1", two_slots(slot(0x4000, 0x1B00, false), slot(0x4000, 0x800, true), 0x4100));
@@ -919,48 +869,6 @@ fn decode_wav(samples: &[f32]) -> Decoded {
         &AtomicBool::new(false),
     )
     .unwrap()
-}
-
-#[test]
-fn a_pair_only_biturbo_iis_loop_times_out_on_is_read_by_the_roms_loop() {
-    // A 1 bit 0x200 bytes into the game whose pair lies between BITURBO II's loop's timeout and the
-    // ROM's, at 44.1 kHz as a recording has it: the routine's loop stops there, and the block is read
-    // on behind the gap to the call's length, whole, at the routine's saver's timing, so it stays
-    // the loader's. The ROM's loop reads that pair as a 1 and the block to the same bytes, its
-    // checksum holding, so the gap's bits are its: the block whole, its check holding.
-    let (lo, hi) = (BITURBO[1].bit_timeout(20), framing::ROM.bit_timeout(20));
-    assert!(lo + 40.0 < hi, "{lo} {hi}");
-    let pair = ((lo + hi) / 2.0) as u16;
-    let mut tape = type3_part(BITURBO_II_BORDER, 1, BITS_II, 110);
-    let last = tape.len() - 1;
-    let Body::Turbo { data: game, .. } = tape[last].body.clone() else { unreachable!() };
-    let at = 0x200;
-    let k = (0..8).find(|k| game[at] >> (7 - k) & 1 == 1).unwrap();
-    let mut front = turbo(BITS_II, 3300, 0, game[..=at].to_vec());
-    if let Body::Turbo { used_bits, .. } = &mut front.body {
-        *used_bits = k as u8;
-    }
-    let mut halves = vec![1291, pair - 1291];
-    for b in k + 1..8 {
-        let half = if game[at] >> (7 - b) & 1 == 1 { 1291 } else { 700 };
-        halves.extend([half, half]);
-    }
-    tape[last] = front;
-    tape.push(Block::new(Body::PulseSeq { pulses: halves }));
-    tape.push(Block::new(Body::PureData {
-        zero: 700,
-        one: 1291,
-        used_bits: 8,
-        pause: 1000,
-        data: game[at + 1..].to_vec(),
-    }));
-    let got = decode_wav(&render(&tape));
-    let at = got.blocks.iter().position(|b| {
-        matches!(&b.body, Body::Turbo { data, zero, one, .. } if *data == game && (*zero, *one) == BITS_II)
-    });
-    let at = at.unwrap_or_else(|| panic!("{:?}\n{:?}", got.blocks, got.findings));
-    assert!(read_by(&got).0.contains(&(at, Some(true))), "{:?}", got.findings);
-    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
 }
 
 #[test]

@@ -390,16 +390,19 @@ fn a_false_lock_in_data_followed_by_too_few_bytes_yields_no_block() {
     tape.push(Block::new(Body::PureData { zero: 855, one: 1710, used_bits: 8, pause: 8, data: junk }));
     tape.extend([turbo(saved(DINA, 32), 13, 1000), group_end()]);
     let got = decode(&tape, Loaders::Recognised);
-    // The bytes no loader read play as the pause of the sub-block in front.
+    // The bytes no loader read are bits all the same, kept as raw signal between the two.
     let want: Vec<&Block> = tape.iter().filter(|b| !matches!(b.body, Body::PureData { .. })).collect();
     let read = read_blocks(&got);
     assert_eq!(read.len(), want.len(), "{:?}", got.findings);
     for (g, w) in read.iter().zip(&want) {
         assert_eq!((g.id(), bytes_of(g)), (w.id(), bytes_of(w)), "{:?}", got.findings);
     }
-    assert_eq!(read_by(&got).0, vec![(5, Some(true)), (6, Some(true))], "{:?}", got.findings);
+    assert_eq!(read_by(&got).0, vec![(5, Some(true)), (7, Some(true))], "{:?}", got.findings);
+    assert!(matches!(got.blocks[6].body, Body::Csw { .. }), "{:?}", got.blocks[6]);
     assert!(
-        got.findings.iter().any(|f| matches!(f, Finding::Collapsed { block: 5, pilot: false, .. })),
+        got.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Lost { block: Some(6), what: Loss::Bits { rest: false }, .. })),
         "{:?}",
         got.findings
     );
@@ -540,9 +543,9 @@ fn a_standard_block_between_groups_whose_checksum_fails_is_still_the_roms_whole_
 
 #[test]
 fn a_standard_block_between_groups_with_a_lost_lobe_stays_the_roms() {
-    // Two half-waves of a 0 bit 500 bytes in run together into one: the ROM's reading is a bit out
-    // of step from there, fails its checksum and stops; what is left of the block is said lost, no
-    // sub-block of 37 bytes is cut out of it, and the group behind reads whole.
+    // Two half-waves of a 0 bit 500 bytes in run together into one: the ROM's reading is a bit out of
+    // step from there, fails its checksum and stops; what is left of the block is kept as raw signal and
+    // said to be its rest, no sub-block of 37 bytes is cut out of it, and the group behind reads whole.
     let tape = between_groups(1000);
     let mut t = lengths(&of_blocks(&tape).unwrap());
     let s = between_pilot(&t);
@@ -558,7 +561,7 @@ fn a_standard_block_between_groups_with_a_lost_lobe_stays_the_roms() {
     assert!(
         got.findings
             .iter()
-            .any(|f| matches!(f, Finding::Lost { block: Some(b), what: Loss::Rest, .. } if *b == at)),
+            .any(|f| matches!(f, Finding::Lost { block: Some(b), what: Loss::Bits { rest: true }, .. } if *b == at + 1)),
         "{:?}",
         got.findings
     );
@@ -573,7 +576,8 @@ fn a_rom_header_behind_the_part_hands_the_tape_back() {
     tape.extend(group_of(DINA, 1, 5, 3220, 8, 1000, 80));
     tape.push(rom_header(3, "next", 0x300));
     tape.push(standard(framed(0xFF, &payload(81, 0x300)), 1000));
-    // Sub-blocks behind the header are nobody's: the ROM is loading again.
+    // Sub-blocks behind the header are nobody's: the ROM is loading again. Their bits are kept as
+    // raw signal, said to be a block's that did not read.
     tape.push(turbo(saved(DINA, 82), 13, 1000));
     let got = decode(&tape, Loaders::Recognised);
     let read = read_blocks(&got);
@@ -583,9 +587,12 @@ fn a_rom_header_behind_the_part_hands_the_tape_back() {
     }
     assert_eq!(read_by(&got).0.len(), 5, "{:?}", got.findings);
     assert!(matches!(&got.blocks[11].body, Body::Standard { .. }));
-    assert!(matches!(&got.blocks[12].body, Body::Standard { pause, .. } if *pause > 1000));
+    assert!(matches!(&got.blocks[12].body, Body::Standard { .. }));
+    assert!(matches!(&got.blocks[13].body, Body::Csw { .. }), "{:?}", got.blocks[13]);
     assert!(
-        got.findings.iter().any(|f| matches!(f, Finding::Collapsed { block: 12, pilot: false, .. })),
+        got.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Lost { block: Some(13), what: Loss::Bits { rest: false }, .. })),
         "{:?}",
         got.findings
     );
@@ -626,44 +633,6 @@ fn a_sub_block_cut_by_the_recordings_end_is_the_loaders_as_far_as_it_goes() {
         got.findings
     );
     assert_eq!(read_by(&got).0.len(), 3);
-}
-
-#[test]
-fn a_dropout_inside_a_sub_block_is_read_on_behind_it_and_the_next_sub_block_reads() {
-    let mut tape = front(DINA);
-    tape.extend(group_of(DINA, 1, 3, 3220, 8, 1000, 120));
-    let p = of_blocks(&tape).unwrap();
-    let mut t = lengths(&p);
-    // Inside the second sub-block, two 1 bits replaced by one gap as long as both; its bits begin
-    // behind the sixth sync pair, whose two lengths nothing else on the tape has.
-    let bits = |k: usize| {
-        let sync = (0..t.len() - 1).filter(|&i| t[i] == 667 && t[i + 1] == 735).nth(5).unwrap();
-        sync + 2 + 16 * 8 + 2 * k
-    };
-    let second = saved(DINA, 121);
-    let ones: Vec<bool> =
-        second[8..].iter().flat_map(|&b| (0..8).map(move |k| b >> (7 - k) & 1 == 1)).collect();
-    let k = ones.windows(2).position(|w| w == [true, true]).unwrap();
-    let at = bits(k);
-    assert_eq!(&t[at..at + 4], &[1710, 1710, 1710, 1710], "{:?}", &t[at - 4..at + 8]);
-    t.splice(at..at + 4, [6840]);
-    let got =
-        decode_pulses_as(Loaders::Recognised, &pulses(&t), 3_500_000, &mut |_| {}, &AtomicBool::new(false))
-            .unwrap();
-    assert_eq!(read_blocks(&got).len(), tape.len(), "{:?}", got.findings);
-    let Body::Turbo { data, .. } = &got.blocks[6].body else { panic!("{:?}", got.blocks[6].body) };
-    let mut want = saved(DINA, 121);
-    let bit = 64 + k;
-    want[bit / 8] &= !(0xC0 >> (bit % 8));
-    assert_eq!(data, &want, "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::Dropout { block: 6, from: bit, bits: 2 }), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::BadChecksum { block: 6 }), "{:?}", got.findings);
-    assert_eq!(
-        read_by(&got).0,
-        vec![(5, Some(true)), (6, Some(false)), (7, Some(true))],
-        "{:?}",
-        got.findings
-    );
 }
 
 /// Where each run of the ROM's pilot half-waves (2,168 T) starts in `t`, and how long it is.
@@ -790,19 +759,22 @@ fn only_dinaload_reads_a_second_side_and_only_rom_keeps_raw_signal() {
     let got = decode(&named, Loaders::Only(By::Dinaload));
     whole(&got, &named, &[]);
     // The ROM alone reads each group's first behind its tone and nothing behind a leader of 13
-    // half-waves: the sub-blocks, no burst with a tone in front, are counted into the pauses.
+    // half-waves: the sub-blocks, no burst with a tone in front, are bits it does not read, kept
+    // as raw signal behind it.
     let rom = decode(&named, Loaders::Only(By::Rom));
     assert_eq!(read_blocks(&rom).len(), 6, "{:?}", rom.blocks);
-    assert!(rom.blocks.iter().all(|b| !matches!(b.body, Body::Csw { .. })), "{:?}", rom.blocks);
-    let collapsed: Vec<usize> = rom
+    let raw: Vec<usize> =
+        (0..rom.blocks.len()).filter(|&k| matches!(rom.blocks[k].body, Body::Csw { .. })).collect();
+    let bits: Vec<usize> = rom
         .findings
         .iter()
         .filter_map(|f| match f {
-            Finding::Collapsed { block, pilot: false, .. } => Some(*block),
+            Finding::Lost { block: Some(block), what: Loss::Bits { rest: false }, .. } => Some(*block),
             _ => None,
         })
         .collect();
-    assert_eq!(collapsed, [4, 5], "{:?}", rom.findings);
+    assert_eq!((raw.len(), &bits), (2, &raw), "{:?}", rom.findings);
+    assert!(!rom.findings.iter().any(|f| matches!(f, Finding::Collapsed { .. })), "{:?}", rom.findings);
 }
 
 /// `blocks` as the Spectrum plays them, a square wave of ±0.5 at 44.1 kHz.
