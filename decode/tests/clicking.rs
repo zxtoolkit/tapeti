@@ -7,9 +7,10 @@
 //! deciding, and the train where it holds at two; one check over a part's blocks of data; the count
 //! and the marker a part hands the next, only where its check held; false starts in front of a
 //! train, and a part behind them that did not read; a part passed over, which is no stage; the
-//! train's end on a damaged recording; and the two traps, a ROM block whose 1 bits run as pilot and
-//! tone runs in front of a ROM block, which must read no part, as must every sample tape with no
-//! SpeedLock; and a recording of a SpeedLock 2 tape, and what wears it out.
+//! train's end on a damaged recording; and the three traps, a ROM block whose 1 bits run as pilot,
+//! a ROM pilot parted by a pair of a click's length and tone runs in front of a ROM block, which
+//! must read no part, as must every sample tape with no SpeedLock; and a recording of a SpeedLock 2
+//! tape, and what wears it out.
 
 mod common;
 
@@ -21,9 +22,10 @@ use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, R
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
 use tapeti_decode::entry::{decode_file, decode_pulses_as, Channels, Decoded, Finding, Loss};
+use tapeti_decode::framing::ROM;
 use tapeti_decode::loaders::speedlock::{group_name, parse_group_name, Marker, FIRST_CALL_CODE, MARKERS};
 use tapeti_decode::loaders::{recognise, Loader as By, Loaders, Signature};
-use tapeti_decode::pulses::of_blocks;
+use tapeti_decode::pulses::{from_runs, of_blocks};
 use tapeti_decode::waveform::filter::Filter;
 
 // ---- tapes in Taper's form ---------------------------------------------------------------
@@ -537,28 +539,55 @@ fn false_starts_in_front_of_a_train_stay_signal() {
 
 #[test]
 fn a_part_heard_behind_false_starts_and_not_read_is_said_to_be_lost() {
-    // False starts of 80 halves each, short enough that the ROM's leader, which runs from the first
-    // through the end pairs to the part's first click, is never whole: the segment stays raw signal.
-    let tape = |starts: bool, data: Vec<u8>| -> Vec<Block> {
+    // False starts of `n` halves each. At 80 the ROM's leader, which runs from the first through the
+    // end pairs to the part's first click, is never whole; from 100 it is, and the ROM reads the clicks,
+    // the end pairs and the marker's 1 bits as its pilot and the bytes behind as a block that proves nothing.
+    const WRITTEN: [u16; 2] = [3153, 3153];
+    let tape = |end: [u16; 2], starts: Option<u16>, data: Vec<u8>| -> Vec<Block> {
         let mut p = part(&group_name(1, 1), USUAL, &[(data, 8, 1000)]);
-        if starts {
-            let s: Vec<Block> = [80u16; 3].iter().flat_map(|&c| [tone(c), seq(&[3153, 3153])]).collect();
+        let at = p.iter().position(|b| matches!(&b.body, Body::PulseSeq { pulses } if *pulses == WRITTEN));
+        p[at.expect("the end pair")] = seq(&end);
+        if let Some(n) = starts {
+            let s: Vec<Block> = [n; 3].iter().flat_map(|&c| [tone(c), seq(&WRITTEN)]).collect();
             p.splice(1..1, s);
         }
         [basic(false), p].concat()
     };
-    // The part whole behind the false starts is read; broken with none in front, it is passed over,
-    // as no signature names the loader, and said to be lost.
-    let got = decode(&tape(true, block(1, 300)), Loaders::Recognised);
-    assert_eq!(checks(&got), [Some(true)], "{:?}", got.findings);
-    let got = decode(&tape(false, flipped(block(1, 300))), Loaders::Recognised);
+    // Broken with none in front, it is passed over, as no signature names the loader, and said to be
+    // lost.
+    let got = decode(&tape(WRITTEN, None, flipped(block(1, 300))), Loaders::Recognised);
     assert!(checks(&got).is_empty(), "{:?}", got.findings);
     assert!(lost_train(&got), "{:?}", got.findings);
-    // Broken behind the false starts.
-    let got = decode(&tape(true, flipped(block(1, 300))), Loaders::Recognised);
-    assert!(checks(&got).is_empty(), "the part is passed over: {:?}", got.findings);
-    assert!(got.findings.iter().any(|f| matches!(f, Finding::RawSignal { .. })), "{:?}", got.findings);
-    assert!(lost_train(&got), "the train heard and not read is said: {:?}", got.findings);
+    // Either way the part is the same, and so is what is said of it; so too where the recording
+    // shortened the part's own end pair (`end`) to a click's length.
+    for (n, end) in [80, 100, 160, 232, 300].into_iter().flat_map(|n| [(n, WRITTEN), (n, [3132, 966])]) {
+        let what = format!("{n} halves, the end pair {end:?}");
+        // The part whole behind the false starts is read.
+        let got = decode(&tape(end, Some(n), block(1, 300)), Loaders::Recognised);
+        assert_eq!(checks(&got), [Some(true)], "{what}: {:?}", got.findings);
+        // Broken behind them, it is passed over and kept as raw signal, and no reading of its pulses
+        // by the ROM or by timings measured from them is written in its place.
+        let got = decode(&tape(end, Some(n), flipped(block(1, 300))), Loaders::Recognised);
+        assert!(checks(&got).is_empty() && groups(&got.blocks).is_empty(), "{what}: {:?}", got.findings);
+        assert!(
+            got.findings.iter().any(|f| matches!(f, Finding::RawSignal { .. })),
+            "{what}: {:?}",
+            got.findings
+        );
+        assert!(lost_train(&got), "{what}: the train heard and not read is said: {:?}", got.findings);
+        assert!(
+            !got.findings.iter().any(|f| matches!(f, Finding::Measured { .. })),
+            "{what}: {:?}",
+            got.findings
+        );
+        let read = |b: &&Block| matches!(b.body, Body::Standard { .. } | Body::Turbo { .. });
+        assert_eq!(
+            got.blocks.iter().filter(read).count(),
+            2,
+            "{what}: the BASIC loader alone: {:?}",
+            got.blocks
+        );
+    }
 }
 
 // ---- SpeedLock 2 --------------------------------------------------------------------------
@@ -1092,6 +1121,144 @@ fn a_rom_block_of_ff_runs_with_zeros_between_is_no_train() {
         let got = decode(&tape, loaders);
         same_tape(&got.blocks, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("{loaders:?}: {e}"));
         assert!(no_part(&got), "{loaders:?}: {:?}", got.findings);
+    }
+}
+
+/// `len` bytes under `flag`, the ROM's checksum last.
+fn rom_data(flag: u8, seed: u64, len: usize) -> Vec<u8> {
+    let mut d = vec![flag];
+    d.extend(payload(seed, len - 2));
+    checksummed(d)
+}
+
+/// `data` as the ROM's saver writes it behind a pilot of `pilot` half-waves, with 200 more in
+/// front of that and, where `parted`, a pair of a click's length between the two: a dropout's two
+/// short halves, with a whole pilot behind them.
+fn rom_block(data: &[u8], pilot: u16, parted: bool) -> Vec<Block> {
+    let mut out = vec![tone(200)];
+    if parted {
+        out.push(seq(&[715, 715]));
+    }
+    out.extend([tone(pilot), seq(&[667, 735])]);
+    out.push(Block::new(Body::PureData {
+        zero: 855,
+        one: 1710,
+        used_bits: 8,
+        pause: 1000,
+        data: data.to_vec(),
+    }));
+    out
+}
+
+/// The decode of `tape` as a recording at 44.1 kHz holds it, each edge on the nearest sample.
+fn decode_sampled(tape: &[Block]) -> Decoded {
+    let q = 3_500_000.0 / 44_100.0;
+    let (mut t, mut last, mut runs) = (0.0, 0i64, Vec::new());
+    for p in of_blocks(tape).unwrap() {
+        t += p.tstates;
+        let edge = (t / q).round() as i64;
+        if edge > last {
+            runs.push((edge - last) as u32);
+            last = edge;
+        }
+    }
+    decode_pulses_as(
+        Loaders::Recognised,
+        &from_runs(&runs, 44_100),
+        44_100,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+}
+
+/// Whether `got` holds `data` as a standard block.
+fn standard_read(got: &Decoded, data: &[u8]) -> bool {
+    got.blocks.iter().any(|b| matches!(&b.body, Body::Standard { data: d, .. } if d == data))
+}
+
+#[test]
+fn a_rom_pilot_parted_by_a_pair_of_a_click_s_length_is_no_train_on_a_44_1_khz_grid() {
+    // A Spectrum loads the block, a whole pilot behind the pair: 40 bytes under flag C0h, whose checksum
+    // holds and proves no more. The two pieces of pilot are bursts either side of a click and the sync
+    // pair is of a click's length with no burst behind it, but the second holds more halves than a burst.
+    let data = rom_data(0xC0, 7, 40);
+    // The clicking loop's threshold lies 2.5% under the ROM's 0 pair, so wherever the grid shortens a 0
+    // bit's pair the block's first bits read as a marker: forty places of the block against the grid, a
+    // first pilot half 13 T longer each time.
+    for k in 0..40 {
+        let tape = [basic(false), vec![seq(&[2168 + 13 * k])], rom_block(&data, 3223, true)].concat();
+        let got = decode_sampled(&tape);
+        assert!(standard_read(&got, &data), "{k}: {:?}", got.findings);
+        assert!(no_part(&got) && !lost_train(&got), "{k}: {:?}", got.findings);
+    }
+}
+
+#[test]
+fn a_rom_pilot_parted_by_a_pair_of_a_click_s_length_is_no_train_under_jitter() {
+    // The same with every edge up to 30 T off: 100 bytes under flag 00h that are no header.
+    for seed in 0..60 {
+        let data = rom_data(0x00, seed, 100);
+        let tape = [basic(false), rom_block(&data, 3223, true)].concat();
+        let got = decode_on(&common::jitter(&of_blocks(&tape).unwrap(), 30.0, seed), Loaders::Recognised);
+        assert!(standard_read(&got, &data), "{seed}: {:?}", got.findings);
+        assert!(no_part(&got) && !lost_train(&got), "{seed}: {:?}", got.findings);
+    }
+}
+
+#[test]
+fn a_rom_block_whose_checksum_holds_reads_behind_a_pair_its_sync_loop_takes_as_pilot_late_in_its_pilot() {
+    // 3,000 halves of pilot, a pair of 1,300 T halves, a burst's count more, the sync, 40 bytes under
+    // flag C0h. The ROM's leader has counted its pairs by then and its sync loop takes each of the two
+    // halves as more pilot, so a Spectrum loads the block.
+    assert!(ROM.pilot_pulse(1300.0) && !ROM.pilot_pulse(715.0));
+    let data = rom_data(0xC0, 7, 40);
+    // The pair lies inside a click's bounds and the piece behind it holds a count a loader's burst may,
+    // so the pulses do not tell this from a train whose end pair the recording shortened to a click's
+    // length, and wherever the grid shortens a 0 bit's pair the part is heard.
+    for behind in [40, 100, 150, 200, 210, 222, 223, 232, 256] {
+        for k in 0..40 {
+            let block = [
+                vec![seq(&[2168 + 13 * k]), tone(3000), seq(&[1300, 1300]), tone(behind), seq(&[667, 735])],
+                vec![Block::new(Body::PureData {
+                    zero: 855,
+                    one: 1710,
+                    used_bits: 8,
+                    pause: 1000,
+                    data: data.clone(),
+                })],
+            ]
+            .concat();
+            let got = decode_sampled(&[basic(false), block].concat());
+            // The part's check fails, or at a place in fifty holds by chance, clean at one of its last
+            // bytes under one of the markers; the ROM's reading stands over such a part either way.
+            assert!(standard_read(&got, &data), "{behind} halves, {k}: {:?}", got.findings);
+            assert!(no_part(&got) && !lost_train(&got), "{behind} halves, {k}: {:?}", got.findings);
+        }
+    }
+}
+
+#[test]
+fn a_rom_block_reads_behind_a_whole_pilot_and_one_that_proves_itself_past_chance_behind_a_parted_one() {
+    // What the two tests above turn on: the pair in the pilot, and a checksum that proves no more
+    // than itself. With the pilot whole the same blocks read, and behind the pair so do 100 bytes
+    // under flag C0h and 40 under FFh.
+    let data = rom_data(0xC0, 7, 40);
+    for k in 0..40 {
+        let tape = [basic(false), vec![seq(&[2168 + 13 * k])], rom_block(&data, 3223, false)].concat();
+        let got = decode_sampled(&tape);
+        assert!(standard_read(&got, &data), "the pilot whole, {k}: {:?}", got.findings);
+        for long in [rom_data(0xC0, 7, 100), rom_data(0xFF, 7, 40)] {
+            let tape = [basic(false), vec![seq(&[2168 + 13 * k])], rom_block(&long, 3223, true)].concat();
+            let got = decode_sampled(&tape);
+            assert!(standard_read(&got, &long), "flag {:02X}, {k}: {:?}", long[0], got.findings);
+        }
+    }
+    for seed in 0..60 {
+        let data = rom_data(0x00, seed, 100);
+        let tape = [basic(false), rom_block(&data, 3223, false)].concat();
+        let got = decode_on(&common::jitter(&of_blocks(&tape).unwrap(), 30.0, seed), Loaders::Recognised);
+        assert!(standard_read(&got, &data), "the pilot whole, {seed}: {:?}", got.findings);
     }
 }
 

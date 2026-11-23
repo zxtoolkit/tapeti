@@ -351,6 +351,81 @@ fn a_part_whose_lead_in_the_rom_locks_on_is_found_where_nothing_names_the_loader
 }
 
 #[test]
+fn a_damaged_part_whose_lead_in_the_rom_locks_on_is_said_to_be_lost_where_nothing_names_the_loader() {
+    // The ROM's reading of the lead-in, the tones, the marker and the bytes proves nothing, and the
+    // part's check fails: the part is passed over, as with a lead-in the ROM does not lock on, and no
+    // reading of its pulses by the ROM or by timings measured from them is written in its place.
+    for speed in [Speed::Fast, Speed::Slow] {
+        let form = Form { speed, count: 3223, ..SEVEN };
+        let mut p = part(&group_name(7, 1), form, &chain(1, &[256]), 1500);
+        let at = p.iter().position(|b| matches!(b.body, Body::PureData { .. })).unwrap();
+        if let Body::PureData { data, .. } = &mut p[at].body {
+            data[100] ^= 0x10;
+        }
+        // So too where it is the first thing on the tape.
+        for (front, tape) in [(2, [basic(false), p.clone()].concat()), (0, p.clone())] {
+            let got = decode(&tape, Loaders::Recognised);
+            let what = format!("{speed:?}, {front} blocks in front");
+            assert!(
+                read_by(&got).0.is_empty() && groups(&got.blocks).is_empty(),
+                "{what}: {:?}",
+                got.findings
+            );
+            assert!(
+                got.findings.iter().any(|f| matches!(f, Finding::RawSignal { .. })),
+                "{what}: {:?}",
+                got.findings
+            );
+            let lost = |f: &Finding| matches!(f, Finding::Lost { what: Loss::Train, .. });
+            assert!(got.findings.iter().any(lost), "{what}: the lead-in heard is said: {:?}", got.findings);
+            assert!(
+                !got.findings.iter().any(|f| matches!(f, Finding::Measured { .. })),
+                "{what}: {:?}",
+                got.findings
+            );
+            let read = |b: &&Block| matches!(b.body, Body::Standard { .. } | Body::Turbo { .. });
+            assert_eq!(got.blocks.iter().filter(read).count(), front, "{what}: {:?}", got.blocks);
+        }
+    }
+}
+
+#[test]
+fn a_rom_reading_of_a_damaged_part_that_proves_itself_past_chance_stands() {
+    // At 6 and 7's speed the ROM reads the part's bits a few bits out, so its checksum is the part's
+    // parity shifted, which the damage decides: one damage in 256 makes it check out, here under a flag
+    // no header has and over more than 64 bytes. At 4 and 5's it reads every bit as 0, and never does.
+    let tape_of = |damage: u8| {
+        let mut p = part(&group_name(7, 1), Form { count: 3223, ..SEVEN }, &chain(1, &[256]), 1500);
+        let at = p.iter().position(|b| matches!(b.body, Body::PureData { .. })).unwrap();
+        if let Body::PureData { data, .. } = &mut p[at].body {
+            data[100] ^= damage;
+        }
+        [basic(false), p].concat()
+    };
+    let by_chance = |tape: &[Block]| {
+        let rom = decode(tape, Loaders::Only(By::Rom));
+        rom.blocks.iter().enumerate().find_map(|(i, b)| match &b.body {
+            Body::Standard { data, .. }
+                if data.len() > 250 && rom.proof_of(i, proof::of(data)) >= Proof::Verified =>
+            {
+                Some(data.clone())
+            }
+            _ => None,
+        })
+    };
+    let (tape, data) = (1..=255)
+        .find_map(|damage| {
+            let tape = tape_of(damage);
+            by_chance(&tape).map(|data| (tape, data))
+        })
+        .expect("a reading that checks out by chance");
+    let got = decode(&tape, Loaders::Recognised);
+    assert!(read_by(&got).0.is_empty() && groups(&got.blocks).is_empty(), "{:?}", got.findings);
+    let standard = |b: &Block| matches!(&b.body, Body::Standard { data: d, .. } if *d == data);
+    assert!(got.blocks.iter().any(standard), "{:?}", got.findings);
+}
+
+#[test]
 fn a_part_whose_check_holds_prevails_over_a_rom_reading_of_it_that_checks_out_by_chance() {
     // At SpeedLock 6 and 7's speed the ROM's loop reads the data's pairs and the mid-sync's as 0s and
     // 1s, so the part is one block to it. One such reading in 256 checks out, here under a flag no

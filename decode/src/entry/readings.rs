@@ -451,26 +451,61 @@ fn bleepload_reading(b: RawBlock, ask: Option<&bleepload::Ask>) -> Reading {
 /// inside the ROM's leader is the same pilot (`rom_over_part`).
 fn rom_in_force(
     pulses: &[Pulse],
-    search: usize,
-    rom: Option<RawBlock>,
+    mut search: usize,
+    mut rom: Option<RawBlock>,
     asked: Option<usize>,
     recognised: bool,
     cancel: &AtomicBool,
     ahead: &speedlock::Ahead,
 ) -> (Option<Reading>, bool) {
-    let until = rom.as_ref().map_or(pulses.len(), bytes_from);
-    let part = recognised
-        .then(|| speedlock::part(pulses, search, until, true, cancel, ahead))
-        .flatten()
-        .filter(|p| rom.as_ref().is_none_or(|r| p.lock < r.tone || !rom_over_part(r, asked)));
-    if part.is_some() {
-        return (part, true);
+    loop {
+        let until = rom.as_ref().map_or(pulses.len(), bytes_from);
+        let heard = match recognised.then(|| speedlock::part(pulses, search, until, true, cancel, ahead)) {
+            Some(Ok(p))
+                if rom
+                    .as_ref()
+                    .is_none_or(|r| p.reading.lock < r.tone || !rom_over_part(r, asked, p.clicked)) =>
+            {
+                return (Some(p.reading), true)
+            }
+            Some(Err(heard)) => heard,
+            _ => speedlock::Heard::default(),
+        };
+        // A part passed over whose marker read whole, its check failing, is a part all the same, and is
+        // said lost wherever its signal stays raw (`speedlock::heard`).
+        if let Some(b) = rom.as_ref() {
+            // Where the ROM's reading runs into it, the ROM read the false starts, the clicks or the
+            // lead-in in front as pilot and the part's tones, marker or bytes as its own.
+            let into = |to: Option<usize>| to.is_some_and(|to| to > b.tone);
+            // The proof the ROM's reading needs to stand over the part it runs into.
+            let least = if into(heard.to) {
+                // Past chance behind a train's end pair or a lead-in's tones, as the ROM's reading
+                // prevails over any loader's whose check does not hold (`by_loader`, 6): its reading
+                // of a part's bits checks out by chance one time in 256.
+                Some(Proof::Verified)
+            } else if into(heard.clicked_to) {
+                // The checksum alone behind a train whose end is a pair of a click's length: a ROM block's
+                // pilot with a pair its sync loop takes as more pilot, a burst's count behind that and the
+                // block's own sync pair is such a train to every pulse, and a Spectrum loads the block.
+                Some(Proof::Checksum)
+            } else {
+                None
+            };
+            // A reading that does not stand over the part (`rom_over_failing_part`) is no block
+            // either: its signal stays raw, as it does where the ROM's leader does not lock there, and
+            // the search goes on behind it.
+            if least.is_some_and(|least| !rom_over_failing_part(b, asked, least)) {
+                search = b.end.max(search + 1);
+                rom = next_block(pulses, search, asked, &ROM, cancel);
+                continue;
+            }
+        }
+        let measured = rom
+            .as_ref()
+            .filter(|b| recognised && measurable(b, asked))
+            .and_then(|b| measured_reading(pulses, b, search, cancel));
+        return (by_loader(pulses, rom, measured, asked, None), false);
     }
-    let measured = rom
-        .as_ref()
-        .filter(|b| recognised && measurable(b, asked))
-        .and_then(|b| measured_reading(pulses, b, search, cancel));
-    (by_loader(pulses, rom, measured, asked, None), false)
 }
 
 /// Dinaload's reading `b` of a sub-block its loader block asked for (`stream`), `whole` at the
@@ -646,7 +681,7 @@ fn own_reading(
     ahead: &speedlock::Ahead,
 ) -> Option<Reading> {
     if loader == Loader::SpeedLock {
-        return speedlock::part(pulses, from, pulses.len(), false, cancel, ahead);
+        return speedlock::part(pulses, from, pulses.len(), false, cancel, ahead).ok().map(|p| p.reading);
     }
     // A scheme misreads another's bits as 0s where its windows hold both of the other's pairs under
     // its threshold (Power-Load's slow scheme in the fast one's bits) or runs out at the other's first
@@ -947,9 +982,25 @@ fn rom_proof(r: &RawBlock, expected: Option<usize>) -> Proof {
 /// or more sub-blocks and the mid-syncs between run together, under a checksum that holds by
 /// chance where it holds, however long. So the part prevails unless the ROM's reading answers the
 /// header in front ([`Proof::Answer`]) or is a header the ROM honours ([`proof::asks`]).
-fn rom_over_part(r: &RawBlock, expected: Option<usize>) -> bool {
+fn rom_over_part(r: &RawBlock, expected: Option<usize>, clicked: bool) -> bool {
     let honoured = r.used_bits == 8 && proof::asks(&r.data).is_some();
-    rom_proof(r, expected) >= Proof::Answer || honoured
+    // Behind a train whose end is a pair of a click's length (`clicked`) the ROM's reading prevails
+    // on its checksum, as it stands there over a part whose check fails (`rom_over_failing_part`):
+    // such a train is a ROM block's pilot and sync as well.
+    let least = if clicked { Proof::Checksum } else { Proof::Answer };
+    // The part's check, which holds where it comes out clean at any of its last bytes under any
+    // marker that reads whole, holds by chance over a ROM block's bits far more often than the
+    // ROM's checksum does over a clicking part's, which it reads as 0s.
+    rom_proof(r, expected) >= least || honoured
+}
+
+/// Whether the ROM's reading `r`, read where a header in front asked for `expected` bytes, stands
+/// over a SpeedLock part passed over at the same signal, whose marker read whole and whose check
+/// failed: where it proves itself as far as `least` or is a header the ROM honours
+/// ([`proof::asks`]). `rom_in_force` sets `least` by what the part was heard behind.
+fn rom_over_failing_part(r: &RawBlock, expected: Option<usize>, least: Proof) -> bool {
+    let honoured = r.used_bits == 8 && proof::asks(&r.data).is_some();
+    rom_proof(r, expected) >= least || honoured
 }
 
 /// Whether `loader` read a block of `t` ([`Finding::ReadBy`]).
