@@ -332,6 +332,14 @@ impl Boundary<'_> {
         })
     }
 
+    /// Whether the bytes read from `start` and the ROM's own both check out, and prove as much
+    /// ([`proof::of`]): a header whose name holds colour codes proves no more than its checksum
+    /// holding over a header's shape, as a reading half a bit out does where its checksum holds.
+    fn checks_out_as_rom(&self, start: Start) -> bool {
+        let proof = self.reading(start).0;
+        proof >= Proof::Trivial && self.rom.is_some_and(|at| self.reading(Start::At(at)).0 == proof)
+    }
+
     /// What the ROM's own reading proves ([`rank`]): nothing where it read no sync pair.
     fn rom_rank(&self) -> Proof {
         *self.rom_rank.get_or_init(|| self.rom.map_or(Proof::None, |at| self.rank(Start::At(at))))
@@ -454,45 +462,51 @@ impl Boundary<'_> {
     /// The bits of a hidden forward merge at `b`, where the pulse before it is the merged one
     /// and passed for pilot.
     ///
-    /// `b` must be half a bit and, with the pulse before it, nearer a bit's pair than the sync pair's sum
-    /// `syncs` (a real sync pair misses a 0 bit's pair by 18%); the pulse before must lie within [`DECIDE`]
-    /// of `syncs` and `b` together. Neither length alone decides: a merge with a 0 bit's half is 4% off a
-    /// pilot half-wave, and a sync pair stretched by wow passes both tests, so the merge prevails where its
-    /// reading proves more than the ROM's, or, tied, where its bits pair nearer the bits' own lengths
-    /// ([`fit`]). Past [`DECIDE`] and within [`ASK`] the merge is only asked and prevails only where its
-    /// reading proves more: the band-pass on a worn tape can move the crossing the merged pulse shares with
-    /// `b` by 18% to 21% of the prediction, so the two pulses' sum must also lie nearer the sync pair and the
-    /// whole bit than a pilot half and a first sync pulse, and the merged pulse must be longer than the pilot
-    /// (a merge holds the sync pair and a whole half, 2,257 T at least). Without that, only the end of a lock
-    /// on noise is asked, answered by a checksum holding by chance.
+    /// Neither of the two lengths tested alone decides: a merge with a 0 bit's half is 4% off a pilot
+    /// half-wave, and a sync pair stretched by wow passes both tests, so the readings are weighed.
     fn hidden(&self, b: usize, syncs: f64) -> Option<Start> {
         let len = |k: usize| self.pulses.get(k).map(|p| p.tstates);
         let (before, orphan, next) = (len(b.checked_sub(1)?)?, len(b)?, len(b + 1)?);
+        // `b` must be half a bit.
         if !self.data_half(orphan) {
             return None;
         }
         let pair = orphan + next;
         let off = |nominal: f64| (pair - nominal).abs() / nominal;
         let (zero, one) = (self.speed.of(2.0 * self.scheme.zero), self.speed.of(2.0 * self.scheme.one));
+        // With the pulse behind it, it must lie nearer a bit's pair than the sync pair's sum `syncs`:
+        // a real sync pair misses a 0 bit's pair by 18%.
         if off(zero).min(off(one)) >= off(syncs) {
             return None;
         }
         let pred = syncs + orphan;
         let merge_off = (before - pred).abs() / pred;
+        // The pulse before must lie within [`ASK`] of `syncs` and `b` together.
         if merge_off > ASK {
             return None;
         }
+        // Past [`DECIDE`] the merge is only asked: the band-pass on a worn tape can move the crossing
+        // the merged pulse shares with `b` by 18% to 21% of the prediction. Without the two tests
+        // inside, only the end of a lock on noise is asked, answered by a checksum holding by chance.
         if merge_off > DECIDE {
             let bit = if 2.0 * orphan > self.speed.of(self.scheme.one_above) { one } else { zero };
             let (sum, merge, run) =
                 (before + orphan, syncs + bit, self.pilot_half + self.speed.of(self.scheme.sync1));
+            // The two pulses' sum must also lie nearer the sync pair and the whole bit than a pilot
+            // half and a first sync pulse, and the merged pulse must be longer than the pilot: a merge
+            // holds the sync pair and a whole half, 2,257 T at least.
             if before <= self.pilot_half || (sum - merge).abs() / merge >= (sum - run).abs() / run {
                 return None;
             }
             let start = self.orphan(orphan, b + 1);
-            return (self.rank(start) > self.rom_rank()).then_some(start);
+            // It prevails where its reading proves more, or where both readings check out, prove as
+            // much (`checks_out_as_rom`) and its bits pair nearer.
+            let in_step = || self.checks_out_as_rom(start) && self.fit(b + 1) < self.fit(b + 2);
+            return (self.rank(start) > self.rom_rank() || in_step()).then_some(start);
         }
         let start = self.orphan(orphan, b + 1);
+        // Within [`DECIDE`] the merge prevails where its reading proves more than the ROM's, or, tied,
+        // where its bits pair nearer the bits' own lengths ([`fit`]).
         let (merge, rom) = (self.rank(start), self.rom_rank());
         let decided = self.fit(b + 1) < self.fit(b + 2);
         (merge > rom || merge == rom && decided).then_some(start)

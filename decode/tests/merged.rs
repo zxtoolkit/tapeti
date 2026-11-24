@@ -12,6 +12,7 @@ use tapeti_core::types::Body;
 use tapeti_decode::entry::{decode_pulses, decode_pulses_as, Decoded, Finding};
 use tapeti_decode::framing::{ASK, DECIDE, WIDTH};
 use tapeti_decode::loaders::{Loader, Loaders};
+use tapeti_decode::proof::{self, Proof};
 use tapeti_decode::pulses::Pulse;
 
 const PILOT: f64 = 2168.0;
@@ -430,6 +431,50 @@ fn a_hidden_merge_past_decide_is_asked_and_the_block_answers() {
         (t[PILOT_PULSES] - (SYNC1 + SYNC2 + t[PILOT_PULSES + 1])) / (SYNC1 + SYNC2 + t[PILOT_PULSES + 1]);
     assert!(off > DECIDE && off < ASK, "{off}");
     assert_eq!(read(&t), header());
+    assert!(merged(&t));
+}
+
+/// The same merge in front of a header whose name holds colour codes, which proves no more than
+/// its checksum holding over a header's shape ([`Proof::Trivial`]), as a reading half a bit out
+/// does where its checksum holds; a tape copier's 0x00 behind the header gives that reading its
+/// last bits. Neither reading proves past chance, so the phase decides, as within [`DECIDE`]: the
+/// merge's bits pair at the bits' own lengths, the ROM's straddle two bits wherever they differ.
+/// The ROM's own loop, its first sync pulse the half the merge left, reads every pair from the
+/// second bit's second half on: bit `k` of its reading is bits `k + 1` and `k + 2` of the
+/// header, a 1 where either is.
+#[test]
+fn a_hidden_merge_past_decide_reads_a_header_of_colour_codes_in_step() {
+    let straddled = |h: &[u8]| -> Vec<u8> {
+        let bits: Vec<u8> =
+            h.iter().chain(&[0u8]).flat_map(|&b| (0..8).rev().map(move |k| b >> k & 1)).collect();
+        let r: Vec<u8> = (0..152).map(|k| bits[k + 1] | bits[k + 2]).collect();
+        r.chunks(8).map(|byte| byte.iter().fold(0, |b, &bit| b << 1 | bit)).collect()
+    };
+    let mut h = vec![0u8; 19];
+    h[2..12].copy_from_slice(&[0x10, 0x02, b'I', b'N', b'K', b'E', b'D', 0x10, 0x07, b' ']);
+    h[12] = 0x4C;
+    h[16] = 0x80;
+    let found = (0..=255u8).flat_map(|a| (0..=255u8).map(move |b| (a, b))).find(|&(a, b)| {
+        h[14] = a;
+        h[15] = b;
+        h[18] = h[..18].iter().fold(0, |x, y| x ^ y);
+        let r = straddled(&h);
+        r.iter().fold(0, |x, y| x ^ y) == 0 && !r[2..12].iter().all(|c| (0x20..=0x7F).contains(c))
+    });
+    assert!(found.is_some(), "no parameters keep the straddled checksum");
+    assert_eq!(proof::of(&h), Proof::Trivial);
+    assert_eq!(proof::of(&straddled(&h)), Proof::Trivial);
+    let mut t = vec![PILOT; PILOT_PULSES];
+    t.extend([2923.385, 1018.032]);
+    for k in 1..8 * (h.len() + 1) {
+        let one = h.get(k / 8).is_some_and(|byte| byte >> (7 - k % 8) & 1 == 1);
+        let half = if one { ONE } else { ZERO };
+        t.extend([half, half]);
+    }
+    t.push(3_500_000.0);
+    let off = (t[PILOT_PULSES] - (SYNC1 + SYNC2 + 1018.032)) / (SYNC1 + SYNC2 + 1018.032);
+    assert!(off > DECIDE && off < ASK, "{off}");
+    assert_eq!(read(&t), h, "{:?}", decode(&t).findings);
     assert!(merged(&t));
 }
 
