@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{encode_wav, playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::parser::parse_tzx;
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::entry::{decode_file, decode_pulses_as, tape_band, Channels, Decoded, Finding};
+use tapeti_decode::entry::{decode_file, decode_pulses_as, tape_band, Channels, Decoded, Finding, Loss};
 use tapeti_decode::framing::{measure, next_block, ROM};
 use tapeti_decode::loaders::{Loader as By, Loaders};
 use tapeti_decode::pulses::{from_tstates, of_blocks, Pulse};
@@ -424,6 +424,39 @@ fn a_trailing_pair_behind_a_measured_block_the_rom_reads_too_leaves_it_measured(
         let read = bytes_of(&got.blocks);
         assert!(read[0].starts_with(&data) && read[0].len() <= data.len() + 1, "{tail:?}: {:?}", got.blocks);
     }
+}
+
+/// A measured block whose bits a hole stops: two 1 bits and the half-wave behind them run into
+/// one pulse inside a run of 0xFF bytes, more than any pair with a lost lobe lasts. The block is
+/// read to the hole and no further, since nothing asks its length; its own bits run on behind it
+/// with no gap, the rest of the run of 1 bits and then 0x00 bytes, a tone and a payload in shape.
+/// They are the rest of the block, which did not read, kept as raw signal and said to be.
+#[test]
+fn the_bits_behind_a_hole_in_a_measured_block_are_said_to_be_a_block_that_did_not_read() {
+    let mut data = bytes(400, 5);
+    data.extend([0xFF; 8]);
+    data.extend([0x00; 8]);
+    data.extend(bytes(400, 6));
+    let mut v: Vec<u64> = vec![350_000];
+    v.extend(std::iter::repeat_n(2168, 3223));
+    v.extend([667, 735]);
+    for &byte in &data {
+        for k in (0..8).rev() {
+            let half = if byte >> k & 1 == 1 { 1129 } else { 564 };
+            v.extend([half, half]);
+        }
+    }
+    v.push(3_500_000);
+    let at = 1 + 3223 + 2 + 2 * 8 * 402;
+    let hole = v[at..at + 5].iter().sum();
+    v.splice(at..at + 5, [hole]);
+    let got = decode_on(&from_tstates(&v), Loaders::Recognised);
+    let read = bytes_of(&got.blocks);
+    assert!(read[0].len() >= 400 && data.starts_with(&read[0][..read[0].len() - 1]), "{:?}", got.findings);
+    assert_eq!(measured(&got).0.len(), 1, "{:?}", got.findings);
+    assert!(matches!(got.blocks[1].body, Body::Csw { .. }), "{:?}", got.blocks);
+    let lost = |f: &Finding| matches!(f, Finding::Lost { block: Some(1), what: Loss::Bits { .. }, .. });
+    assert!(got.findings.iter().any(lost), "{:?}", got.findings);
 }
 
 #[test]

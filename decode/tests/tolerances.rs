@@ -1827,12 +1827,13 @@ fn dragged_ones(back: f64, depth: f64) -> Judged {
 
 /// A run of 1 bits slowed by drag past 1.14 of the pilot's speed pairs as the next block's
 /// pilot does (`framing::pilot_run_at`), and the block ends there, short of its header's length,
-/// its rest kept as raw signal, where the ROM, which stops only at that length, loads it: drag
+/// its rest kept as raw signal and said to be, where the ROM, which stops only at that length, loads it: drag
 /// over the data block's last 0xFF bytes, from where they start or their middle, reads whole to
 /// 1.14 and loses the block from 1.2 (from 1.15 where it starts at the run).
 #[test]
 fn a_snag_over_a_run_of_one_bits_ends_the_block_where_the_rom_reads_on() {
-    let cut = (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Short, Said::RawSignal]), vec![1]);
+    let cut =
+        (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Short, Said::RawSignal, Said::Lost]), vec![1]);
     for back in [170.0, 120.0] {
         assert_eq!(dragged_ones(back, 1.14), WHOLE, "{back} ms");
         for depth in [1.2, 1.3, 1.5] {

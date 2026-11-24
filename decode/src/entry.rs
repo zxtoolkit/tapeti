@@ -1095,7 +1095,10 @@ impl Segment<'_> {
                 let lost =
                     Finding::Lost { block: Some(out.blocks.len()), pulses: r.len(), what: Loss::Train };
                 out.findings.push(lost);
-            } else if r.start >= keep && r.end + stage <= self.pulses.len() && !shaped {
+            } else if r.start >= keep && r.end + stage <= self.pulses.len() && (!shaped || r.start == 0) {
+                // With no gap behind the block in front, bits are a block that did not read whatever
+                // shape their runs give them (1 bits a tone, the 0s behind a payload): the rest of a
+                // block a hole stopped where nothing asked its length, as a measured block's.
                 let what = if self.bits(part) {
                     Some(Loss::Bits { rest: self.cut && r.start == 0 })
                 } else {
