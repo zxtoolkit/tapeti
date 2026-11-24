@@ -1159,9 +1159,9 @@ fn a_part_enters_the_merge_whole_and_is_never_cut() {
     // pause the raw signal played goes on its last block that plays one.
     let mut base = laid([a.clone(), vec![raw_signal(400, 0.0, 1000).0], b.clone()].concat(), 0.0);
     base.extents[2] = Extent { start: 200_000.0, signal_end: 990_000.0, end: 1_000_000.0 };
-    for k in 3..5 {
-        let start = 1_000_000.0 + (k - 3) as f64 * 100_000.0;
-        base.extents[k] = Extent { start, signal_end: start + 90_000.0, end: start + 100_000.0 };
+    for (k, extent) in base.extents[3..5].iter_mut().enumerate() {
+        let start = 1_000_000.0 + k as f64 * 100_000.0;
+        *extent = Extent { start, signal_end: start + 90_000.0, end: start + 100_000.0 };
     }
     base.findings.push(Finding::RawSignal { block: 2 });
     let got = combined(&base, &[(left, &donor)]);
@@ -1413,6 +1413,87 @@ fn a_sub_block_the_kept_reading_s_chain_lacks_enters_behind_it_inside_the_group(
         let want: Vec<_> = tape[26..=30].iter().map(|b| std::mem::discriminant(&b.body)).collect();
         assert_eq!(kinds, want, "dropout {dropout}: {:?}", &got.blocks[data - 3..=end]);
     }
+}
+
+fn sample(name: &str) -> Vec<Block> {
+    let bytes = std::fs::read(format!("../core/tests/samples/{name}.tzx")).unwrap();
+    tapeti_core::parser::parse_tzx(&bytes).unwrap().blocks
+}
+
+/// Whether each group of `blocks` closes before the next opens, and none is left open.
+fn groups_closed(blocks: &[Block]) -> Result<(), String> {
+    let mut open = false;
+    for (i, b) in blocks.iter().enumerate() {
+        match b.body {
+            Body::GroupStart { .. } if std::mem::replace(&mut open, true) => {
+                return Err(format!("a group opens inside a group, at block {i}"));
+            }
+            Body::GroupEnd if !std::mem::replace(&mut open, false) => {
+                return Err(format!("a group ends that never opened, at block {i}"));
+            }
+            _ => {}
+        }
+    }
+    if open {
+        return Err("a group is left open".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_block_of_another_reading_s_part_never_takes_the_start_of_a_part_the_kept_reading_holds() {
+    // The left track lags the right by about a part's length and loses its last block, so the right is
+    // kept. The left's Block 1 lies over the right's Block 2, its marker across Block 2's start, so the
+    // two are merged block of data by block of data, as one part both hold.
+    let tape = sample("Tapeti demo (ZetaLoad)");
+    let x = render(&tape);
+    let (marker, start) = (span(&tape, 6, render), span(&tape, 9, render).start);
+    let lag = start - (marker.start + marker.end) / 2;
+    let mut left: Vec<f32> = std::iter::repeat_n(0.0, lag).chain(x.iter().copied()).collect();
+    let last = span(&tape, 20, render);
+    left.truncate(lag + (last.start + last.end) / 2);
+    let wav = stereo_wav(&left, &x);
+    let got = decode(&wav, Channels::Best);
+    assert_eq!(got.findings[0], Finding::Channel { kept: Channel::Right }, "{:?}", got.findings);
+    assert_eq!(groups_closed(&got.blocks), Ok(()), "{:?}", got.blocks);
+    // Each part the right reads keeps its start where the right reads it.
+    let starts = |d: &Decoded| -> Vec<(String, f64)> {
+        (0..d.blocks.len())
+            .filter_map(|k| match &d.blocks[k].body {
+                Body::GroupStart { name } => Some((name.clone(), d.extents[k].start)),
+                _ => None,
+            })
+            .collect()
+    };
+    let right = starts(&decode(&wav, Channels::Only(Channel::Right)));
+    assert_eq!(right.len(), 2);
+    let got = starts(&got);
+    assert!(right.iter().all(|s| got.contains(s)), "{right:?} in {got:?}");
+}
+
+#[test]
+fn a_block_of_data_the_kept_reading_reads_short_comes_in_whole_in_front_of_its_group_s_end() {
+    // One tape on both tracks, the right head 11 samples behind, so the mix loses the data. The left
+    // loses the first program's data to noise, so the right is kept; the right loses 300 samples near
+    // the end of the last block of BleepLoad's first group, which it reads short, its group ending there.
+    let tape = sample("Tapeti demo (BleepLoad)");
+    let x = render(&tape);
+    let mut left = x.clone();
+    let mut right: Vec<f32> = std::iter::repeat_n(0.0, 11).chain(x.iter().copied()).collect();
+    let lost = span(&tape, 2, render);
+    trash(&mut left, lost.start + lost.len() / 2..lost.start + lost.len() / 2 + 4000, 1);
+    let short = span(&tape, 8, render);
+    let at = short.start + short.len() * 9 / 10 + 11;
+    right[at..at + 300].iter_mut().for_each(|v| *v *= 0.05);
+    let wav = stereo_wav(&left, &right);
+    let got = decode(&wav, Channels::Best);
+    assert_eq!(got.findings[0], Finding::Channel { kept: Channel::Right }, "{:?}", got.findings);
+    let Body::Turbo { data: whole, .. } = &tape[8].body else { panic!("block 8 is a turbo block") };
+    let k = got.blocks.iter().position(|b| matches!(&b.body, Body::Turbo { data, .. } if data == whole));
+    let k = k.unwrap_or_else(|| panic!("the block read whole: {:?}", got.findings));
+    assert!(got.findings.contains(&Finding::FromChannel { block: k, channel: Channel::Left }));
+    assert!(matches!(got.blocks[k + 1].body, Body::GroupEnd), "{:?}", got.blocks[k + 1]);
+    assert_eq!(groups_closed(&got.blocks), Ok(()), "{:?}", got.blocks);
 }
 
 #[test]

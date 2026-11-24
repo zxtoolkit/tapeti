@@ -529,13 +529,12 @@ fn part_rank(d: &Decoded, unit: &Range<usize>) -> Rank {
 /// block of data of a part `base` holds too, alone or with the framing in front of it (`within`),
 /// and says where the first of them now lies; `None` where they did not enter.
 ///
-/// In this order: what the unit brings, the run of `base` at its place ([`run_at`]), an overrun
-/// kept behind its own block, where each of the two sits on the ladder ([`Unit::rank`],
-/// [`base_rank`]) and how two readings of one block weigh against each other ([`weighed`]),
-/// whether it enters ([`enters`]), the run with an overrun behind it it replaces
-/// ([`with_overrun`]), the raw signal at either side that stays ([`raw_around`]), the blocks put
-/// in ([`read_otherwise`] at a tie, [`Unit::blocks_in`] otherwise), and then `base` around them
-/// and what is said ([`Unit::say`]).
+/// In this order: what the unit brings, the run of `base` at its place ([`run_at`]), a part's
+/// start and end kept, an overrun kept behind its own block, the two ranks ([`Unit::rank`],
+/// [`base_rank`]) as they weigh against each other ([`weighed`]), whether it enters ([`enters`]),
+/// the run with its overrun ([`with_overrun`]), the raw signal that stays at either side
+/// ([`raw_around`]), the blocks put in ([`read_otherwise`] at a tie, [`Unit::blocks_in`]
+/// otherwise), then `base` around them and what is said ([`Unit::say`]).
 fn merge_unit(
     base: &mut Decoded,
     source: Source,
@@ -554,6 +553,18 @@ fn merge_unit(
         return None;
     }
     let (before, run) = run_at(base, &span, within);
+    // A block of data of a part enters among the blocks of the part `base` holds: never over a
+    // group's start, which would leave that group's end with none open, and where it reaches past
+    // the group's end, that end stays, behind it.
+    let end = match within {
+        Within::Whole => None,
+        Within::Block | Within::Lacked => {
+            if run.clone().any(|k| matches!(base.blocks[k].body, Body::GroupStart { .. })) {
+                return None;
+            }
+            run.clone().find(|&k| matches!(base.blocks[k].body, Body::GroupEnd))
+        }
+    };
     // An overrun is said of the block in front, the donor's own reading of its tail, where `base`
     // read that block to its own end; it goes only behind that block taken from the donor.
     if donor.findings.contains(&Finding::Overrun { block: j })
@@ -572,11 +583,15 @@ fn merge_unit(
     let run = with_overrun(base, run, tie, &span);
     let (head, tail) = raw_around(base, &run, tie, &span, starts);
     let at = run.start + usize::from(head.is_some());
-    let with: Vec<(Block, Extent)> = if tie {
+    let mut with: Vec<(Block, Extent)> = if tie {
         vec![read_otherwise(base, &u, at, by_loader)]
     } else {
-        u.blocks_in(base, &run, tail.is_some())
+        u.blocks_in(base, &run, end, tail.is_some())
     };
+    if let Some(g) = end {
+        let e = with.last().map_or(span.signal_end, |(_, e)| e.signal_end);
+        with.push((base.blocks[g].clone(), Extent { start: e, signal_end: e, end: e }));
+    }
     let start = with[0].1.start;
     if let (false, Some(b)) = (tie, before) {
         end_pause_at(base, b, head.as_ref().map_or(start, |h| h.1.start));
@@ -666,8 +681,15 @@ impl<'a> Unit<'a> {
     }
 
     /// Its blocks as they enter in place of `run`, the last that plays a pause given the one the
-    /// segment leaves, as a block alone does; `tail` where raw signal stays behind it.
-    fn blocks_in(&self, base: &Decoded, run: &Range<usize>, tail: bool) -> Vec<(Block, Extent)> {
+    /// segment leaves, as a block alone does; `tail` where raw signal stays behind it. `end` is a
+    /// group's end in `run` that stays behind them ([`merge_unit`]), which leaves no pause.
+    fn blocks_in(
+        &self,
+        base: &Decoded,
+        run: &Range<usize>,
+        end: Option<usize>,
+        tail: bool,
+    ) -> Vec<(Block, Extent)> {
         let span = self.span;
         let mut with: Vec<(Block, Extent)> =
             self.blocks.clone().map(|k| (self.donor.blocks[k].clone(), self.donor.extents[k])).collect();
@@ -681,7 +703,7 @@ impl<'a> Unit<'a> {
             }
             extent.end = extent.signal_end;
         } else {
-            match run.clone().next_back().filter(|&k| !is_pause(&base.blocks[k])) {
+            match run.clone().rev().find(|&k| Some(k) != end).filter(|&k| !is_pause(&base.blocks[k])) {
                 Some(k) => {
                     let end = base.extents[k].end.max(span.signal_end);
                     if let Some(pause) = pause_mut(block) {
