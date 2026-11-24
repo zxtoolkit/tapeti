@@ -1082,7 +1082,7 @@ impl Loaders {
     /// What to call it where a person chooses it.
     pub fn title(self) -> &'static str {
         match self {
-            Loaders::Recognised => "Recognised from the tape",
+            Loaders::Recognised => "Loaders recognised on the tape",
             Loaders::Only(Loader::Rom) => "ROM loader only",
             Loaders::Only(loader) => loader.title(),
         }

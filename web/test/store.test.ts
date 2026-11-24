@@ -8,7 +8,7 @@ import {
 } from '../src/state/store';
 import { groupRanges, serializeTzx, fileHashes, renderWav, coreModule, recordingRequest, decodeLoaders } from '../src/tzx/core';
 import { decodeTape } from '../src/tzx/wire';
-import { MAX_RECORDING_BYTES } from '../src/state/recordings';
+import { MAX_RECORDING_BYTES, decodeProblems } from '../src/state/recordings';
 import type { Dialog } from '../src/state/store';
 import type { DecodeAnswer, DecodeJob } from '../src/tzx/decode-job';
 import { newTape, loadBytes } from '../src/state/files';
@@ -223,12 +223,18 @@ describe('store: undo and dirty tracking', () => {
     expect(decoded.warnings).toEqual(['I\t-\tlead-in: 0.2 s of silence before the first block, left out']);
     expect(tape(tapes[1]).blocks.map((b) => b.id)).toEqual([0x15]);
 
+    // A decode's problems name each block where it lands: inserted at the cursor, past the
+    // blocks in front of it; information is not a problem.
+    const warnings = ['P\t1\tThe checksum does not match the bytes.', 'I\t0\tKept as raw signal.', 'P\t-\tLost.'];
+    expect(decodeProblems(warnings, 0)).toEqual(['Block 1: The checksum does not match the bytes.', 'Lost.']);
+    expect(decodeProblems(warnings, 5)).toEqual(['Block 6: The checksum does not match the bytes.', 'Lost.']);
+
     // The ways of reading the dialog offers: the loaders the tape names first, then the ROM's
     // alone and each custom loader; a position in the list is the job's `loader`, and the ROM's
     // alone reads the same block.
     const loaders = decodeLoaders();
     expect(loaders.length).toBeGreaterThanOrEqual(3);
-    expect(loaders[0].title).toBe('Recognised from the tape');
+    expect(loaders[0].title).toBe('Loaders recognised on the tape');
     expect(loaders[1].title).toBe('ROM loader only');
     expect(loaders.map((l) => l.title)).toContain('Alkatraz loader');
     expect(loaders.map((l) => l.title)).toContain('SpeedLock');

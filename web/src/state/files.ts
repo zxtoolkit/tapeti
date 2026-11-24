@@ -111,11 +111,16 @@ export function importSnapshot(side: Side, name: string, bytes: Uint8Array, form
   setStatus(`Imported ${name}: ${parsed.blocks.length} blocks, loading at ${SNAPSHOT_SPEEDS[opts.speed]} bps`);
 }
 
-/** `file` is the bytes of the file the tape was read from; a snapshot's tape is no such file. */
-export function loadParsed(side: Side, name: string, parsed: ParsedTape, insertAtCursor: boolean, fromTzx: boolean, file: Uint8Array | null) {
+/**
+ * `file` is the bytes of the file the tape was read from; a snapshot's tape is no such file.
+ * Returns where on the tape the parsed blocks begin.
+ */
+export function loadParsed(side: Side, name: string, parsed: ParsedTape, insertAtCursor: boolean, fromTzx: boolean, file: Uint8Array | null): number {
+  let at = 0;
   if (insertAtCursor) {
     const t = tapes[side].value;
-    insertBlocks(side, t.cursor < 0 ? t.blocks.length : t.cursor, parsed.blocks);
+    at = t.cursor < 0 ? t.blocks.length : t.cursor;
+    insertBlocks(side, at, parsed.blocks);
   } else {
     tapes[side].value = {
       ...emptyTape(name), blocks: parsed.blocks, saved: parsed.blocks, cursor: parsed.blocks.length ? 0 : -1,
@@ -125,6 +130,7 @@ export function loadParsed(side: Side, name: string, parsed: ParsedTape, insertA
     };
   }
   active.value = side;
+  return at;
 }
 
 /** Save bytes through the platform: a download, named after the tape. */

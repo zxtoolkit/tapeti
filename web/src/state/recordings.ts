@@ -50,6 +50,18 @@ export interface RecordingChoice {
   loader: number;
 }
 
+/**
+ * The problems among a decode's findings, as lines a person reads. Findings travel as the tape's
+ * warnings, `class\tblock\ttext`; `at` is where on the tape the decode's first block landed, so
+ * each line names the block where it now is.
+ */
+export function decodeProblems(warnings: string[], at: number): string[] {
+  return warnings
+    .map((w) => w.split('\t'))
+    .filter(([cls]) => cls === 'P')
+    .map(([, block, text]) => (block === '-' ? text : `Block ${blockNo(at + Number(block))}: ${text}`));
+}
+
 /** The recording dialog's Import: the work goes to a Worker, and the tape lands when it is done. */
 export function importRecording(side: Side, name: string, request: Uint8Array, choice: RecordingChoice, insertAtCursor: boolean) {
   decoding.value?.cancel();
@@ -92,13 +104,9 @@ export function importRecording(side: Side, name: string, request: Uint8Array, c
       showMessage('Cannot import recording', (err as Error).message);
       return;
     }
-    // Findings travel as the tape's warnings: class, block, text.
-    const findings = parsed.warnings.map((w) => w.split('\t'));
-    const problems = findings
-      .filter(([cls]) => cls === 'P')
-      .map(([, block, text]) => (block === '-' ? text : `Block ${blockNo(Number(block))}: ${text}`));
-    const raw = findings.filter(([, , text]) => text === 'Kept as raw signal.').length;
-    loadParsed(side, name, { ...parsed, warnings: [] }, insertAtCursor, false, null);
+    const raw = parsed.warnings.filter((w) => w.split('\t')[2] === 'Kept as raw signal.').length;
+    const at = loadParsed(side, name, { ...parsed, warnings: [] }, insertAtCursor, false, null);
+    const problems = decodeProblems(parsed.warnings, at);
     if (problems.length) showMessage(`Decoded ${name}`, problems);
     const n = parsed.blocks.length;
     setStatus(choice.decode

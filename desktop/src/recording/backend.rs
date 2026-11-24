@@ -189,7 +189,22 @@ fn from_decoded(path: &Path, d: Decoded, asked: Option<Loaders>) -> Decode {
             _ => None,
         })
         .collect();
-    let checksums_valid = standard.iter().filter(|data| data.iter().fold(0, |x, &b| x ^ b) == 0).count();
+    // A turbo loader's block is checked as its loader checks it, and says so in its `ReadBy`.
+    let loader_check = |i: usize| {
+        d.findings.iter().find_map(|f| match f {
+            Found::ReadBy { block, checked, .. } if *block == i => *checked,
+            _ => None,
+        })
+    };
+    let checks = d
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match &b.body {
+            Body::Standard { data, .. } => Some(data.iter().fold(0, |x, &b| x ^ b) == 0),
+            _ => loader_check(i),
+        })
+        .collect();
     let measured = match asked {
         Some(asked) => vec![
             ("Signal".to_string(), vec![format!("{} samples a second", d.rate_hz)]),
@@ -205,7 +220,7 @@ fn from_decoded(path: &Path, d: Decoded, asked: Option<Loaders>) -> Decode {
         notes: Vec::new(),
         measured,
         edges,
-        checksums_valid,
+        checks,
         floor_only: !d
             .blocks
             .iter()
@@ -267,7 +282,7 @@ mod tests {
         let blocks = vec![Block::new(Body::Standard { pause: 1000, data: with_checksum(&[1, 2, 3]) })];
         let d = decode_pulses("signal", &lengths(&blocks), TSTATES_PER_SEC, DecodeChoice::default()).unwrap();
         assert_eq!(d.blocks, blocks);
-        assert_eq!(d.checksums_valid, 1);
+        assert_eq!(d.checks, [Some(true)]);
         assert!(!d.floor_only && d.findings.is_empty() && d.edges.is_empty());
         assert_eq!(d.extents.len(), 1);
     }
@@ -281,6 +296,25 @@ mod tests {
         let d = decode_pulses("signal", &lengths(&blocks), TSTATES_PER_SEC, choice).unwrap();
         assert!(d.blocks.iter().any(|b| matches!(b.body, Body::Turbo { .. })), "{:?}", d.blocks);
         assert!(!d.floor_only);
+    }
+
+    /// A turbo loader's block is checked as its loader checks it: Paul Owens' by the ROM's
+    /// checksum its blocks end in, Alkatraz's not at all.
+    #[test]
+    fn a_turbo_block_is_checked_as_its_loader_checks_it() {
+        use tapeti_decode::loaders::Loader;
+        for (loader, name, data, check) in [
+            (Loader::PaulOwens, "paul-owens", with_checksum(&[1, 2, 3]), Some(true)),
+            (Loader::PaulOwens, "paul-owens", vec![0xFF, 1, 2, 3, 9], Some(false)),
+            (Loader::Alkatraz, "alkatraz", with_checksum(&[1, 2, 3]), None),
+        ] {
+            let blocks = vec![Block::new(loader.block(data, 3000, 8))];
+            let choice = DecodeChoice { loader: Some(name), ..DecodeChoice::default() };
+            let d = decode_pulses("signal", &lengths(&blocks), TSTATES_PER_SEC, choice).unwrap();
+            let at =
+                d.blocks.iter().position(|b| matches!(b.body, Body::Turbo { .. })).expect("a turbo block");
+            assert_eq!(d.checks[at], check, "{name}: {:?}", d.findings);
+        }
     }
 
     #[test]
@@ -368,7 +402,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Recognised from the tape",
+                "Loaders recognised on the tape",
                 "ROM loader: 1 block",
                 "Alkatraz loader: 2 blocks",
                 "Measured timings: 1 block"
@@ -396,6 +430,6 @@ mod tests {
         .unwrap();
         let standard = d.blocks.iter().filter(|b| matches!(b.body, Body::Standard { .. })).count();
         let rows = read_by(&d, Loaders::Recognised, standard);
-        assert_eq!(rows, ["Recognised from the tape", "ROM loader: 2 blocks", "SpeedLock: 4 blocks"]);
+        assert_eq!(rows, ["Loaders recognised on the tape", "ROM loader: 2 blocks", "SpeedLock: 4 blocks"]);
     }
 }

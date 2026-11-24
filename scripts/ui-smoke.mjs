@@ -302,7 +302,7 @@ await rec.evaluate(() => {
 await rec.waitForSelector('.modal.recording', { timeout: 5000 });
 const recText = await rec.$eval('.modal.recording', (e) => e.textContent);
 expect(recText.includes('Blocks, decoded'), 'a dropped recording asks how to take it in');
-expect(recText.includes('Recognised from the tape'), 'and which loader to read it with');
+expect(recText.includes('Loaders recognised on the tape'), 'and which loader to read it with');
 await rec.screenshot({ path: `${OUT}/20-recording-dialog.png` });
 await rec.click('.modal.recording button.primary');
 await rec.waitForFunction(() => document.querySelectorAll('.pane:last-child .blocklist .row').length > 0 || document.querySelector('.modal'), { timeout: 10000 });

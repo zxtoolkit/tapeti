@@ -55,8 +55,9 @@ pub struct Decode {
     pub measured: Vec<(String, Vec<String>)>,
     /// The spans of raw signal at the edges of the decode.
     pub edges: Vec<EdgeSpan>,
-    /// How many data blocks' checksums hold.
-    pub checksums_valid: usize,
+    /// Whether each block's check holds, as `blocks` are ordered: a standard block's checksum, a
+    /// turbo loader's block's as its loader checks it; `None` where nothing checks the block.
+    pub checks: Vec<Option<bool>>,
     /// Whether nothing better than raw signal came back: the same signal again in
     /// other blocks, and not worth an edit.
     pub floor_only: bool,
@@ -302,12 +303,10 @@ pub fn loader_about(reading: Reading) -> String {
 /// A way of reading: the decoder's default, or a loader by name.
 pub type Reading = Option<&'static str>;
 
-/// What to call a reading where a person reads it.
+/// What to call a reading inside a sentence: the default in lower case, a loader by its title.
 fn reading_title(reading: Reading) -> &'static str {
-    match backend::loaders().into_iter().find(|l| l.name == reading) {
-        Some(l) => l.title,
-        None => reading.unwrap_or("an unknown loader"),
-    }
+    let Some(name) = reading else { return "the loaders recognised on the tape" };
+    backend::loaders().into_iter().find(|l| l.name == reading).map_or(name, |l| l.title)
 }
 
 // ---- decoding a block's own signal ---------------------------------------------------
@@ -500,7 +499,7 @@ pub fn decode_run_body(
         if ui.button("Decode").clicked() {
             match decode_run(store, s.side, run, s.loader) {
                 Ok((count, read_as)) => store.set_status(format!(
-                    "Decoded {n} block{} into {count}, read as {}",
+                    "Decoded {n} block{} into {count}, read with {}",
                     if n == 1 { "" } else { "s" },
                     reading_title(read_as),
                 )),
@@ -641,13 +640,14 @@ fn finish_segment(store: &mut Store, job: &Job, d: Decode, first: Uid, last: Uid
     dropped.sort_unstable();
     dropped.dedup();
     let cut = overreach(&d);
-    let (valid, path) = (d.checksums_valid, d.path);
+    let (mut checks, path) = (d.checks, d.path);
     let mut decoded = d.blocks;
     // Highest first, so the rows still to go keep their numbers.
     for row in dropped.into_iter().rev() {
         decoded.remove(row);
+        checks.remove(row);
     }
-    let data = decoded.iter().filter(|b| b.body.is_data_block()).count();
+    let checked = checks_said(&decoded, &checks);
     let (was, now) = (run.len(), decoded.len());
     if !store.splice_decoded(job.side, run, decoded) {
         return false; // locked, and `commit` has said so
@@ -656,7 +656,7 @@ fn finish_segment(store: &mut Store, job: &Job, d: Decode, first: Uid, last: Uid
         own.absorb_from(&path, found);
     }
     store.set_status(format!(
-        "Decoded {} again as {}: {was} block{} became {now}, {valid} of {data} data blocks check out{}",
+        "Decoded {} again with {}: {was} block{} became {now}, {checked}{}",
         job.name,
         reading_title(job.choice.loader),
         if was == 1 { "" } else { "s" },
@@ -669,6 +669,21 @@ fn finish_segment(store: &mut Store, job: &Job, d: Decode, first: Uid, last: Uid
         },
     ));
     true
+}
+
+/// How many of the data blocks `blocks` check out, of those a check is made on (`checks`, one per
+/// block), and how many no check is made on: "3 of 4 data blocks check out, 1 unchecked".
+fn checks_said(blocks: &[Block], checks: &[Option<bool>]) -> String {
+    let data = blocks.iter().filter(|b| b.body.is_data_block()).count();
+    let valid = checks.iter().filter(|c| **c == Some(true)).count();
+    let checked = checks.iter().filter(|c| c.is_some()).count();
+    let unchecked = data.saturating_sub(checked);
+    match (checked, unchecked) {
+        (0, 0) => "no data blocks".to_string(),
+        (0, n) => format!("{n} data block{}, unchecked", if n == 1 { "" } else { "s" }),
+        (c, 0) => format!("{valid} of {c} data blocks check out"),
+        (c, n) => format!("{valid} of {c} data blocks check out, {n} unchecked"),
+    }
 }
 
 /// More pulses than this at an edge of a window are signal the window cut, not the
@@ -1634,6 +1649,25 @@ pub(super) mod tests {
         assert!(store.tape(0).blocks.iter().any(|b| matches!(b.body, Body::Turbo { .. })));
     }
 
+    /// A segment's status counts a turbo loader's block by its loader's check, and a block no check
+    /// is made on apart from those that pass or fail one.
+    #[test]
+    fn a_segment_s_status_counts_each_block_by_its_own_check() {
+        let turbo = Block::new(tapeti_decode::loaders::Loader::Alkatraz.block(vec![1, 2, 3], 3000, 8));
+        let standard = Block::new(Body::Standard { pause: 1000, data: vec![0xFF, 1, 0xFE] });
+        let blocks = [standard.clone(), turbo.clone(), turbo.clone()];
+        assert_eq!(
+            checks_said(&blocks, &[Some(true), Some(true), None]),
+            "2 of 2 data blocks check out, 1 unchecked"
+        );
+        assert_eq!(
+            checks_said(&blocks, &[Some(true), Some(false), Some(true)]),
+            "2 of 3 data blocks check out"
+        );
+        assert_eq!(checks_said(&blocks[1..], &[None, None]), "2 data blocks, unchecked");
+        assert_eq!(checks_said(&[], &[]), "no data blocks");
+    }
+
     #[test]
     fn the_decode_signal_dialog_draws() {
         let (ctx, mut app) = app();
@@ -2017,5 +2051,9 @@ pub(super) mod tests {
         assert_eq!(app.store.tape(0).blocks.len(), 4);
         let status = app.store.status().to_string();
         assert!(status.contains("also read 1 neighbouring block"), "{status}");
+        assert!(
+            status.contains("1 of 1 data blocks check out"),
+            "the neighbour left out is not counted: {status}"
+        );
     }
 }
