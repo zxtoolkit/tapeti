@@ -2193,7 +2193,11 @@ fn written(
                     findings.push(Finding::BadChecksum { block });
                 }
                 if !chunk.asymmetric.is_empty() {
-                    findings.push(Finding::Asymmetric { block, bits: chunk.asymmetric.len() });
+                    findings.push(Finding::Asymmetric {
+                        block,
+                        bits: chunk.asymmetric.len(),
+                        disputed: false,
+                    });
                 }
                 if !chunk.near.is_empty() {
                     findings.push(Finding::NearThreshold { block, bits: chunk.near });

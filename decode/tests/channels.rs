@@ -13,6 +13,7 @@ use tapeti_core::types::{Block, Body};
 use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
 use tapeti_decode::loaders::{Loader, Loaders};
+use tapeti_decode::proof::Proof;
 use tapeti_decode::readers::Channel;
 use tapeti_decode::waveform::edges::Baseline;
 use tapeti_decode::waveform::filter::Filter;
@@ -438,7 +439,7 @@ fn at_one_rank_a_block_read_through_fewer_asymmetric_halves_outranks_the_other()
     let through = |blocks: &[Block], bits: usize, more: Option<Finding>| {
         let mut d = laid(blocks.to_vec(), 0.0);
         if bits > 0 {
-            d.findings.push(Finding::Asymmetric { block: 1, bits });
+            d.findings.push(Finding::Asymmetric { block: 1, bits, disputed: false });
         }
         d.findings.extend(more);
         d
@@ -468,7 +469,7 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
             d.findings.push(Finding::NearThreshold { block: 1, bits: near.to_vec() });
         }
         if asymmetric > 0 {
-            d.findings.push(Finding::Asymmetric { block: 1, bits: asymmetric });
+            d.findings.push(Finding::Asymmetric { block: 1, bits: asymmetric, disputed: false });
         }
         d
     };
@@ -478,13 +479,13 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
     assert_eq!(
         got.findings,
         [
-            Finding::Asymmetric { block: 1, bits: 1 },
+            Finding::Asymmetric { block: 1, bits: 1, disputed: false },
             Finding::FromChannel { block: 1, channel: Channel::Left }
         ]
     );
     let got = combined(&read(&a, &[], 1), &[(left, &read(&wrong, &[first, second], 0))]);
     assert_eq!(datas(&got.blocks), datas(&a));
-    assert_eq!(got.findings, [Finding::Asymmetric { block: 1, bits: 1 }]);
+    assert_eq!(got.findings, [Finding::Asymmetric { block: 1, bits: 1, disputed: false }]);
     // Bits either read near the threshold elsewhere in the block say nothing of the two in
     // dispute; the block that enters brings its own.
     let got = combined(&read(&wrong, &[7, first, second], 0), &[(left, &read(&a, &[7, 99, 500], 1))]);
@@ -512,6 +513,51 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
     let other = read(&wrong, &near, 0);
     let got = combined(&read(&a, &[], 0), &[(left, &other), (Source::Channel(Channel::Right), &other)]);
     assert_eq!(datas(&got.blocks), datas(&a));
+}
+
+#[test]
+fn another_channels_raw_signal_does_not_take_the_place_of_a_block_in_dispute() {
+    // A block read whole, its checksum holding, and said in dispute with a lost lobe at the read
+    // (`Asymmetric`). It proves no more than `Trivial`, signal that proves nothing; raw signal another
+    // channel kept of the same stretch enters only over silence, so it stays, wherever that raw signal
+    // starts: inside the pause in front as the kept reading has it, or behind the block's start.
+    let tape =
+        [program("A", &(0..64u8).collect::<Vec<u8>>()), program("B", &(100..140u8).collect::<Vec<u8>>())]
+            .concat();
+    let kept = laid(tape.clone(), 0.0);
+    let right = Source::Channel(Channel::Right);
+    // The other channel's reading, the first program's data block kept as raw signal starting
+    // `early` samples before the kept reading starts the block.
+    let raw = |early: f64| {
+        let mut d = laid(tape.clone(), 0.0);
+        d.blocks[1] = Block::new(Body::Csw {
+            pause: 227,
+            sample_rate: 44100,
+            compression: 1,
+            pulse_count: 3,
+            data: vec![1, 2, 3],
+        });
+        d.extents[0].end = 100_000.0 - early;
+        d.extents[1] = Extent { start: 100_000.0 - early, signal_end: 190_000.0 - early, end: 200_000.0 };
+        d.findings.push(Finding::RawSignal { block: 1 });
+        d
+    };
+    // The same block with no dispute proves itself, and the raw signal stays out wherever it starts.
+    for early in [10.0, -10.0] {
+        let got = combined(&kept, &[(right, &raw(early))]);
+        assert_eq!((&got.blocks, &got.findings), (&kept.blocks, &kept.findings), "{early}");
+    }
+    for said in [Finding::Asymmetric { block: 1, bits: 1, disputed: true }] {
+        let mut disputed = kept.clone();
+        disputed.findings.push(said.clone());
+        assert_eq!(disputed.proof_of(1, Proof::Answer), Proof::Trivial);
+        for early in [10.0, -10.0] {
+            let got = combined(&disputed, &[(right, &raw(early))]);
+            assert_eq!(got.blocks, kept.blocks, "{said:?}, {early}: {:?}", got.findings);
+            assert_eq!(got.findings, std::slice::from_ref(&said), "{early}");
+            assert!(said.is_problem());
+        }
+    }
 }
 
 /// A turbo block at about twice the ROM's speed: signal shaped like a block that the ROM's
@@ -871,7 +917,7 @@ fn a_header_read_with_its_stray_zero_takes_the_place_of_one_whose_zero_ran_on() 
     );
     zero.extents.insert(1, Extent { start: 89_100.0, signal_end: 89_400.0, end: 100_000.0 });
     zero.findings = vec![
-        Finding::Asymmetric { block: 0, bits: 1 },
+        Finding::Asymmetric { block: 0, bits: 1, disputed: false },
         Finding::RawSignal { block: 1 },
         Finding::Overrun { block: 1 },
     ];
@@ -894,7 +940,7 @@ fn a_header_read_with_its_stray_zero_takes_the_place_of_one_whose_zero_ran_on() 
     assert!(got.findings.contains(&Finding::StrayZero { block: 0 }), "{:?}", got.findings);
     // With no overrun to take, the same bytes stay the kept reading's.
     let mut plain = laid(a.clone(), 0.0);
-    plain.findings = vec![Finding::Asymmetric { block: 0, bits: 1 }];
+    plain.findings = vec![Finding::Asymmetric { block: 0, bits: 1, disputed: false }];
     let got = combined(&plain, &[(Source::Baseline(Baseline::Tracked), &tracked)]);
     assert_eq!(got.findings, plain.findings);
 }
@@ -1575,7 +1621,11 @@ fn two_bits_one_channel_reads_across_the_threshold_are_read_from_the_channel_cle
     assert!(!alone.findings.iter().any(|f| matches!(f, Finding::Asymmetric { .. })), "{:?}", alone.findings);
     let alone = decode(&wav, Channels::Only(Channel::Right));
     assert_eq!(datas(&alone.blocks), datas(&tape), "{:?}", alone.findings);
-    assert!(alone.findings.contains(&Finding::Asymmetric { block: 1, bits: 1 }), "{:?}", alone.findings);
+    assert!(
+        alone.findings.contains(&Finding::Asymmetric { block: 1, bits: 1, disputed: false }),
+        "{:?}",
+        alone.findings
+    );
     assert!(
         !alone.findings.iter().any(|f| matches!(f, Finding::NearThreshold { .. })),
         "{:?}",

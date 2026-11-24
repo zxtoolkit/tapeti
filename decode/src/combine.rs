@@ -789,14 +789,19 @@ fn taken(base: &Decoded, b: usize, source: Source) -> bool {
 
 /// Where `base`'s run `run` at a unit's place `span` sits on the `Rank` ladder: its best block
 /// that ranks, or silence where it holds nothing but pauses, or the pause of `before` playing into
-/// the span, and no raw signal; `Rank::Unproven` otherwise.
+/// the span, and no raw signal nor block in dispute; `Rank::Unproven` otherwise.
+///
+/// A block in dispute ([`Decoded::disputed`]) was read whole, its checksum holding, and proves no
+/// more than [`Proof::Trivial`]: signal that proves nothing, never silence, so raw signal does not
+/// enter over it.
 fn base_rank(base: &Decoded, before: Option<usize>, run: &Range<usize>, span: &Extent) -> Rank {
     run.clone().filter_map(|i| rank_at(base, i)).max().unwrap_or_else(|| {
         let pause_into = before.is_some_and(|b| {
             pause_of(&base.blocks[b]).is_some_and(|p| p > 0) && base.extents[b].end > span.start
         });
         let pieces = &base.blocks[run.clone()];
-        let signal = pieces.iter().any(|b| matches!(b.body, Body::Csw { .. } | Body::Direct { .. }));
+        let signal = pieces.iter().any(|b| matches!(b.body, Body::Csw { .. } | Body::Direct { .. }))
+            || run.clone().any(|i| base.disputed(i));
         if !signal && (pause_into || pieces.iter().any(is_pause)) {
             Rank::Silence
         } else {
@@ -1094,7 +1099,7 @@ fn asymmetric_of(d: &Decoded, i: usize) -> std::cmp::Reverse<usize> {
         .findings
         .iter()
         .find_map(|f| match f {
-            Finding::Asymmetric { block, bits } if *block == i => Some(*bits),
+            Finding::Asymmetric { block, bits, .. } if *block == i => Some(*bits),
             _ => None,
         })
         .unwrap_or(0);

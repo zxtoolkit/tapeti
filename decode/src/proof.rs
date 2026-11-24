@@ -128,6 +128,17 @@ pub fn filled_out(proof: Proof) -> Proof {
     proof.min(Proof::Trivial)
 }
 
+/// What `proof` comes to for a block whose checksum holds over two readings of its bits with
+/// other bytes ([`crate::entry::Finding::Asymmetric`]'s `disputed`): at most [`Proof::Trivial`].
+///
+/// A pair read as one bit by its sum, where the signal may have lost a lobe and the pair hold two,
+/// puts every bit behind it a place out if it did, and the checksum passes that one time in 256;
+/// read as the two bits, it is a place out the other way if it did not. Where both readings hold
+/// the checksum, one of them did so by chance, and the checksum does not say which.
+pub fn disputed(proof: Proof) -> Proof {
+    proof.min(Proof::Trivial)
+}
+
 /// What bytes a turbo loader's own check holds over prove, the check being the loader's and not
 /// the ROM's.
 ///

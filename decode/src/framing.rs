@@ -339,6 +339,10 @@ pub struct RawBlock {
     /// How many of its pairs held a lost lobe and were read as the two bits each holds
     /// (`Bits::lobe`).
     pub lost_lobes: usize,
+    /// Whether, read by its pairs' sums, its checksum holds, and read with a pair that holds a lost
+    /// lobe as its two bits it is other bytes whose checksum holds too (`lobe::read`). Such a
+    /// pair is one of `asymmetric`.
+    pub disputed: bool,
 }
 
 /// What stopped a lock.
@@ -534,7 +538,7 @@ fn block_from(
     let mut read = lobe::read(scheme, by);
     let lost_lobes = read.lost_lobes();
     let used_bits = read.last_byte(scheme);
-    let Read { bytes, end, short, gate, stray_zero, asymmetric, mut near, pace, .. } = read;
+    let Read { bytes, end, short, gate, stray_zero, asymmetric, mut near, pace, disputed, .. } = read;
     if bytes.is_empty() {
         return None;
     }
@@ -562,6 +566,7 @@ fn block_from(
         asymmetric: asymmetric.len(),
         near,
         lost_lobes,
+        disputed,
     })
 }
 
@@ -1024,6 +1029,9 @@ pub(crate) struct Read {
     /// and how many such pairs the read met.
     split: bool,
     lobes: usize,
+    /// Whether read with each pair that holds a lost lobe as its two bits, the block is other
+    /// bytes whose checksum holds too ([`lobe::read`]).
+    pub(crate) disputed: bool,
 }
 
 impl Read {
@@ -1263,5 +1271,6 @@ fn read_gated(
         pace: (bits.window, bits.taken, bits.read),
         split: bits.lobes.split,
         lobes: bits.lobes.met,
+        disputed: false,
     }
 }

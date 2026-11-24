@@ -398,7 +398,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
                     findings.push(Finding::BadChecksum { block });
                 }
                 if b.asymmetric > 0 {
-                    findings.push(Finding::Asymmetric { block, bits: b.asymmetric });
+                    findings.push(Finding::Asymmetric { block, bits: b.asymmetric, disputed: false });
                 }
                 if !b.near.is_empty() {
                     findings.push(Finding::NearThreshold { block, bits: b.near });

@@ -111,8 +111,11 @@ pub enum Finding {
     /// ([`crate::framing::Scheme::merged_pair_least`]): where the signal lost a lobe and three
     /// half-waves merged into one, or where one kind of edge runs late; read by their sum, as the
     /// ROM reads them. A reading of the block through fewer ranks above it
-    /// ([`crate::combine::merge`]).
-    Asymmetric { block: usize, bits: usize },
+    /// ([`crate::combine::merge`]). `disputed` where one such pair holds a lost lobe
+    /// (`Bits::lobe` in [`crate::framing`]) and the block read with it as its two bits is other
+    /// bytes whose checksum holds too: one of the two readings holds it by chance, and the block
+    /// proves nothing ([`proof::disputed`](crate::proof::disputed)).
+    Asymmetric { block: usize, bits: usize, disputed: bool },
     /// `bits` of the block, counted from its first byte's top bit, were read from a pair within
     /// the noise's reach of the threshold between a 0 and a 1 (`Bits::one` in
     /// [`crate::framing`]), where no bit a saver writes lies: read as the pair falls, each as
@@ -204,6 +207,7 @@ impl Finding {
             | Finding::Short { .. }
             | Finding::PartialFinalByte { .. }
             | Finding::Lost { .. } => true,
+            Finding::Asymmetric { disputed, .. } => *disputed,
             Finding::NoBlock { pilot, .. } => *pilot != PilotHeard::None,
             Finding::RawSignal { .. }
             | Finding::Collapsed { .. }
@@ -216,7 +220,6 @@ impl Finding {
             | Finding::Overrun { .. }
             | Finding::StrayZero { .. }
             | Finding::MergedSync { .. }
-            | Finding::Asymmetric { .. }
             | Finding::NearThreshold { .. }
             | Finding::LostLobe { .. }
             | Finding::BandPass { .. }
@@ -343,9 +346,14 @@ impl Finding {
             Finding::Overrun { .. } => {
                 "The block in front reads on past the length it was asked for; the bits behind it are kept as raw signal.".into()
             }
-            Finding::Asymmetric { bits, .. } => format!(
-                "{bits} of its bits {} read from two half-waves no saver writes as a bit, which differ too far or sum to more than any bit: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.",
-                if bits == 1 { "is" } else { "are" }
+            Finding::Asymmetric { bits, disputed, .. } => format!(
+                "{bits} of its bits {} read from two half-waves no saver writes as a bit, which differ too far or sum to more than any bit: the signal lost a lobe there, or one kind of edge runs late. Read as a Spectrum reads them.{}",
+                if bits == 1 { "is" } else { "are" },
+                if disputed {
+                    " Read with the lost lobe as the two bits it holds, the block is other bytes whose checksum holds too: the checksum cannot say which is the tape's."
+                } else {
+                    ""
+                }
             ),
             Finding::NearThreshold { ref bits, .. } => format!(
                 "{} of its bits {} read from a pair of half-waves close to the length that parts a 0 from a 1, where no saved bit lies: each is read as it falls, and may be the other bit.",

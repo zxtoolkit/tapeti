@@ -50,14 +50,25 @@ pub(super) struct Lobes {
 /// as readily ([`Proof::Checksum`]). A checksum alone holds one time in 256 over a misread, and a
 /// block that noise broke holds such pairs of every shape. A scheme with no checksum has only the
 /// first to ask.
+///
+/// Where the block as the loop reads it stands and met such a pair, it is read once with each as
+/// its two bits as well, and nothing more is tried: a pair that holds a lost lobe and a bit whose
+/// one kind of edge comes late last alike, so where that reading is whole and its checksum holds
+/// too over other bytes, one of the two holds it by chance and nothing in the pairs says which.
+/// The block stays as the loop reads it, as a Spectrum loads it, said to be in dispute
+/// ([`Read::disputed`]).
 pub(super) fn read(scheme: &Scheme, by: impl Fn(Long) -> Read) -> Read {
     let explained = |r: &Read| r.lobes > 0 && r.asymmetric.is_empty();
     if scheme.checksum {
+        let proven = |r: &Read| !r.short && proof::of(&r.bytes) >= Proof::Checksum;
         let read = by(Long::Bit);
-        if read.lobes == 0 || !read.short && complete(&read.bytes) {
+        if read.lobes == 0 {
             read
+        } else if !read.short && complete(&read.bytes) {
+            let split = by(Long::Lobe);
+            let disputed = proven(&split) && split.bytes != read.bytes;
+            Read { disputed, ..read }
         } else {
-            let proven = |r: &Read| !r.short && proof::of(&r.bytes) >= Proof::Checksum;
             Some(by(Long::Lobe)).filter(|r| explained(r) && proven(r)).unwrap_or(read)
         }
     } else {

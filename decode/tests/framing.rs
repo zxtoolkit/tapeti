@@ -1483,7 +1483,7 @@ fn a_bit_whose_halves_part_as_a_lost_lobes_is_read_by_its_sum_where_the_checksum
     let (pair, lens, at) = program_bits();
     let asymmetric = |got: &Decoded| {
         got.findings.iter().find_map(|f| match f {
-            Finding::Asymmetric { block: 1, bits } => Some(*bits),
+            Finding::Asymmetric { block: 1, bits, .. } => Some(*bits),
             _ => None,
         })
     };
@@ -1506,7 +1506,7 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_told_by_its
     let (pair, lens, at) = program_bits();
     let asymmetric = |got: &Decoded| {
         got.findings.iter().find_map(|f| match f {
-            Finding::Asymmetric { block: 1, bits } => Some(*bits),
+            Finding::Asymmetric { block: 1, bits, .. } => Some(*bits),
             _ => None,
         })
     };
@@ -1535,6 +1535,34 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_told_by_its
     let got = decode(&pulses(&whole));
     assert_eq!(datas(&got.blocks), datas(&pair));
     assert_eq!(asymmetric(&got), None, "{:?}", got.findings);
+}
+
+#[test]
+fn a_lost_lobe_whose_reading_by_sums_checks_out_by_chance_is_said_in_dispute() {
+    // A lobe lost between two 0 bits leaves a pair as long as a 1 bit, which read by its sum is one bit
+    // and every bit behind it a place early; the checksum passes that one time in 256, at bits 343 and
+    // 421 of this block. Read with the pair as its two bits the block is the tape's, its checksum holding.
+    let (pair, lens, at) = program_bits();
+    for k in [343, 421] {
+        assert!(!bit_of(&pair[1], k) && !bit_of(&pair[1], k + 1));
+        // As the saver's halves, and with the lone half drawn out past any bit's sum as a tracked
+        // baseline leaves it.
+        for drawn in [0, 665] {
+            let mut lost = without_lobe(&lens, at + 2 * k + 1);
+            lost[at + 2 * k + 1] += drawn;
+            let got = decode(&pulses(&lost));
+            let disputed = Finding::Asymmetric { block: 1, bits: 1, disputed: true };
+            assert!(got.findings.contains(&disputed), "{k}, {drawn}: {:?}", got.findings);
+            assert!(disputed.is_problem());
+            assert_eq!(datas(&got.blocks)[0], datas(&pair)[0]);
+            assert_ne!(datas(&got.blocks)[1], datas(&pair)[1], "{k}, {drawn}");
+        }
+    }
+    // Where the reading by sums fails, the lost lobe is read as its two bits and nothing is in
+    // dispute.
+    let got = decode(&pulses(&without_lobe(&lens, at + 2 * 100 + 1)));
+    assert_eq!(got.blocks, pair, "{:?}", got.findings);
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
 }
 
 // A block's pilot found from the lock back no further than the block in front: a block no loader

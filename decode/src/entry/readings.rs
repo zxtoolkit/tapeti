@@ -338,7 +338,7 @@ fn how_read(b: &RawBlock) -> Vec<Finding> {
         findings.push(Finding::ShortLeader { block: 0, checksum: false });
     }
     if b.asymmetric > 0 {
-        findings.push(Finding::Asymmetric { block: 0, bits: b.asymmetric });
+        findings.push(Finding::Asymmetric { block: 0, bits: b.asymmetric, disputed: b.disputed });
     }
     if !b.near.is_empty() {
         findings.push(Finding::NearThreshold { block: 0, bits: b.near.clone() });

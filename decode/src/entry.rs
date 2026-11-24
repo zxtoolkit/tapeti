@@ -274,11 +274,22 @@ impl Decoded {
         self.findings.iter().any(|f| matches!(f, Finding::PartialFinalByte { block, .. } if *block == i))
     }
 
+    /// Whether block `i`'s checksum holds over a second reading of its bits with other bytes
+    /// ([`Finding::Asymmetric`]'s `disputed`).
+    pub fn disputed(&self, i: usize) -> bool {
+        self.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Asymmetric { block, disputed: true, .. } if *block == i))
+    }
+
     /// What block `i` proves, given `proof` from its bytes: no more than [`proof::filled_out`]
-    /// allows where its last byte was filled out.
+    /// allows where its last byte was filled out, nor [`proof::disputed`] where a second reading
+    /// of its bits holds the checksum too.
     pub fn proof_of(&self, i: usize, proof: Proof) -> Proof {
         if self.filled_out(i) {
             proof::filled_out(proof)
+        } else if self.disputed(i) {
+            proof::disputed(proof)
         } else {
             proof
         }
