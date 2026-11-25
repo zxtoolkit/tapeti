@@ -2200,10 +2200,10 @@ fn written(
                     });
                 }
                 if !chunk.near.is_empty() {
-                    findings.push(Finding::NearThreshold { block, bits: chunk.near });
+                    findings.push(Finding::NearThreshold { block, bits: chunk.near, disputed: false });
                 }
                 if chunk.restored {
-                    findings.push(Finding::LostLobe { block, checksum: false });
+                    findings.push(Finding::LostLobe { block, checksum: false, disputed: false });
                 }
                 let body = Body::PureData {
                     zero: scheme.zero as u16,
@@ -2218,7 +2218,7 @@ fn written(
             Piece::Trailing { at, chunk, pause } => {
                 findings.push(Finding::ReadBy { block, loader: Loader::SpeedLock, checked: None });
                 if !chunk.near.is_empty() {
-                    findings.push(Finding::NearThreshold { block, bits: chunk.near });
+                    findings.push(Finding::NearThreshold { block, bits: chunk.near, disputed: false });
                 }
                 let body = Body::PureData {
                     zero: scheme.zero as u16,

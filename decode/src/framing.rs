@@ -339,9 +339,10 @@ pub struct RawBlock {
     /// How many of its pairs held a lost lobe and were read as the two bits each holds
     /// (`Bits::lobe`).
     pub lost_lobes: usize,
-    /// Whether, read by its pairs' sums, its checksum holds, and read with a pair that holds a lost
-    /// lobe as its two bits it is other bytes whose checksum holds too (`lobe::read`). Such a
-    /// pair is one of `asymmetric`.
+    /// Whether its checksum holds, and read otherwise at a pair that holds a lost lobe it is other
+    /// bytes whose checksum holds too (`lobe::read`): read by its pairs' sums, with such a pair as
+    /// its two bits, the pair one of `asymmetric`; read with such pairs as their two bits
+    /// (`lost_lobes`), with one of them read as a 0 and a 1 as three 0 bits.
     pub disputed: bool,
 }
 
@@ -1026,11 +1027,14 @@ pub(crate) struct Read {
     /// against the saver's timing, as `Bits` keeps them: the speed the block ended at.
     pace: Pace,
     /// Whether a pair that holds a lost lobe was read as the two bits it holds ([`Bits::lobe`]),
-    /// and how many such pairs the read met.
+    /// how many such pairs the read met, and how many of those it read as a 0 and a 1 whose lone
+    /// half is the 0's ([`lobe::Long::Zeros`]).
     split: bool,
     lobes: usize,
-    /// Whether read with each pair that holds a lost lobe as its two bits, the block is other
-    /// bytes whose checksum holds too ([`lobe::read`]).
+    mixed: usize,
+    /// Whether the block is other bytes whose checksum holds too where it is read otherwise at a
+    /// pair that holds a lost lobe: as its two bits where it was read by its sum, or as three 0
+    /// bits where it was read as a 0 and a 1 ([`lobe::read`]).
     pub(crate) disputed: bool,
 }
 
@@ -1271,6 +1275,7 @@ fn read_gated(
         pace: (bits.window, bits.taken, bits.read),
         split: bits.lobes.split,
         lobes: bits.lobes.met,
+        mixed: bits.lobes.mixed,
         disputed: false,
     }
 }

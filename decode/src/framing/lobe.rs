@@ -21,6 +21,9 @@ pub(super) enum Long {
     /// Reads it as the two bits it holds where it holds a lost lobe ([`Bits::lobe`]), and as
     /// one bit where it holds none.
     Lobe,
+    /// Reads it as [`Long::Lobe`] does, but for the pair at this place among those read as a 0
+    /// and a 1 whose lone half is the 0's, which it reads as three 0 bits that lost two lobes.
+    Zeros(usize),
 }
 
 /// What the bit loop keeps of the pairs that hold a lost lobe ([`Bits::lobe`]).
@@ -35,6 +38,12 @@ pub(super) struct Lobes {
     /// bits until it is handed out ([`Bits::second_of_two`]).
     two: Option<[bool; 2]>,
     held: Option<bool>,
+    /// How many pairs read as a 0 and a 1 whose lone half is the 0's the loop met, and which of
+    /// them it reads as three 0 bits ([`Long::Zeros`]).
+    pub(super) mixed: usize,
+    zeros: Option<usize>,
+    /// Whether the pair last read as two bits is three 0s, the third handed out behind the second.
+    third: bool,
 }
 
 /// The block `by` reads, the byte loop told what such a pair is to it: as the loader's loop reads
@@ -43,36 +52,50 @@ pub(super) struct Lobes {
 ///
 /// A pair that holds a lost lobe is two bits ([`Bits::lobe`]), but pairs that look the same are
 /// one: a bit of a recording that moves one kind of edge against the other, and pulses of noise.
-/// So the block as the loader's loop reads it stands where it is whole and its checksum holds.
-/// Where it is not and it met such a pair, the block read with each as its two bits stands in its
-/// place if lost lobes then account for it: it reads no other pair that no saver writes
-/// ([`Bits::unsaved`]), it is whole, and its checksum holds over bytes a misread does not leave
-/// as readily ([`Proof::Checksum`]). A checksum alone holds one time in 256 over a misread, and a
-/// block that noise broke holds such pairs of every shape. A scheme with no checksum has only the
-/// first to ask.
-///
-/// Where the block as the loop reads it stands and met such a pair, it is read once with each as
-/// its two bits as well, and nothing more is tried: a pair that holds a lost lobe and a bit whose
-/// one kind of edge comes late last alike, so where that reading is whole and its checksum holds
-/// too over other bytes, one of the two holds it by chance and nothing in the pairs says which.
-/// The block stays as the loop reads it, as a Spectrum loads it, said to be in dispute
-/// ([`Read::disputed`]).
+/// A checksum alone holds one time in 256 over a misread, and a block that noise broke holds such
+/// pairs of every shape.
 pub(super) fn read(scheme: &Scheme, by: impl Fn(Long) -> Read) -> Read {
+    // Lost lobes account for a reading that reads no other pair that no saver writes
+    // ([`Bits::unsaved`]).
     let explained = |r: &Read| r.lobes > 0 && r.asymmetric.is_empty();
     if scheme.checksum {
+        // Whole, its checksum holding over bytes a misread does not leave as readily.
         let proven = |r: &Read| !r.short && proof::of(&r.bytes) >= Proof::Checksum;
         let read = by(Long::Bit);
         if read.lobes == 0 {
             read
         } else if !read.short && complete(&read.bytes) {
+            // The block as the loader's loop reads it stands where it is whole and its checksum
+            // holds. It is read once with each such pair as its two bits as well, and nothing more is
+            // tried: a pair that holds a lost lobe and a bit whose one kind of edge comes late last alike.
             let split = by(Long::Lobe);
+            // Where that reading is whole and its checksum holds too over other bytes, one of the
+            // two holds it by chance and nothing in the pairs says which.
             let disputed = proven(&split) && split.bytes != read.bytes;
+            // The block stays as the loop reads it, as a Spectrum loads it, said to be in dispute.
             Read { disputed, ..read }
         } else {
-            Some(by(Long::Lobe)).filter(|r| explained(r) && proven(r)).unwrap_or(read)
+            // Where it is not, the block read with each such pair as its two bits stands in its place
+            // if lost lobes then account for it and it proves itself.
+            let split = by(Long::Lobe);
+            if !(explained(&split) && proven(&split)) {
+                return read;
+            }
+            // A pair it read as a 0 and a 1 whose lone half is the 0's lasts as long, half for half,
+            // as three 0 bits that lost two lobes ([`Bits::lobe`]): one bit fewer than the tape holds
+            // where it is those. So the block is read once more for each such pair, it alone as three 0s.
+            let disputed = (0..split.mixed).any(|n| {
+                let zeros = by(Long::Zeros(n));
+                // Whole, its checksum holding too over other bytes: one of the two holds it by chance.
+                proven(&zeros) && zeros.bytes != split.bytes
+            });
+            // Neither reading is the loader's: the bytes read with each pair as its two bits are
+            // kept, which changes the least.
+            Read { disputed, ..split }
         }
     } else {
-        // With no lobe lost the two readings are one.
+        // A scheme with no checksum has only whether lost lobes account for the block to ask. With no
+        // lobe lost the two readings are one.
         let read = by(Long::Lobe);
         if read.lobes == 0 || explained(&read) {
             read
@@ -101,7 +124,11 @@ impl Read {
 impl Bits<'_> {
     /// Tells the loop what a pair that holds a lost lobe is to it.
     pub(super) fn read_long(&mut self, long: Long) {
-        self.lobes.split = long == Long::Lobe;
+        self.lobes.split = long != Long::Bit;
+        self.lobes.zeros = match long {
+            Long::Zeros(n) => Some(n),
+            Long::Bit | Long::Lobe => None,
+        };
     }
 
     /// The pair of halves `a` and `b` where it holds a lost lobe and is read as its two bits
@@ -113,7 +140,14 @@ impl Bits<'_> {
         if !self.lobes.split {
             return None;
         }
-        self.lobes.two = Some(two);
+        // The lone half is the 0's where it is the bit on its own side of the pair.
+        let lone_zero = !two[usize::from(a >= b)];
+        self.lobes.third = two[0] != two[1] && lone_zero && {
+            let n = self.lobes.mixed;
+            self.lobes.mixed += 1;
+            self.lobes.zeros == Some(n)
+        };
+        self.lobes.two = Some(if self.lobes.third { [false, false] } else { two });
         Some(a + b)
     }
 
@@ -123,15 +157,18 @@ impl Bits<'_> {
     pub(super) fn first_of_two(&mut self, pair: f64) -> Option<bool> {
         let [first, second] = self.lobes.two.take()?;
         self.lobes.held = Some(second);
-        self.decided += 2;
+        let third = self.lobes.third;
+        self.decided += 2 + usize::from(third);
         let saved = |one: bool| 2.0 * if one { self.scheme.one } else { self.scheme.zero };
-        self.read = [self.read[0] + pair, self.read[1] + saved(first) + saved(second)];
+        let held = saved(first) + saved(second) + if third { saved(false) } else { 0.0 };
+        self.read = [self.read[0] + pair, self.read[1] + held];
         Some(first)
     }
 
-    /// The second bit of a pair read as two, once: the next bit, which reads no pair.
+    /// The second bit of a pair read as two, once: the next bit, which reads no pair; and of a
+    /// pair read as three 0s, the third behind it.
     pub(super) fn second_of_two(&mut self) -> Option<bool> {
-        self.lobes.held.take()
+        self.lobes.held.take().or_else(|| std::mem::take(&mut self.lobes.third).then_some(false))
     }
 
     /// What `read` reads with every pair read by its sum, as the loader's loop reads it, and none
@@ -151,34 +188,7 @@ impl Bits<'_> {
     /// no hole, where the signal was gone and nothing says for how many bits. The three are a
     /// whole bit and one half of the bit beside it, whose other half stands next to the pulse,
     /// and the bit loop pairs the two. So the pair holds two bits' four half-waves, as it would
-    /// with the lobe there, and lasts what they last: four 0 halves for `00`, two of each for
-    /// `01` and `10`, four 1 halves for `11`. A bit's first lobe lost runs it into the bit in
-    /// front and its second into the bit behind, and either way the pair that holds the long
-    /// pulse holds those two bits.
-    ///
-    /// The sum tells the three lengths apart, at the bounds midway between them: 3,420, 5,130
-    /// and 6,840 T for the ROM, parted at 4,275 and 5,985 T. It is the measure a recording that
-    /// moves one kind of edge against the other leaves alone, since the pair's two outer edges
-    /// are of one kind. `01` and `10` last the same and are told apart by the lone half, a half
-    /// of the bit on its own side of the pair: a 0's or a 1's, as the threshold reads the half
-    /// doubled.
-    ///
-    /// Such a pair is told from one bit by its halves: one is longer than any the saver writes
-    /// ([`Bits::no_half`]), the other is a half-wave it does write, and the two make no bit of
-    /// the saver's ([`Bits::unsaved`]). `01`, `10` and `11` last longer than any bit. `00` lasts
-    /// as long as a 1 bit where the saver's 1 is twice its 0, and only its halves tell it, 855
-    /// and 2,565 T against 1,710 T twice; a 1 bit of a recording whose one kind of edge comes
-    /// late parts its halves nearly as far, 1,030 and 2,345 T, which is why a block that proves
-    /// itself read by its pairs' sums is left so ([`read`]). Past four 1 halves the next
-    /// length is three bits' six half-waves, two 0s and four 1s, five of them in one pulse: a
-    /// hole. The bound lies midway, at four 1 halves and a 0's. Under it a pulse of five 0
-    /// halves is as long as a 0's and two 1s', so a hole that took two lobes of three 0 bits
-    /// reads here as `01` or `10`; no length tells the two apart, and the block's check is what
-    /// says so.
-    ///
-    /// The ROM's loop reads `00`, `01` and `10` as one bit and every bit behind them a place
-    /// early, and runs out at `11`, 6,840 T against its 5,549: no Spectrum loads the block from
-    /// such a recording.
+    /// with the lobe there, and lasts what they last.
     fn lobe(&self, a: f64, b: f64) -> Option<[bool; 2]> {
         let (lone, long) = (a.min(b), a.max(b));
         // The longer half is more than any one half-wave, at any speed of the bits.

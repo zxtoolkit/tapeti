@@ -1442,7 +1442,9 @@ fn a_pair_that_holds_a_lost_lobe_is_read_as_its_two_bits() {
     // runs into the bit in front and the last into the bit behind, the two inside stay in the pair. The
     // ROM's loop reads the pair as one bit, or runs out at four 1 halves, and loads nothing.
     let (pair, lens, at) = program_bits();
-    let lost_lobe = |got: &Decoded| got.findings.contains(&Finding::LostLobe { block: 1, checksum: true });
+    let lost_lobe = |got: &Decoded| {
+        got.findings.contains(&Finding::LostLobe { block: 1, checksum: true, disputed: false })
+    };
     for two in [[false, false], [false, true], [true, false], [true, true]] {
         let k = (16..64 * 8).find(|&k| [bit_of(&pair[1], k), bit_of(&pair[1], k + 1)] == two).unwrap();
         for lobe in 0..4 {
@@ -1471,7 +1473,7 @@ fn a_pair_that_holds_a_lost_lobe_is_read_as_its_two_bits() {
         let got = decode(&pulses(&without_lobe(&lens, at + i)));
         assert_eq!(got.blocks, alone, "{i}: {:?}", got.findings);
         assert!(
-            got.findings.contains(&Finding::LostLobe { block: 0, checksum: true }),
+            got.findings.contains(&Finding::LostLobe { block: 0, checksum: true, disputed: false }),
             "{i}: {:?}",
             got.findings
         );
@@ -1527,7 +1529,11 @@ fn a_lost_lobe_whose_halves_one_late_kind_of_edge_brings_together_is_told_by_its
     skew(&mut lost, at, i);
     let got = decode(&pulses(&lost));
     assert_eq!(datas(&got.blocks), datas(&pair), "{:?}", got.findings);
-    assert!(got.findings.contains(&Finding::LostLobe { block: 1, checksum: true }), "{:?}", got.findings);
+    assert!(
+        got.findings.contains(&Finding::LostLobe { block: 1, checksum: true, disputed: false }),
+        "{:?}",
+        got.findings
+    );
     assert_eq!(asymmetric(&got), None, "{:?}", got.findings);
     // The same skew with no lobe lost reads whole and counts nothing.
     let mut whole = lens.clone();
@@ -1563,6 +1569,36 @@ fn a_lost_lobe_whose_reading_by_sums_checks_out_by_chance_is_said_in_dispute() {
     let got = decode(&pulses(&without_lobe(&lens, at + 2 * 100 + 1)));
     assert_eq!(got.blocks, pair, "{:?}", got.findings);
     assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+}
+
+/// `lens` with two lobes lost among three 0 bits whose first half-wave is pulse `i`: five of their
+/// six half-waves run into one pulse, the first left alone in front of it, or with `lone_last`
+/// the last behind it.
+fn three_0s_two_lobes_lost(lens: &[u64], i: usize, lone_last: bool) -> Vec<u64> {
+    let from = if lone_last { i } else { i + 1 };
+    let mut lost = lens[..from].to_vec();
+    lost.push(lens[from..from + 5].iter().sum());
+    lost.extend(&lens[from + 5..]);
+    lost
+}
+
+#[test]
+fn three_0_bits_that_lost_two_lobes_read_as_a_0_and_a_1_by_chance_are_said_in_dispute() {
+    // A pulse of five 0 halves beside a 0's half lasts, half for half, as long as a 0 and a 1 that lost
+    // one lobe, and is read as those two bits: one bit fewer than the tape holds, every bit behind it a
+    // place late. The checksum passes that one time in 256, here with the lone half in front and behind.
+    let cases = [(code_pair(b"unlike    ", 64, 8), 106, false), (program_bits().0, 343, true)];
+    for (pair, k, lone_last) in cases {
+        let lens = lengths(&of_blocks(&pair).unwrap());
+        let at = sync_of(&lens, 1) + 2;
+        assert!((0..3).all(|j| !bit_of(&pair[1], k + j)));
+        let got = decode(&pulses(&three_0s_two_lobes_lost(&lens, at + 2 * k, lone_last)));
+        let disputed = Finding::LostLobe { block: 1, checksum: false, disputed: true };
+        assert!(got.findings.contains(&disputed), "{k}: {:?}", got.findings);
+        assert!(disputed.is_problem());
+        assert_eq!(datas(&got.blocks)[0], datas(&pair)[0]);
+        assert_ne!(datas(&got.blocks)[1], datas(&pair)[1], "{k}");
+    }
 }
 
 // A block's pilot found from the lock back no further than the block in front: a block no loader

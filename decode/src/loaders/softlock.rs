@@ -271,7 +271,7 @@ pub(crate) fn part(pulses: &[Pulse], from: usize, ask: &Ask, cancel: &AtomicBool
             findings.push(Finding::Asymmetric { block, bits: b.asymmetric, disputed: false });
         }
         if !b.near.is_empty() {
-            findings.push(Finding::NearThreshold { block, bits: b.near });
+            findings.push(Finding::NearThreshold { block, bits: b.near, disputed: false });
         }
         if k == 0 {
             let body = Loader::Softlock.block_at(scheme, b.data, lock.pilot_pulses, b.used_bits);

@@ -10,7 +10,7 @@ use common::{same_tape, span, stereo_wav, trash};
 use std::sync::atomic::AtomicBool;
 use tapeti_core::audio::{playback_order, render_tape, FlowOptions, RenderOptions};
 use tapeti_core::types::{Block, Body};
-use tapeti_decode::combine::{delivered, merge, select, select_reading, shape, Source};
+use tapeti_decode::combine::{delivered, dispute, merge, select, select_reading, shape, Source};
 use tapeti_decode::entry::{decode_file, Channels, Decoded, Extent, Finding, Loss, PilotHeard};
 use tapeti_decode::loaders::{Loader, Loaders};
 use tapeti_decode::proof::Proof;
@@ -470,7 +470,7 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
     let read = |blocks: &[Block], near: &[u32], asymmetric: usize| {
         let mut d = laid(blocks.to_vec(), 0.0);
         if !near.is_empty() {
-            d.findings.push(Finding::NearThreshold { block: 1, bits: near.to_vec() });
+            d.findings.push(Finding::NearThreshold { block: 1, bits: near.to_vec(), disputed: false });
         }
         if asymmetric > 0 {
             d.findings.push(Finding::Asymmetric { block: 1, bits: asymmetric, disputed: false });
@@ -494,7 +494,11 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
     // dispute; the block that enters brings its own.
     let got = combined(&read(&wrong, &[7, first, second], 0), &[(left, &read(&a, &[7, 99, 500], 1))]);
     assert_eq!(datas(&got.blocks), datas(&a));
-    assert!(got.findings.contains(&Finding::NearThreshold { block: 1, bits: vec![7, 99, 500] }));
+    assert!(got.findings.contains(&Finding::NearThreshold {
+        block: 1,
+        bits: vec![7, 99, 500],
+        disputed: false
+    }));
     assert_eq!(got.findings.len(), 3, "{:?}", got.findings);
     // Where the one read one of the two clear too, as the other did, the threshold explains only
     // half of what parts them: the pairs of asymmetric halves decide, as they do where neither
@@ -520,11 +524,76 @@ fn the_bits_two_readings_differ_in_go_to_the_one_that_read_them_clear_of_the_thr
 }
 
 #[test]
+fn two_readings_alike_that_part_in_bits_the_one_kept_read_near_the_threshold_are_in_dispute() {
+    // Bit 4 of two bytes read 1 for 0, from pairs a few T over the threshold, the checksum holding,
+    // and the block read again through the band-pass whole, as the tape has it, with one of the two
+    // near the threshold there too: both answer the header, and nothing on the ladder parts them.
+    let a = program("A", &(0..112u8).collect::<Vec<u8>>());
+    let wrong = flipped(&a, 1, &[5, 40], 0x10);
+    let (first, second) = (8 * 5 + 3, 8 * 40 + 3);
+    let read = |blocks: &[Block], near: &[u32], asymmetric: usize| {
+        let mut d = laid(blocks.to_vec(), 0.0);
+        if !near.is_empty() {
+            d.findings.push(Finding::NearThreshold { block: 1, bits: near.to_vec(), disputed: false });
+        }
+        if asymmetric > 0 {
+            d.findings.push(Finding::Asymmetric { block: 1, bits: asymmetric, disputed: false });
+        }
+        d
+    };
+    let in_dispute = |d: &Decoded| d.findings.iter().any(|f| f.is_problem());
+    for others in [&[second][..], &[first, second][..]] {
+        let got = combined(&read(&wrong, &[first, second], 0), &[(Source::BandPass, &read(&a, others, 0))]);
+        assert_eq!(datas(&got.blocks), datas(&wrong));
+        let said = Finding::NearThreshold { block: 1, bits: vec![first, second], disputed: true };
+        assert_eq!(got.findings, std::slice::from_ref(&said));
+        assert!(said.is_problem());
+        assert_eq!(got.proof_of(1, Proof::Answer), Proof::Trivial);
+    }
+    // Not where the bits it read near lie elsewhere in the block: the threshold explains nothing
+    // of what parts the two.
+    let got = combined(&read(&wrong, &[7], 0), &[(Source::BandPass, &read(&a, &[second], 0))]);
+    assert!(!in_dispute(&got), "{:?}", got.findings);
+    // Nor where one outranks the other, or the two are the same bytes.
+    let got = combined(&read(&wrong, &[first, second], 0), &[(Source::BandPass, &read(&a, &[second], 1))]);
+    assert!(!in_dispute(&got), "{:?}", got.findings);
+    let got = combined(&read(&a, &[first, second], 0), &[(Source::BandPass, &read(&a, &[second], 0))]);
+    assert!(!in_dispute(&got), "{:?}", got.findings);
+    // Asked only what it disputes, a reading says the same of a tie, and of a reading that outranks
+    // the block, and puts nothing in.
+    let disputed = |base: &Decoded, other: &Decoded| {
+        let mut base = base.clone();
+        dispute(&mut base, &[(Source::BandPass, other)]);
+        base
+    };
+    let kept = read(&wrong, &[first, second], 0);
+    let got = disputed(&kept, &read(&a, &[second], 0));
+    assert_eq!(datas(&got.blocks), datas(&wrong));
+    assert_eq!(
+        got.findings,
+        [Finding::NearThreshold { block: 1, bits: vec![first, second], disputed: true }]
+    );
+    for others in [&[][..], &[first][..]] {
+        let got = disputed(&kept, &read(&a, others, 0));
+        assert_eq!(datas(&got.blocks), datas(&wrong));
+        assert_eq!(
+            got.findings,
+            [Finding::NearThreshold { block: 1, bits: vec![first, second], disputed: true }]
+        );
+    }
+    // Not a reading the kept one outranks.
+    let got = disputed(&kept, &read(&a, &[second], 1));
+    assert_eq!((got.blocks, got.findings), (kept.blocks.clone(), kept.findings.clone()));
+}
+
+#[test]
 fn another_channels_raw_signal_does_not_take_the_place_of_a_block_in_dispute() {
-    // A block read whole, its checksum holding, and said in dispute with a lost lobe at the read
-    // (`Asymmetric`). It proves no more than `Trivial`, signal that proves nothing; raw signal another
-    // channel kept of the same stretch enters only over silence, so it stays, wherever that raw signal
-    // starts: inside the pause in front as the kept reading has it, or behind the block's start.
+    // A block read whole, its checksum holding, and said in dispute: one with a lost lobe at the read
+    // (`Asymmetric`, `LostLobe`), one read near the threshold by the merge of the two baselines inside
+    // a channel's decode or by the first of the two channel donors (`NearThreshold`). It proves no
+    // more than `Trivial`, signal that proves nothing; raw signal another channel kept of the same
+    // stretch enters only over silence, so it stays, wherever that raw signal starts: inside the
+    // pause in front as the kept reading has it, or behind the block's start.
     let tape =
         [program("A", &(0..64u8).collect::<Vec<u8>>()), program("B", &(100..140u8).collect::<Vec<u8>>())]
             .concat();
@@ -551,7 +620,11 @@ fn another_channels_raw_signal_does_not_take_the_place_of_a_block_in_dispute() {
         let got = combined(&kept, &[(right, &raw(early))]);
         assert_eq!((&got.blocks, &got.findings), (&kept.blocks, &kept.findings), "{early}");
     }
-    for said in [Finding::Asymmetric { block: 1, bits: 1, disputed: true }] {
+    for said in [
+        Finding::Asymmetric { block: 1, bits: 1, disputed: true },
+        Finding::LostLobe { block: 1, checksum: true, disputed: true },
+        Finding::NearThreshold { block: 1, bits: vec![43, 323], disputed: true },
+    ] {
         let mut disputed = kept.clone();
         disputed.findings.push(said.clone());
         assert_eq!(disputed.proof_of(1, Proof::Answer), Proof::Trivial);
@@ -1289,7 +1362,7 @@ fn a_block_of_data_read_split_where_a_lobe_was_lost_ranks_below_one_read_whole()
     let part = |d: Vec<u8>| [a.clone(), part_blocks("SpeedLock 1 block 1", d)].concat();
     let split = |d: Vec<u8>| {
         let mut r = read_part(part(d), 0.0, Some(true));
-        r.findings.push(Finding::LostLobe { block: 8, checksum: true });
+        r.findings.push(Finding::LostLobe { block: 8, checksum: true, disputed: false });
         r
     };
     let whole = read_part(part(checksummed(turbo_bytes(0))), 0.0, Some(true));
@@ -1620,7 +1693,7 @@ fn two_bits_one_channel_reads_across_the_threshold_are_read_from_the_channel_cle
     let wrong = flipped(&tape, 1, &[7, 30], 0x10);
     let alone = decode(&wav, Channels::Only(Channel::Left));
     assert_eq!(datas(&alone.blocks), datas(&wrong), "{:?}", alone.findings);
-    let near = Finding::NearThreshold { block: 1, bits: vec![first as u32, second as u32] };
+    let near = Finding::NearThreshold { block: 1, bits: vec![first as u32, second as u32], disputed: false };
     assert!(alone.findings.contains(&near), "{:?}", alone.findings);
     assert!(!alone.findings.iter().any(|f| matches!(f, Finding::Asymmetric { .. })), "{:?}", alone.findings);
     let alone = decode(&wav, Channels::Only(Channel::Right));

@@ -275,11 +275,13 @@ impl Decoded {
     }
 
     /// Whether block `i`'s checksum holds over a second reading of its bits with other bytes
-    /// ([`Finding::Asymmetric`]'s `disputed`).
+    /// ([`Finding::Asymmetric`]'s `disputed`, [`Finding::NearThreshold`]'s, [`Finding::LostLobe`]'s).
     pub fn disputed(&self, i: usize) -> bool {
-        self.findings
-            .iter()
-            .any(|f| matches!(f, Finding::Asymmetric { block, disputed: true, .. } if *block == i))
+        self.findings.iter().any(|f| {
+            matches!(f, Finding::Asymmetric { block, disputed: true, .. }
+                | Finding::NearThreshold { block, disputed: true, .. }
+                | Finding::LostLobe { block, disputed: true, .. } if *block == i)
+        })
     }
 
     /// What block `i` proves, given `proof` from its bytes: no more than [`proof::filled_out`]
@@ -361,8 +363,7 @@ pub enum Channels {
 /// but rings, reading some defects further and others less far than the unfiltered signal, so a
 /// block enters from it only where it proves more than what stands there; only where the
 /// unfiltered decode reads no block at all is the band-pass's kept whole instead
-/// ([`Finding::BandPassOnly`]). A recording that reads whole, or a stereo one whose channels make
-/// up for each other, pays nothing for the second pass. `window` keeps only the pulses that start
+/// ([`Finding::BandPassOnly`]). `window` keeps only the pulses that start
 /// inside it, in the source's samples as [`Pulse::start`] counts them; positions stay those of the
 /// whole file. A stereo recording read for [`Channels::Best`] is decoded three times, each a third
 /// of [`Progress::done`]. `loaders` is the loader every block is read with, or the ones the tape
@@ -408,7 +409,21 @@ pub fn decode_file(
     let loses = kept.blocks.is_empty()
         || kept.findings.iter().any(|f| f.is_problem() || matches!(f, Finding::RawSignal { .. }))
         || crate::combine::expects_a_block(&kept);
-    if loses {
+    // A standard block whose checksum holds over bits read near the threshold
+    // ([`Finding::NearThreshold`]) may hold two read as the other bit, the checksum blind to them:
+    // the band-pass reads those pairs otherwise.
+    let near_checked = |i: usize| {
+        kept.blocks.get(i).and_then(proof::standard).is_some() && crate::combine::checksum_holds(&kept, i)
+    };
+    // A recording that reads whole with no such bits, or a stereo one whose channels make up for
+    // each other, pays nothing for the second pass.
+    let near = kept
+        .findings
+        .iter()
+        .any(|f| matches!(f, Finding::NearThreshold { block, .. } if near_checked(*block)));
+    // Where the decode loses nothing but holds such a block, the band-pass is decoded too and asked
+    // only which blocks it reads otherwise with their checksums holding ([`crate::combine::dispute`]).
+    if loses || near {
         let mut second = |p: Progress| {
             let done = PLAIN_SHARE + (1.0 - PLAIN_SHARE) * p.done;
             progress(Progress { blocks: most.max(p.blocks), done, ..p });
@@ -431,7 +446,10 @@ pub fn decode_file(
                 filtered.findings.insert(0, Finding::BandPassOnly);
                 kept = filtered;
             }
-            Ok(filtered) => merge(&mut kept, &[(Source::BandPass, &filtered)]),
+            Ok(filtered) if loses => merge(&mut kept, &[(Source::BandPass, &filtered)]),
+            // Where nothing was lost, it is asked only what it disputes: its readings of the blocks
+            // that read whole enter nothing, as they would not have been asked at all.
+            Ok(filtered) => crate::combine::dispute(&mut kept, &[(Source::BandPass, &filtered)]),
             Err(DecodeError::Cancelled) => return Err(DecodeError::Cancelled),
             Err(_) => {}
         }

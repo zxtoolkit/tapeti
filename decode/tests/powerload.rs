@@ -246,7 +246,7 @@ fn a_stream_that_lost_lobes_reads_whole_with_no_checksum_to_ask() {
         .unwrap();
         whole(&got, &tape, 1.0..=1.0).unwrap_or_else(|e| panic!("scheme {scheme}: {e}\n{:?}", got.findings));
         assert!(
-            got.findings.contains(&Finding::LostLobe { block: 0, checksum: false }),
+            got.findings.contains(&Finding::LostLobe { block: 0, checksum: false, disputed: false }),
             "scheme {scheme}: {:?}",
             got.findings
         );

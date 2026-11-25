@@ -129,12 +129,15 @@ pub fn filled_out(proof: Proof) -> Proof {
 }
 
 /// What `proof` comes to for a block whose checksum holds over two readings of its bits with
-/// other bytes ([`crate::entry::Finding::Asymmetric`]'s `disputed`): at most [`Proof::Trivial`].
+/// other bytes: at most [`Proof::Trivial`].
 ///
-/// A pair read as one bit by its sum, where the signal may have lost a lobe and the pair hold two,
-/// puts every bit behind it a place out if it did, and the checksum passes that one time in 256;
-/// read as the two bits, it is a place out the other way if it did not. Where both readings hold
-/// the checksum, one of them did so by chance, and the checksum does not say which.
+/// One of the two holds it by chance, and the checksum does not say which. Said by `disputed` in
+/// [`crate::entry::Finding::Asymmetric`], a pair read as one bit by its sum or as the two bits of
+/// a lost lobe, every bit behind it a place out one way or the other, which the checksum passes
+/// one time in 256; in [`crate::entry::Finding::LostLobe`], a pair read as a 0 and a 1 or as three
+/// 0 bits that lost two lobes, a place out the same way; and in
+/// [`crate::entry::Finding::NearThreshold`], bits each as likely the other bit, which keep the
+/// checksum where an even number go wrong in one bit position.
 pub fn disputed(proof: Proof) -> Proof {
     proof.min(Proof::Trivial)
 }

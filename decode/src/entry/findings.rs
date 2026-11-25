@@ -125,15 +125,21 @@ pub enum Finding {
     /// likely the other bit. Two of them wrong in one bit of two bytes leave the checksum
     /// holding. Where two readings of the block that prove as much differ only in bits one of
     /// them read so near and the other clear, the other's is the tape's
-    /// ([`crate::combine::merge`]).
-    NearThreshold { block: usize, bits: Vec<u32> },
+    /// ([`crate::combine::merge`]). `disputed` where another reading of the block that ranks as
+    /// this one, or as high or higher where it is asked only what it disputes
+    /// ([`crate::combine::dispute`]), is other bytes whose checksum holds too, some of the bits they
+    /// differ in among these: the block proves nothing ([`proof::disputed`](crate::proof::disputed)).
+    NearThreshold { block: usize, bits: Vec<u32>, disputed: bool },
     /// A lobe the signal lost had merged a whole bit into a half-wave beside it, which a loader's
     /// bit loop reads as one half-wave, a bit short; that half-wave was read as the three it
     /// held (`Bits::lobe` in [`crate::framing`], and [`crate::loaders::speedlock`] for its
     /// parts). `checksum` says whether the block's checksum, or its loader's own check, then
     /// holds: a block whose scheme has one stands so read only where it does, and one whose
-    /// scheme has none is as read.
-    LostLobe { block: usize, checksum: bool },
+    /// scheme has none is as read. `disputed` where a half-wave read so as a 0 and a 1 lasts as
+    /// long as three 0 bits that lost two lobes, and the block read with it as those is other
+    /// bytes whose checksum holds too: one of the two holds it by chance, and the block proves
+    /// nothing ([`proof::disputed`](crate::proof::disputed)).
+    LostLobe { block: usize, checksum: bool, disputed: bool },
     /// The block was read through the band-pass filter the apps offer, which proves it more
     /// surely than the signal as it is ([`tape_band`](super::tape_band)).
     BandPass { block: usize },
@@ -211,7 +217,9 @@ impl Finding {
             | Finding::Short { .. }
             | Finding::PartialFinalByte { .. }
             | Finding::Lost { .. } => true,
-            Finding::Asymmetric { disputed, .. } => *disputed,
+            Finding::Asymmetric { disputed, .. }
+            | Finding::NearThreshold { disputed, .. }
+            | Finding::LostLobe { disputed, .. } => *disputed,
             Finding::NoBlock { pilot, .. } => *pilot != PilotHeard::None,
             Finding::RawSignal { .. }
             | Finding::Collapsed { .. }
@@ -225,8 +233,6 @@ impl Finding {
             | Finding::Overrun { .. }
             | Finding::StrayZero { .. }
             | Finding::MergedSync { .. }
-            | Finding::NearThreshold { .. }
-            | Finding::LostLobe { .. }
             | Finding::BandPass { .. }
             | Finding::BandPassOnly
             | Finding::Loader { .. }
@@ -363,14 +369,24 @@ impl Finding {
                     ""
                 }
             ),
-            Finding::NearThreshold { ref bits, .. } => format!(
-                "{} of its bits {} read from a pair of half-waves close to the length that parts a 0 from a 1, where no saved bit lies: each is read as it falls, and may be the other bit.",
+            Finding::NearThreshold { ref bits, disputed, .. } => format!(
+                "{} of its bits {} read from a pair of half-waves close to the length that parts a 0 from a 1, where no saved bit lies: each is read as it falls, and may be the other bit.{}",
                 bits.len(),
-                if bits.len() == 1 { "is" } else { "are" }
+                if bits.len() == 1 { "is" } else { "are" },
+                if disputed {
+                    " Read again otherwise, the block is other bytes in some of those bits, whose checksum holds too: the checksum cannot say which is the tape's."
+                } else {
+                    ""
+                }
             ),
-            Finding::LostLobe { checksum, .. } => format!(
-                "The signal lost a lobe here, which merged a whole bit into the half-wave beside it; that half-wave is read as the three it held{}. A Spectrum takes it for one half-wave and does not load the block from this recording.",
-                if checksum { ", and the block's check holds" } else { "" }
+            Finding::LostLobe { checksum, disputed, .. } => format!(
+                "The signal lost a lobe here, which merged a whole bit into the half-wave beside it; that half-wave is read as the three it held{}. A Spectrum takes it for one half-wave and does not load the block from this recording.{}",
+                if checksum { ", and the block's check holds" } else { "" },
+                if disputed {
+                    " That half-wave and the one beside it last as long as three 0 bits that lost two lobes; read as those, the block is other bytes whose checksum holds too: the checksum cannot say which is the tape's."
+                } else {
+                    ""
+                }
             ),
             Finding::BandPass { .. } => {
                 "Read through a band-pass filter, which proves it more surely than the signal as it is.".into()

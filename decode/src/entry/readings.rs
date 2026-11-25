@@ -341,10 +341,10 @@ fn how_read(b: &RawBlock) -> Vec<Finding> {
         findings.push(Finding::Asymmetric { block: 0, bits: b.asymmetric, disputed: b.disputed });
     }
     if !b.near.is_empty() {
-        findings.push(Finding::NearThreshold { block: 0, bits: b.near.clone() });
+        findings.push(Finding::NearThreshold { block: 0, bits: b.near.clone(), disputed: false });
     }
     if b.lost_lobes > 0 {
-        findings.push(Finding::LostLobe { block: 0, checksum: false });
+        findings.push(Finding::LostLobe { block: 0, checksum: false, disputed: b.disputed });
     }
     findings
 }

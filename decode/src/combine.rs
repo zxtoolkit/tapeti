@@ -416,6 +416,24 @@ const POSITION_TOL: f64 = 1000.0;
 /// Donors are asked in order, unit by unit, against `base` as merged so far, and each block placed
 /// is reported ([`Finding::FromChannel`], or [`Finding::FromBaseline`]).
 pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
+    merge_or_dispute(base, donors, true);
+}
+
+/// Says in dispute what `donors` read otherwise of `base`, and puts nothing of theirs in.
+///
+/// A standard block of `base` read near the threshold is in dispute where one of them reads it
+/// with other bytes, its checksum holding, at a rank as high or higher
+/// ([`Finding::NearThreshold`]'s `disputed`).
+///
+/// For a decode that lost nothing, where a second reading is asked only whether a block that
+/// checks out is the tape's: [`merge`]'s weighing, a block it would put in over one read near the
+/// threshold saying that one in dispute instead.
+pub fn dispute(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
+    merge_or_dispute(base, donors, false);
+}
+
+/// [`merge`], or with `enter` false [`dispute`].
+fn merge_or_dispute(base: &mut Decoded, donors: &[(Source, &Decoded)], enter: bool) {
     if donors.is_empty() {
         return;
     }
@@ -443,16 +461,27 @@ pub fn merge(base: &mut Decoded, donors: &[(Source, &Decoded)]) {
                 for (n, &k) in data.iter().enumerate() {
                     let (_, run) = run_at(base, &donor.extents[k], Within::Block);
                     if n == 0 || run.clone().any(|i| image(&base.blocks[i]).is_some()) {
-                        merge_unit(base, source, donor, k..k + 1, &starts, Within::Block);
+                        merge_unit(base, source, donor, k..k + 1, &starts, Within::Block, enter);
                     } else {
-                        merge_unit(base, source, donor, data[n - 1] + 1..k + 1, &starts, Within::Lacked);
+                        merge_unit(
+                            base,
+                            source,
+                            donor,
+                            data[n - 1] + 1..k + 1,
+                            &starts,
+                            Within::Lacked,
+                            enter,
+                        );
                     }
                 }
             } else {
                 // A part ranks by the best of its blocks of data and enters whole, framing and data.
-                merge_unit(base, source, donor, unit, &starts, Within::Whole);
+                merge_unit(base, source, donor, unit, &starts, Within::Whole, enter);
             }
         }
+    }
+    if !enter {
+        return;
     }
     // Where no reading read a block, a pilot one of them heard is the tape's, as whole as any
     // heard it.
@@ -543,6 +572,7 @@ fn merge_unit(
     unit: Range<usize>,
     starts: &[f64],
     within: Within,
+    enter: bool,
 ) -> Option<usize> {
     let u = Unit::of(donor, unit);
     let (j, part, span) = (u.blocks.start, u.part(), u.span);
@@ -580,7 +610,23 @@ fn merge_unit(
         (Some(d), Some(b)) => weighed(base, run.start, b, &u, d, here, there),
         _ => (here, there),
     };
-    let Entry { tie, by_loader } = enters(base, &u, before, &run, single, here, there)?;
+    let entry = enters(base, &u, before, &run, single, here, there);
+    // Asked only what it disputes, a block that would enter weighs as one that ties.
+    let alike = here == there || entry.is_some();
+    let Some(Entry { tie, by_loader }) = entry.filter(|_| enter) else {
+        let disputed = match (data, single) {
+            (Some(d), Some(b)) => in_dispute(base, run.start, b, &u, d, alike),
+            _ => false,
+        };
+        if disputed {
+            for f in &mut base.findings {
+                if let Finding::NearThreshold { block, disputed, .. } = f {
+                    *disputed |= *block == run.start;
+                }
+            }
+        }
+        return None;
+    };
     let run = with_overrun(base, run, tie, &span);
     let (head, tail) = raw_around(base, &run, tie, &span, starts);
     let at = run.start + usize::from(head.is_some());
@@ -841,6 +887,28 @@ fn weighed(
         }
     }
     (here, there)
+}
+
+/// Whether `base`'s block `i`, of bytes `b`, is in dispute ([`Finding::NearThreshold`]'s
+/// `disputed`): where `u`, a standard block of bytes `d` that did not enter over it, is that block read
+/// otherwise: both standard blocks that check out, as long, other bytes, ranked `alike` (the same
+/// in every way, or, asked only what it disputes, `u` high enough to enter), and `base` having read
+/// some of the bits they differ in near the threshold.
+///
+/// Two such bits wrong in one bit position of two bytes keep the checksum, so both readings hold
+/// it and one of them by chance; nothing on the ladder tells which, and the block proves nothing
+/// ([`proof::disputed`]). A turbo loader's block is ranked by its own check (`checked`), which
+/// the dispute does not cap, and is left as it is.
+fn in_dispute(base: &Decoded, i: usize, b: &[u8], u: &Unit, d: &[u8], alike: bool) -> bool {
+    let j = u.blocks.start;
+    let standard_both = standard(&base.blocks[i]).is_some() && standard(&u.donor.blocks[j]).is_some();
+    if !alike || u.part() || !standard_both || b.len() != d.len() || b == d || !checksum_holds(base, i) {
+        return false;
+    }
+    let near = near_bits(base, i);
+    b.iter().zip(d).enumerate().any(|(k, (x, y))| {
+        (0..8u32).any(|bit| (x ^ y) & (0x80 >> bit) != 0 && near.binary_search(&(8 * k as u32 + bit)).is_ok())
+    })
 }
 
 /// How a unit that enters `base` takes its place.
