@@ -352,11 +352,7 @@ pub enum Source {
 /// ([`checked`]). At one rank the fields below break the tie in the order they are declared, the
 /// first to differ deciding, and where all agree the reading kept prevails.
 ///
-/// Each field weighs one way a block's bits can be read wrong:
-/// - `clear`: bits read near the threshold between a 0 and a 1 (`clear_in_dispute`).
-/// - `asymmetric`: pairs no saver writes, which a lost lobe or a late kind of edge leaves (`Bits::cell`).
-/// - `unsplit`: a pair that holds a lost lobe read as its two bits (`framing/lobe.rs`).
-/// - `rom_sync`: a sync pair merged into a neighbour or past the ROM's window (`framing/merged.rs`).
+/// Each field weighs one way a block's bits can be read wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     Silence,
@@ -368,9 +364,13 @@ enum Rank {
         clear: bool,
         /// Fewer bits read through halves no saver writes ([`Finding::Asymmetric`]), each where a
         /// lobe was lost and the bits behind it may be one out.
+        /// A late kind of edge leaves such pairs too (`Bits::cell`).
         asymmetric: std::cmp::Reverse<usize>,
+        /// Read by the peak slicer rather than again by the fade slicer, whose level follows a
+        /// dropout down ([`Finding::FadeSlicer`], `entry::read_faded`).
+        peak: bool,
     },
-    /// A block by its proof, then read whole; `clear` and `asymmetric` are as for `Read`. A checksum
+    /// A block by its proof, then read whole; `clear`, `asymmetric` and `peak` are as for `Read`. A checksum
     /// is blind to one bit wrong in two bytes and holds by chance over a reading a bit out one time
     /// in 256, so the fields tell apart two readings that both check out.
     Proven {
@@ -386,6 +386,7 @@ enum Rank {
         rom_sync: bool,
         clear: bool,
         asymmetric: std::cmp::Reverse<usize>,
+        peak: bool,
     },
 }
 
@@ -394,9 +395,9 @@ impl Rank {
     /// having read each clear of it (`clear_in_dispute`).
     fn near(self) -> Rank {
         match self {
-            Rank::Read { asymmetric, .. } => Rank::Read { clear: false, asymmetric },
-            Rank::Proven { proof, unsplit, rom_sync, asymmetric, .. } => {
-                Rank::Proven { proof, unsplit, rom_sync, clear: false, asymmetric }
+            Rank::Read { asymmetric, peak, .. } => Rank::Read { clear: false, asymmetric, peak },
+            Rank::Proven { proof, unsplit, rom_sync, asymmetric, peak, .. } => {
+                Rank::Proven { proof, unsplit, rom_sync, clear: false, asymmetric, peak }
             }
             rank => rank,
         }
@@ -744,6 +745,7 @@ impl<'a> Unit<'a> {
                 f,
                 Finding::RawSignal { .. }
                     | Finding::MergedSync { .. }
+                    | Finding::FadeSlicer { .. }
                     | Finding::ShortLeader { .. }
                     | Finding::Overrun { .. }
                     | Finding::StrayZero { .. }
@@ -1052,13 +1054,14 @@ fn rank_of(d: &Decoded, i: usize, proof: Proof) -> Rank {
         rom_sync: !d.findings.contains(&Finding::MergedSync { block: i }),
         clear: true,
         asymmetric: asymmetric_of(d, i),
+        peak: peak_of(d, i),
     }
 }
 
 /// Where block `i` of `d`, a turbo loader's whose bytes carry no check that holds, sits on the
 /// `Rank` ladder.
 fn read_rank(d: &Decoded, i: usize) -> Rank {
-    Rank::Read { clear: true, asymmetric: asymmetric_of(d, i) }
+    Rank::Read { clear: true, asymmetric: asymmetric_of(d, i), peak: peak_of(d, i) }
 }
 
 /// Where block `i` of `d`, a turbo loader's, sits on the `Rank` ladder: by its own check where
@@ -1104,6 +1107,12 @@ fn asymmetric_of(d: &Decoded, i: usize) -> std::cmp::Reverse<usize> {
         })
         .unwrap_or(0);
     std::cmp::Reverse(asymmetric)
+}
+
+/// What breaks a tie at one rank for block `i` of `d` once the asymmetric halves agree: whether
+/// the peak slicer read it, over a reading by the fade slicer ([`Finding::FadeSlicer`]).
+fn peak_of(d: &Decoded, i: usize) -> bool {
+    !d.findings.contains(&Finding::FadeSlicer { block: i })
 }
 
 /// Whether the bits two readings of one block differ in say which is the tape's: block `i` of

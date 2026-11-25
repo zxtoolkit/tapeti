@@ -31,7 +31,7 @@ use tapeti_decode::entry::{decode_file, decode_pulses, tape_band, Channels, Deco
 use tapeti_decode::loaders::Loaders;
 use tapeti_decode::pulses::{of_blocks, Pulse};
 use tapeti_decode::readers::Channel;
-use tapeti_decode::waveform::edges::{detect_pulses, detect_pulses_each, Baseline};
+use tapeti_decode::waveform::edges::{detect_pulses, detect_pulses_sliced, Baseline, Slicer};
 use tapeti_decode::waveform::filter::Filter;
 
 const RATE: u32 = 44_100;
@@ -262,21 +262,21 @@ fn treble(microns: f64) -> Judged {
     judge(&spacing_loss(&render(&tape()), RATE, microns), &tape(), same(microns))
 }
 
-/// Spacing loss takes the short half-waves first. The tape reads whole to 10.5 µm; at 11 the
-/// header does not read, said lost, and the data block it would have asked for reads on its own.
-/// At 12 µm both blocks are kept as raw signal. A good deck keeps about 1 µm, a worn one a few, a
+/// Spacing loss takes the short half-waves first; from 11 µm the header reads only by the fade
+/// slicer, and so does the data block it then asks for. At 12 µm the header reads by neither
+/// slicer and both blocks are kept as raw signal. A good deck keeps about 1 µm, a worn one a few, a
 /// copy of a copy about 12.
-const TREBLE_WHOLE_UM: f64 = 10.5;
-const TREBLE_LOSS_UM: f64 = 11.0;
+const TREBLE_WHOLE_UM: f64 = 11.5;
+const TREBLE_LOSS_UM: f64 = 12.0;
 const TREBLE_GRID_UM: [f64; 16] =
     [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0];
 
 fn treble_lost() -> Judged {
-    (Outcome::Lost(vec![0], vec![Said::Lost]), Vec::new())
+    (Outcome::Lost(vec![0, 1], vec![Said::RawSignal]), Vec::new())
 }
 
 #[test]
-fn treble_loss_reads_whole_to_ten_and_a_half_microns() {
+fn treble_loss_reads_whole_to_eleven_and_a_half_microns() {
     holds(TREBLE_WHOLE_UM, TREBLE_LOSS_UM, treble_lost(), treble);
 }
 
@@ -316,18 +316,19 @@ fn filtered_treble(microns: f64) -> Judged {
 }
 
 /// The band-pass rings, merging the sync pair and the header's first 0 half into one pulse
-/// under the pilot window's top (`DECIDE`). The tape reads whole to 10.5 µm; at 11 the header's
-/// checksum fails, pulses beside it played as its pause. At 12 the header stays raw signal and the
-/// data block stops in its second byte, its rest kept as raw signal.
-const FILTERED_TREBLE_WHOLE_UM: f64 = 10.5;
-const FILTERED_TREBLE_LOSS_UM: f64 = 11.0;
+/// under the pilot window's top (`DECIDE`). The tape reads whole to 11.5 µm, from 11 by the fade
+/// slicer. At 12 neither block reads: a checksum fails, and the rest is kept as raw signal or said
+/// lost.
+const FILTERED_TREBLE_WHOLE_UM: f64 = 11.5;
+const FILTERED_TREBLE_LOSS_UM: f64 = 12.0;
 
 fn filtered_treble_lost() -> Judged {
-    (Outcome::Lost(vec![0], vec![Said::BadChecksum, Said::Collapsed]), Vec::new())
+    let said = vec![Said::BadChecksum, Said::RawSignal, Said::Collapsed, Said::Lost];
+    (Outcome::Lost(vec![0, 1], said), Vec::new())
 }
 
 #[test]
-fn treble_loss_through_the_band_pass_reads_whole_to_ten_and_a_half_microns() {
+fn treble_loss_through_the_band_pass_reads_whole_to_eleven_and_a_half_microns() {
     holds(FILTERED_TREBLE_WHOLE_UM, FILTERED_TREBLE_LOSS_UM, filtered_treble_lost(), filtered_treble);
 }
 
@@ -520,6 +521,62 @@ fn header_bits_at() -> usize {
     block_at(&tape(), 0) + ((8063.0 * 2168.0 + 667.0 + 735.0) * f64::from(RATE) / 3_500_000.0) as usize
 }
 
+/// The tape with its signal attenuated to `depth` of its level for `len` ms from sample `at`.
+fn attenuated(at: usize, len: f64, depth: f32) -> Judged {
+    judge(&dropout(&render(&tape()), at, ms(len), depth), &tape(), same(len))
+}
+
+/// A dropout that sinks the signal to a tenth for 20 ms rather than taking it away: the peak
+/// slicer, held up for 10 ms by the signal in front, cuts no edge in the first of it, and the
+/// block stops there; the fade slicer follows the level down. A header is read again by it as the
+/// block behind one is, since the ROM asks for a header by its flag, 19 bytes. A dip of 2 to
+/// 10 ms no envelope window follows, and the fade slicer cuts no edge at some of its lobes
+/// either: where each pair that holds one is a lost lobe's and read as its two bits, the block
+/// reads, as the data block does at 5 ms; the header at 5 ms is read by neither slicer (a known
+/// limit).
+#[test]
+fn a_header_attenuated_in_a_dropout_is_read_again_by_the_fade_slicer_as_the_block_behind_it_is() {
+    let (header, data) = (header_bits_at() + ms(20.0), bits_at(&tape(), 1) + ms(500.0));
+    for (k, at) in [header, data].into_iter().enumerate() {
+        assert_eq!(attenuated(at, 20.0, 0.1), WHOLE, "block {k}");
+    }
+    assert!(matches!(attenuated(header, 5.0, 0.1).0, Outcome::Lost(ref lost, _) if *lost == [0]));
+    assert_eq!(attenuated(data, 5.0, 0.1), WHOLE);
+}
+
+/// A dropout that sinks the data block's sync or its flag byte for 20 ms: the peak slicer
+/// reads no block there at all, and the header, which nothing then answers, is expected to have its block
+/// from where it ends, read by the fade slicer.
+#[test]
+fn a_block_attenuated_at_its_sync_is_read_by_the_fade_slicer_behind_its_header() {
+    let bits = bits_at(&tape(), 1);
+    for at in [bits - ms((667.0 + 735.0) / 3500.0), bits + ms(3.0)] {
+        assert_eq!(attenuated(at - ms(10.0), 20.0, 0.1), WHOLE);
+    }
+}
+
+/// A dropout that sinks the header's sync or its flag byte: the peak slicer reads no header,
+/// and the data block behind it is data no header asks for. The ROM's pilot in front of it, with
+/// bits behind it, is expected to have a header, read by the fade slicer and taken because the data block
+/// answers it. At 5 ms the fade slicer cuts no edge at some lobes, and the pairs that hold them
+/// are read as the two bits each lost lobe leaves. At 3 ms the sink is the in-block dip neither
+/// slicer follows (a known limit), and a hole at nothing takes the bits away by either slicer:
+/// the header is kept as raw signal, or said lost.
+#[test]
+fn a_header_attenuated_at_its_sync_is_read_by_the_fade_slicer_in_front_of_its_block() {
+    let sync = header_bits_at() - ms((667.0 + 735.0) / 3500.0);
+    let whole = [(sync, 20.0), (header_bits_at() + ms(3.0), 20.0), (sync, 10.0), (sync, 30.0), (sync, 5.0)];
+    for (at, len) in whole {
+        assert_eq!(attenuated(at - ms(len / 2.0), len, 0.1), WHOLE, "{at}, {len} ms");
+    }
+    let raw = (Outcome::Lost(vec![0], vec![Said::RawSignal]), Vec::new());
+    assert_eq!(attenuated(sync - ms(1.5), 3.0, 0.1), raw);
+    assert_eq!(
+        attenuated(sync - ms(10.0), 20.0, 0.0),
+        (Outcome::Lost(vec![0], vec![Said::Lost]), Vec::new())
+    );
+}
+
 // Fade.
 
 /// The tape with hiss 50 dB under it and its data block fading over its first second to `depth`
@@ -534,12 +591,13 @@ fn faded(depth: f32) -> Judged {
 }
 
 /// The edge detector's floor is a share of the loudest material within seconds, so a block that
-/// falls under it so soon after a loud one is taken for blank tape. It reads whole to 0.08; at
-/// 0.07 it plays as the header's pause, its pilot said among the pause's pulses but not that a
-/// block was lost, since its bits leave no edges. A quiet program on a collection tape can measure
-/// 0.07 of the loud ones around it, and plays as silence with a note.
-const FADE_WHOLE: f32 = 0.08;
-const FADE_LOSS: f32 = 0.07;
+/// falls under it so soon after a loud one is taken for blank tape. The fade slicer, which follows
+/// the level down, reads it to 0.04; at 0.03, 20 dB over the hiss, it plays as the header's
+/// pause, its pilot said among the pause's pulses but not that a block was lost, since its bits
+/// leave no edges. A quiet program on a collection tape can measure 0.07 of the loud ones around
+/// it.
+const FADE_WHOLE: f32 = 0.04;
+const FADE_LOSS: f32 = 0.03;
 const FADE_GRID: [f32; 14] = [0.5, 0.3, 0.2, 0.15, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02];
 
 fn fade_lost() -> Judged {
@@ -547,7 +605,7 @@ fn fade_lost() -> Judged {
 }
 
 #[test]
-fn a_block_fading_after_a_loud_one_reads_whole_to_eight_hundredths() {
+fn a_block_fading_after_a_loud_one_reads_whole_to_four_hundredths() {
     holds(FADE_WHOLE, FADE_LOSS, fade_lost(), faded);
 }
 
@@ -945,30 +1003,36 @@ fn off_speed_skewed(factor: f64, fall_us: f64) -> Judged {
 }
 
 /// A fall slowed by a time constant `τ` crosses zero late; every pair keeps its sum but the sync's first
-/// pulse and a block's last bit, which are read alone. From 3.5 ms a run of 0 bits loses its short lobes,
-/// from 4 ms the band-pass carries the tolerance, from 5 ms the tracked baseline, and further on the
-/// band-pass decode kept whole: the tape reads whole to a fall of 30 ms, a hundred times what a worn head
-/// gives; at 40 the header comes back with a bad checksum, the rest of it said lost, and the data block is
-/// not read. Played 17.6% slow, from 2 ms the pilot's long halves pass 3,644 T, where the ROM's sync loop
-/// runs out, and the tape reads every block at every fall up to the grid's last, 100 ms; at 2 and 3 ms a
-/// pause is off by more than 3%, the pilot's front lost to the pause in front. A rise and a fall that
-/// differ by a quarter of a millisecond are what one track of a worn head gives.
-const AZIMUTH_WHOLE_US: f64 = 30_000.0;
-const AZIMUTH_LOSS_US: f64 = 40_000.0;
-const SLOW_AZIMUTH_MOST_US: f64 = 100_000.0;
+/// pulse and a block's last bit, which are read alone. From 3.5 ms a run of 0 bits loses its short lobes
+/// and the fade slicer carries the tolerance, from 4 ms the band-pass, from 5 ms the tracked baseline, and
+/// further on the band-pass decode kept whole: the tape reads whole to a fall of 45 ms, two hundred times
+/// what a worn head gives; at 47.5 the header comes back with a bad checksum, the rest of it said lost, and
+/// the data block is not read. Played 17.6% slow, from 2 ms the pilot's long halves pass 3,644 T, where the
+/// ROM's sync loop runs out, and the fade slicer reads the header; it reads whole to a fall of 4,750 µs,
+/// at 5,000 the data block's pilot rises out of the header's pause late, and from 8 ms it reads whole
+/// again, to the grid's last, 100 ms. A rise and a fall that differ by a quarter of a millisecond are what
+/// one track of a worn head gives.
+const AZIMUTH_WHOLE_US: f64 = 45_000.0;
+const AZIMUTH_LOSS_US: f64 = 47_500.0;
+const SLOW_AZIMUTH_WHOLE_US: f64 = 4750.0;
+const SLOW_AZIMUTH_LOSS_US: f64 = 5000.0;
 
 fn azimuth_lost() -> Judged {
     (Outcome::Lost(vec![0, 1], vec![Said::BadChecksum, Said::RawSignal, Said::Lost]), Vec::new())
 }
 
+fn slow_azimuth_lost() -> Judged {
+    (Outcome::Pause, Vec::new())
+}
+
 #[test]
-fn a_late_kind_of_edge_reads_whole_to_30_ms() {
+fn a_late_kind_of_edge_reads_whole_to_45_ms() {
     holds(AZIMUTH_WHOLE_US, AZIMUTH_LOSS_US, azimuth_lost(), |t| off_speed_skewed(1.0, t));
 }
 
 #[test]
-fn a_late_kind_of_edge_on_a_slow_tape_reads_whole_to_100_ms() {
-    assert_eq!(off_speed_skewed(SLOW, SLOW_AZIMUTH_MOST_US), WHOLE);
+fn a_late_kind_of_edge_on_a_slow_tape_reads_whole_to_4750_us() {
+    holds(SLOW_AZIMUTH_WHOLE_US, SLOW_AZIMUTH_LOSS_US, slow_azimuth_lost(), |t| off_speed_skewed(SLOW, t));
 }
 
 #[test]
@@ -987,29 +1051,32 @@ fn azimuth_sweeps() {
         10_000.0,
         15_000.0,
         20_000.0,
+        30_000.0,
+        40_000.0,
         AZIMUTH_WHOLE_US,
         AZIMUTH_LOSS_US,
-        45_000.0,
-        47_500.0,
         100_000.0,
     ];
     sweep(&grid, AZIMUTH_WHOLE_US, AZIMUTH_LOSS_US, azimuth_lost(), |t| off_speed_skewed(1.0, t));
-    for t in [
+    let grid = [
         25.0,
         250.0,
         1000.0,
         2000.0,
         3000.0,
         4000.0,
-        4750.0,
-        5000.0,
+        SLOW_AZIMUTH_WHOLE_US,
+        SLOW_AZIMUTH_LOSS_US,
         8000.0,
         20_000.0,
         45_000.0,
-        SLOW_AZIMUTH_MOST_US,
-    ] {
-        let want = if t == 2000.0 || t == 3000.0 { (Outcome::Pause, Vec::new()) } else { WHOLE };
-        assert_eq!(off_speed_skewed(SLOW, t), want, "slow, {t} us");
+        100_000.0,
+    ];
+    sweep(&grid, SLOW_AZIMUTH_WHOLE_US, SLOW_AZIMUTH_LOSS_US, slow_azimuth_lost(), |t| {
+        off_speed_skewed(SLOW, t)
+    });
+    for t in [8000.0, 20_000.0, 45_000.0, 100_000.0] {
+        assert_eq!(off_speed_skewed(SLOW, t), WHOLE, "slow, {t} us");
     }
 }
 
@@ -1054,18 +1121,15 @@ fn dull_wandering(microns: f64, wander: f32) -> Judged {
 }
 
 /// Treble loss shrinks the short lobes and a wander lifts them off the zero line; the tracked baseline reads
-/// them about the signal's own centre. With a wander of 0.025 treble loss reads whole to 11 µm, half a micron
-/// past the bare tape (`blank_tape_takes_the_noise_floor_out_of_the_signal`); at 11.5 the header comes back
-/// from the tracked baseline with a bad checksum, the bits past its last whole byte played as its pause, and
-/// at 12 both blocks do, where the zero line reads no block at all. At 5 µm of treble loss the tracked
+/// them about the signal's own centre. A wander of 0.025 leaves the treble tolerance where it is
+/// (`blank_tape_takes_the_noise_floor_out_of_the_signal`), from 11 µm by the fade slicer; past it both
+/// blocks come back with bad checksums. At 5 µm of treble loss the tracked
 /// baseline reads whole to a wander of 0.9, where the zero line has read no block since 0.4; at 1.0 the
 /// tracked baseline's data block stops short, its filled-out checksum proving nothing, and the band-pass,
 /// which takes the 120 Hz wander out, reads whole to 1.1; at 1.2 neither block is read, the header's segment
 /// kept as raw signal. A worn deck's low end carries 10% of the level under 300 Hz on a tape that reads, 23%
 /// on one that does not.
 const WANDER: f32 = 0.025;
-const TREBLE_WANDER_WHOLE_UM: f64 = 11.0;
-const TREBLE_WANDER_LOSS_UM: f64 = 11.5;
 const WANDER_AT_UM: f64 = 5.0;
 const WANDER_WHOLE: f32 = 1.1;
 const WANDER_LOSS: f32 = 1.2;
@@ -1075,12 +1139,12 @@ fn wander_lost() -> Judged {
 }
 
 fn treble_wander_lost() -> Judged {
-    (Outcome::Lost(vec![0], vec![Said::BadChecksum, Said::Collapsed]), Vec::new())
+    (Outcome::Lost(vec![0, 1], vec![Said::BadChecksum, Said::Collapsed]), Vec::new())
 }
 
 #[test]
-fn treble_loss_with_baseline_wander_reads_whole_to_eleven_microns() {
-    holds(TREBLE_WANDER_WHOLE_UM, TREBLE_WANDER_LOSS_UM, treble_wander_lost(), |d| dull_wandering(d, WANDER));
+fn treble_loss_with_baseline_wander_reads_whole_to_eleven_and_a_half_microns() {
+    holds(TREBLE_WHOLE_UM, TREBLE_LOSS_UM, treble_wander_lost(), |d| dull_wandering(d, WANDER));
 }
 
 #[test]
@@ -1145,9 +1209,8 @@ fn on_blank_tape(secs: f64, defect: impl Fn(&[f32]) -> Vec<f32>) -> Judged {
 
 /// Every tolerance's tape holds 2.25 s of silence in 10.8 s; the edge detector measures the noise and
 /// its floor over the quietest seconds, the fifth of ten (`QUIET_SECONDS`), mostly signal on
-/// these tapes. Treble loss with a wander keeps its tolerance on any blank tape, whole at 11 µm
-/// with two seconds of it; alone, behind ten seconds of it, treble loss reads to 11 µm too, half a
-/// micron further than on the bare tape, and is lost at 11.5. Hiss, measured against the tape and not
+/// these tapes. Treble loss, alone and with a wander, keeps its tolerance on any blank tape: whole at
+/// 11.5 µm with two or ten seconds of it, lost at 12. Hiss, measured against the tape and not
 /// the blank tape too, reads whole to 8 dB; at 7 the data block's checksum fails on every line and
 /// through the band-pass. On the bare tape the band-pass decode, kept whole where the plain one
 /// reads no block from 7 dB, reads to 5; over blank tape the noise floor stands on the hiss alone,
@@ -1156,13 +1219,12 @@ fn on_blank_tape(secs: f64, defect: impl Fn(&[f32]) -> Vec<f32>) -> Judged {
 /// Whole, the last block's pause holds the blank tape behind it.
 #[test]
 fn blank_tape_takes_the_noise_floor_out_of_the_signal() {
-    let treble_wander = |x: &[f32]| hum(&spacing_loss(x, RATE, TREBLE_WANDER_WHOLE_UM), RATE, 120.0, WANDER);
+    let treble_wander = |x: &[f32]| hum(&spacing_loss(x, RATE, TREBLE_WHOLE_UM), RATE, 120.0, WANDER);
     assert_eq!(on_blank_tape(2.0, treble_wander), (Outcome::Pause, Vec::new()));
-    let dull = |um: f64| move |x: &[f32]| spacing_loss(x, RATE, um);
-    assert_eq!(on_blank_tape(10.0, dull(TREBLE_WANDER_WHOLE_UM)), (Outcome::Pause, Vec::new()));
+    assert_eq!(on_blank_tape(10.0, |x| spacing_loss(x, RATE, TREBLE_WHOLE_UM)), (Outcome::Pause, Vec::new()));
     assert_eq!(
-        on_blank_tape(10.0, dull(TREBLE_WANDER_LOSS_UM)),
-        (Outcome::Lost(vec![0], vec![Said::Lost]), Vec::new())
+        on_blank_tape(10.0, |x| spacing_loss(x, RATE, TREBLE_LOSS_UM)),
+        (Outcome::Lost(vec![0, 1], vec![Said::RawSignal, Said::Collapsed, Said::Lost]), Vec::new())
     );
     assert_eq!(on_blank_tape(10.0, |x| hiss_as_bare(x, 8)), (Outcome::Pause, Vec::new()));
     assert_eq!(
@@ -1327,7 +1389,7 @@ fn blank_tape_sweeps() {
 #[test]
 #[ignore]
 fn treble_and_wander_sweeps() {
-    sweep(&TREBLE_GRID_UM[..14], TREBLE_WANDER_WHOLE_UM, TREBLE_WANDER_LOSS_UM, treble_wander_lost(), |d| {
+    sweep(&TREBLE_GRID_UM[..14], TREBLE_WHOLE_UM, TREBLE_LOSS_UM, treble_wander_lost(), |d| {
         dull_wandering(d, WANDER)
     });
     let grid = [0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, WANDER_WHOLE, WANDER_LOSS, 1.5];
@@ -1633,24 +1695,24 @@ fn low_passed(hz: f64, db: Option<u32>) -> Judged {
 
 /// Three poles delay every crossing by their group delay, more for a long lobe than a short one, so the
 /// half-waves change width, which no baseline tracking undoes; but the pairs keep their sums to the
-/// threshold, and the tape reads whole down to a corner of 1,000 Hz. At 900 Hz the header comes back with a
-/// bad checksum, the bits past its last whole byte played as its pause; at 800 the data block stops short,
-/// and at 750 Hz both blocks come back with bad checksums, and the ROM loads neither at every phase. Under 20
-/// dB of hiss the narrowed lobes cross nearer the slicing level: whole to 1,400 Hz, and at 1,250 the data
-/// block's checksum fails. A deck's own roll-off lies past 10 kHz; a resampler's at 4 kHz.
-const LOW_PASS_WHOLE_HZ: f64 = 1000.0;
-const LOW_PASS_LOSS_HZ: f64 = 900.0;
+/// threshold, and the tape reads whole down to a corner of 800 Hz, the fade slicer reading the header at
+/// 900 Hz and the data block at 800. At 750 Hz the header's checksum fails and the data block does not
+/// read, and the ROM loads neither at every phase. Under 20 dB of hiss the narrowed lobes cross nearer the
+/// slicing level: whole to 1,400 Hz, and at 1,250 the data block's checksum fails. A deck's own roll-off
+/// lies past 10 kHz; a resampler's at 4 kHz.
+const LOW_PASS_WHOLE_HZ: f64 = 800.0;
+const LOW_PASS_LOSS_HZ: f64 = 750.0;
 const LOW_PASS_HISS_WHOLE_HZ: f64 = 1400.0;
 const LOW_PASS_HISS_LOSS_HZ: f64 = 1250.0;
 const LOW_PASS_GRID_HZ: [f64; 10] =
     [4000.0, 3000.0, 2000.0, 1500.0, 1400.0, 1250.0, 1000.0, 900.0, 800.0, 750.0];
 
 #[test]
-fn a_three_pole_low_pass_reads_whole_down_to_1000_hz() {
+fn a_three_pole_low_pass_reads_whole_down_to_800_hz() {
     holds(
         LOW_PASS_WHOLE_HZ,
         LOW_PASS_LOSS_HZ,
-        (Outcome::Lost(vec![0], vec![Said::BadChecksum, Said::Collapsed]), Vec::new()),
+        (Outcome::Lost(vec![0, 1], vec![Said::BadChecksum, Said::RawSignal, Said::Lost]), Vec::new()),
         |hz| low_passed(hz, None),
     );
     holds(
@@ -1664,7 +1726,7 @@ fn a_three_pole_low_pass_reads_whole_down_to_1000_hz() {
 #[test]
 #[ignore]
 fn low_pass_sweeps() {
-    let lost = (Outcome::Lost(vec![0], vec![Said::BadChecksum, Said::Collapsed]), Vec::new());
+    let lost = (Outcome::Lost(vec![0, 1], vec![Said::BadChecksum, Said::RawSignal, Said::Lost]), Vec::new());
     sweep(&LOW_PASS_GRID_HZ, LOW_PASS_WHOLE_HZ, LOW_PASS_LOSS_HZ, lost, |hz| low_passed(hz, None));
     let lost = (Outcome::Lost(vec![1], vec![Said::BadChecksum, Said::Collapsed]), Vec::new());
     sweep(&LOW_PASS_GRID_HZ[..6], LOW_PASS_HISS_WHOLE_HZ, LOW_PASS_HISS_LOSS_HZ, lost, |hz| {
@@ -1997,15 +2059,9 @@ fn a_wander_over_a_dull_tape_leaves_the_tracked_baselines_pulses_loud() {
             x.extend(vec![0.0f32; ms(dead)]);
             let x = hum(&spacing_loss(&hiss_under(&x, lvl, 40, 7), RATE, 5.0), RATE, 120.0, w);
             let quiet = |baseline| {
-                let mut each = detect_pulses_each(
-                    || x.iter().copied(),
-                    RATE,
-                    Filter::None,
-                    &[baseline],
-                    |_, p| std::ops::ControlFlow::Break(p),
-                )
-                .unwrap();
-                let p = each.pop().expect("one baseline asked for");
+                let p =
+                    detect_pulses_sliced(|| x.iter().copied(), RATE, Filter::None, baseline, Slicer::Peak)
+                        .unwrap();
                 let tape: Vec<_> = p.iter().filter(|q| (400.0..=2600.0).contains(&q.tstates)).collect();
                 tape.iter().filter(|q| q.quiet).count() as f64 / tape.len() as f64
             };

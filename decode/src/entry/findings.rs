@@ -99,6 +99,9 @@ pub enum Finding {
     /// The sync pair had merged into a half-wave beside it, or lay past the ROM's window, and the
     /// block was read where its bits are ([`crate::framing::DECIDE`]).
     MergedSync { block: usize },
+    /// The block was read again by a slicer that follows the signal's level down through a
+    /// dropout, where the first read stopped ([`edges::Slicer::Fade`]).
+    FadeSlicer { block: usize },
     /// The pilot tone in front held fewer pairs than the ROM locks on, and the block stands on
     /// its own proof ([`crate::framing::SHORT_LEADER_PAIRS`]). `checksum`: whether the block's
     /// proof says its checksum holds, as it stands once the decode is done (`say_checksums`).
@@ -169,6 +172,7 @@ macro_rules! block_of {
             | Finding::MergedSync { block }
             | Finding::FromChannel { block, .. }
             | Finding::FromBaseline { block, .. }
+            | Finding::FadeSlicer { block }
             | Finding::ShortLeader { block, .. }
             | Finding::Overrun { block }
             | Finding::Asymmetric { block, .. }
@@ -216,6 +220,7 @@ impl Finding {
             | Finding::TrackedBaseline
             | Finding::FromChannel { .. }
             | Finding::FromBaseline { .. }
+            | Finding::FadeSlicer { .. }
             | Finding::ShortLeader { .. }
             | Finding::Overrun { .. }
             | Finding::StrayZero { .. }
@@ -339,6 +344,9 @@ impl Finding {
             ),
             Finding::StrayZero { .. } => {
                 "A stray 0x00 byte behind the header, which a tape copier leaves, is left out.".into()
+            }
+            Finding::FadeSlicer { .. } => {
+                "The signal fades out for a moment; the block was read again following its level down.".into()
             }
             Finding::MergedSync { .. } => {
                 "The sync pulses are merged into the signal beside them or distorted; the bits are read where the block is.".into()

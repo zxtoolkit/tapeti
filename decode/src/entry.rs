@@ -15,7 +15,7 @@ use crate::combine::{checksum_holds, merge, Source};
 use crate::fallback::{
     bits_in, block_shaped, burst_behind, pilot_in_pieces, raw_signal, rom_pilot, signal, sort, Part,
 };
-use crate::framing::{Scheme, BYTE_PULSES, ROM};
+use crate::framing::{next_block, Scheme, BYTE_PULSES, ROM};
 use crate::loaders::{bleepload, dinaload, recognise, speedlock, Loader, Loaders, Signature};
 use crate::proof::{self, Proof};
 use crate::pulses::{from_runs, from_tstates, Pulse};
@@ -592,11 +592,8 @@ fn decode_channel(
 /// A worn tape's centre can wander further than its shrunken short half-waves swing, so the zero
 /// line never crosses and two bits merge into one, where the tracked baseline's lobes are each their own
 /// excursion; a wander that wide also leaves the zero line no pilot to lock on, so a decode of no
-/// block at all is not taken as whole and the tracked baseline is tried too. Nothing says beforehand
-/// which line reads best, so both are decoded and a block is kept from whichever proves it more
-/// surely; the tracked baseline is skipped only once the zero line's decode holds nothing but whole
-/// blocks and plain pauses, since neither the selection nor the merge could then take anything more
-/// from it.
+/// block at all is not taken as whole. Nothing says beforehand which line reads best, so both are
+/// decoded and a block is kept from whichever proves it more surely.
 fn decode_sound(
     sound: &Sound,
     loaders: Loaders,
@@ -626,40 +623,64 @@ fn decode_sound(
             }
         })
     };
-    let decodes = edges::detect_pulses_each(samples, sound.rate_hz, filter, &BASELINES, |_, pulses| {
-        if cancel.load(Ordering::Relaxed) {
-            return ControlFlow::Break(Err(DecodeError::Cancelled));
-        }
-        let from = edges_done() + blocks_done.get();
-        blocks_done.set(blocks_done.get() + per_axis);
-        let mut each = |p: Progress| {
-            most.set(most.get().max(p.blocks));
-            (report.borrow_mut())(Progress { blocks: most.get(), ..p });
-        };
-        let got = in_window(pulses).and_then(|p| {
-            decode_pulses_from(&p, sound.rate_hz, loaders, &mut each, cancel, (from, from + per_axis))
-        });
-        let whole = got.as_ref().is_ok_and(|d| {
-            !d.blocks.is_empty()
-                && !d.findings.iter().any(|f| {
-                    matches!(
-                        f,
-                        Finding::BadChecksum { .. }
-                            | Finding::Short { .. }
-                            | Finding::PartialFinalByte { .. }
-                            | Finding::RawSignal { .. }
-                            | Finding::Collapsed { .. }
-                            | Finding::Lost { .. }
-                    )
-                })
-        });
-        if whole {
-            ControlFlow::Break(got)
-        } else {
-            ControlFlow::Continue(got)
-        }
-    })
-    .map_err(ImportError::Filter)?;
+    let decodes =
+        edges::detect_pulses_each(samples, sound.rate_hz, filter, &BASELINES, |baseline, pulses| {
+            if cancel.load(Ordering::Relaxed) {
+                return ControlFlow::Break(Err(DecodeError::Cancelled));
+            }
+            let from = edges_done() + blocks_done.get();
+            blocks_done.set(blocks_done.get() + per_axis);
+            let mut each = |p: Progress| {
+                most.set(most.get().max(p.blocks));
+                (report.borrow_mut())(Progress { blocks: most.get(), ..p });
+            };
+            let got = in_window(pulses).and_then(|p| {
+                let read = decode_pulses_from(
+                    &p,
+                    sound.rate_hz,
+                    loaders,
+                    &mut each,
+                    cancel,
+                    (from, from + per_axis),
+                )?;
+                // On either line, a block a header asks for that does not read whole is read again
+                // by the fade slicer (`read_faded`).
+                let faded = || {
+                    let fade_pulses = edges::detect_pulses_sliced(
+                        samples,
+                        sound.rate_hz,
+                        filter,
+                        baseline,
+                        edges::Slicer::Fade,
+                    );
+                    in_window(fade_pulses.map_err(ImportError::Filter)?)
+                };
+                read_faded(read, &p, faded, sound.rate_hz, loaders, cancel)
+            });
+            // The tracked baseline is skipped only once the zero line's decode holds nothing but
+            // whole blocks and plain pauses, since neither the selection nor the merge could then
+            // take anything more from it.
+            let whole = got.as_ref().is_ok_and(|d| {
+                !d.blocks.is_empty()
+                    && !d.findings.iter().any(|f| {
+                        matches!(
+                            f,
+                            Finding::BadChecksum { .. }
+                                | Finding::Short { .. }
+                                | Finding::PartialFinalByte { .. }
+                                | Finding::RawSignal { .. }
+                                | Finding::Collapsed { .. }
+                                | Finding::Lost { .. }
+                        )
+                    })
+            });
+            if whole {
+                ControlFlow::Break(got)
+            } else {
+                ControlFlow::Continue(got)
+            }
+        })
+        .map_err(ImportError::Filter)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(DecodeError::Cancelled);
     }
@@ -669,6 +690,228 @@ fn decode_sound(
     }
     progress(Progress { pulses_read: 0, pulses: 0, blocks: most.get(), done: 1.0 });
     Ok(kept)
+}
+
+/// `read`, the decode of the `peak_pulses`, with each block expected to hold bytes it does not
+/// (`unanswered`) read again from the fade slicer's pulses ([`edges::Slicer::Fade`]), which `faded`
+/// cuts when one is expected.
+///
+/// A dropout narrower than the peak slicer's window leaves no edge across it, so the block ends
+/// there and the bytes are not in those pulses at all. Each answer's segment, from its pilot to
+/// where its bits stop, takes the fade slicer's pulses in place of the peak slicer's and the whole
+/// is decoded again, so the pauses and blocks around it are read as ever
+/// ([`Finding::FadeSlicer`]).
+fn read_faded(
+    read: Decoded,
+    peak_pulses: &[Pulse],
+    faded: impl FnOnce() -> Result<Vec<Pulse>, DecodeError>,
+    grid_hz: u32,
+    loaders: Loaders,
+    cancel: &AtomicBool,
+) -> Result<Decoded, DecodeError> {
+    let to_t = f64::from(TSTATES_PER_SEC) / f64::from(grid_hz);
+    let end_of = |p: &Pulse| p.start + p.tstates / to_t;
+    let (mut faded, mut fade_pulses) = (Some(faded), Vec::new());
+    // Each answer: its bytes and the segment it takes, in order.
+    let mut answers: Vec<(Vec<u8>, f64, f64)> = Vec::new();
+    // The expected already looked for, by where and how much: what is still expected is asked again
+    // of each new decode, and the passes end once none answers something new, since each answer
+    // takes a segment no other has taken.
+    let mut asked: Vec<(u64, usize)> = Vec::new();
+    let (mut kept, mut merged_now): (Decoded, Option<Vec<Pulse>>) = (read, None);
+    loop {
+        let heard = merged_now.as_deref().unwrap_or(peak_pulses);
+        let expected: Vec<Expected> = unanswered(&kept, heard)
+            .into_iter()
+            .filter(|o| !asked.contains(&(o.from.to_bits(), o.want)))
+            .collect();
+        if expected.is_empty() {
+            return Ok(kept);
+        }
+        if let Some(cut) = faded.take() {
+            fade_pulses = cut()?;
+        }
+        let start_at =
+            |i: usize| fade_pulses.get(i).map_or_else(|| fade_pulses.last().map_or(0.0, end_of), |p| p.start);
+        let mut found = Vec::new();
+        for Expected { had, from: look, until, want, behind } in expected {
+            asked.push((look.to_bits(), want));
+            let Some(at) = fade_pulses.iter().position(|p| p.start >= look) else { continue };
+            let Some(b) = next_block(&fade_pulses, at, Some(want), &ROM, cancel) else { continue };
+            // From the run the leader locked on: a pilot's front before a break in it is the
+            // peak slicer's to read, the fade slicer only where the block was lost.
+            let (from, to) = (start_at(b.tone), start_at(b.bits_end));
+            // A block stands only where its checksum is good in the fade slicer's read at the length
+            // asked, never as the peak slicer's read filled out with 0x00 bytes, which keeps the
+            // checksum too.
+            let zeros_behind =
+                b.data.starts_with(had) && b.data[had.len().min(b.data.len())..].iter().all(|&d| d == 0);
+            // A header expected by its flag answers as a header in every field; a block behind one, as
+            // the block it asks for: not with a byte a lower-arming slicer reads past the block's end.
+            let answers_it = b.used_bits == 8
+                && match behind {
+                    Some(_) => proof::between(None, &b.data, behind) >= Proof::Answer && to <= until,
+                    None if had.first() == Some(&0x00) && want == proof::HEADER_LEN => {
+                        proof::of(&b.data) == Proof::Header
+                    }
+                    None => proof::answering(&b.data, want) == Proof::Answer,
+                };
+            let free = |a: &(Vec<u8>, f64, f64)| a.2 <= from || to <= a.1;
+            if answers_it && !zeros_behind && from < until && answers.iter().chain(&found).all(free) {
+                found.push((b.data, from, to));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DecodeError::Cancelled);
+        }
+        if found.is_empty() {
+            return Ok(kept);
+        }
+        let mut all = answers.clone();
+        all.extend(found);
+        all.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // The peak slicer's pulses up to each segment, the fade slicer's inside it, the pulse that runs
+        // across either end cut there.
+        let mut merged = Vec::with_capacity(peak_pulses.len());
+        let mut rest = peak_pulses;
+        for (_, from, to) in &all {
+            let before = rest.partition_point(|p| p.start < *from);
+            merged.extend_from_slice(&rest[..before]);
+            if let Some(last) = merged.last_mut().filter(|p| end_of(p) > *from) {
+                last.tstates = (from - last.start) * to_t;
+            }
+            merged.extend(fade_pulses.iter().filter(|p| p.start >= *from && p.start < *to));
+            rest = &rest[before..];
+            let after = rest.partition_point(|p| p.start < *to);
+            if let Some(across) = after.checked_sub(1).map(|k| rest[k]).filter(|p| end_of(p) > *to) {
+                merged.push(Pulse {
+                    tstates: (end_of(&across) - to) * to_t,
+                    start: *to,
+                    quiet: across.quiet,
+                });
+            }
+            rest = &rest[after..];
+        }
+        merged.extend_from_slice(rest);
+        let mut again = decode_pulses_from(&merged, grid_hz, loaders, &mut |_| {}, cancel, (0.0, 1.0))?;
+        merged_now = Some(merged);
+        for (data, from, to) in &all {
+            let found = (0..again.blocks.len()).find(|&i| {
+                matches!(&again.blocks[i].body, Body::Standard { data: d, .. } if d == data)
+                    && again.extents[i].start < *to
+                    && *from < again.extents[i].end
+            });
+            // Read again from the same pulses, the answer is there; where it is not, nothing
+            // stands.
+            let Some(block) = found else { return Ok(kept) };
+            again.findings.push(Finding::FadeSlicer { block });
+        }
+        answers = all;
+        kept = again;
+    }
+}
+
+/// A block a decode expects (`unanswered`).
+struct Expected<'a> {
+    /// The bytes read in its place.
+    had: &'a [u8],
+    /// Where to look for it from.
+    from: f64,
+    /// Before where its pilot must start.
+    until: f64,
+    /// The length expected.
+    want: usize,
+    /// For a header expected in front of a block, that block, which must answer it.
+    behind: Option<&'a [u8]>,
+}
+
+/// The blocks of `d` expected to hold bytes they do not, in order: the block a ROM header asks
+/// for, a header under its flag that its fields do not prove, and a header in front of a block of
+/// data no header asks for, by `pulses`, the ones `d` was read from.
+fn unanswered<'a>(d: &'a Decoded, pulses: &[Pulse]) -> Vec<Expected<'a>> {
+    // A header and what answers it are standard blocks; a turbo loader's block is expected nothing of
+    // by its bytes.
+    let image = proof::standard;
+    let mut expected = Vec::new();
+    for (i, b) in d.blocks.iter().enumerate() {
+        let Some(data) = image(b) else { continue };
+        let extent = d.extents[i];
+        // A block under the header's flag `0x00` that is no header its fields prove is expected to
+        // hold a header's 19 bytes, which the ROM asks for by that flag.
+        if data.first() == Some(&0x00) && d.proof_of(i, proof::of(data)) < Proof::Header {
+            expected.push(Expected {
+                had: data,
+                from: extent.start,
+                until: extent.end,
+                want: proof::HEADER_LEN,
+                behind: None,
+            });
+        }
+        // A header is expected in front of a block under the data flag `0xFF` that no header asks
+        // for, where a block did not read in front of it. The ROM loads such a block behind its header,
+        // and a dropout at the header's sync or flag leaves the peak slicer no block to expect it of.
+        if data.first() == Some(&0xFF) && d.proof_of(i, proof::at(&d.blocks, i)) == Proof::Verified {
+            let front = i.checked_sub(1);
+            // The lead-in before it holds a ROM pilot with bits behind ([`Finding::Lost`]).
+            let lost = d
+                .findings
+                .iter()
+                .any(|f| matches!(f, Finding::Lost { block, what: Loss::Pilot, .. } if *block == front));
+            // Or the pulses show that the raw signal before it does, whether or not a finding names it.
+            let raw = front
+                .filter(|&k| matches!(d.blocks[k].body, Body::Csw { .. } | Body::Direct { .. }))
+                .is_some_and(|k| {
+                    let e = d.extents[k];
+                    let held = &pulses[pulses.partition_point(|p| p.start < e.start)
+                        ..pulses.partition_point(|p| p.start < e.signal_end)];
+                    rom_pilot(held).is_some_and(|pilot| burst_behind(held, pilot))
+                });
+            if lost || raw {
+                let from = match front {
+                    Some(k) if raw => d.extents[k].start,
+                    Some(k) => d.extents[k].signal_end,
+                    None => 0.0,
+                };
+                // Nothing says how long the lost block was, so only a header the block behind it
+                // answers is taken ([`proof::between`]), which a chance checksum is not.
+                expected.push(Expected {
+                    had: &[],
+                    from,
+                    until: extent.start,
+                    want: proof::HEADER_LEN,
+                    behind: Some(data),
+                });
+            }
+        }
+        // Behind a ROM header, the block it asks for, from where the header's signal ends.
+        let Some(want) = proof::asks(data) else { continue };
+        let from = extent.signal_end;
+        match (i + 1..d.blocks.len()).find(|&j| image(&d.blocks[j]).is_some()) {
+            // To the end of the next block of bytes, which does not answer it ([`proof::answering`])
+            // whatever lies between.
+            Some(leg) => {
+                let data = image(&d.blocks[leg]).expect("found by its bytes");
+                if d.proof_of(leg, proof::answering(data, want)) != Proof::Answer {
+                    expected.push(Expected {
+                        had: data,
+                        from,
+                        until: d.extents[leg].end,
+                        want,
+                        behind: None,
+                    });
+                }
+            }
+            // Or to the end of the recording: a block whose pilot or sync a dropout took was read as
+            // nothing.
+            None => expected.push(Expected { had: &[], from, until: f64::INFINITY, want, behind: None }),
+        }
+    }
+    // A block behind a header can be expected twice, as the header's answer and by its own flag: the
+    // header's request, the one the ROM loads it by, comes first, and an answer to it leaves no
+    // room for the second.
+    expected.sort_by(|a, b| a.from.total_cmp(&b.from));
+    expected.dedup_by(|b, a| a.from == b.from);
+    expected
 }
 
 /// The T-states a pause opens with: TZX plays one as 1 ms at the level the block left, then low.

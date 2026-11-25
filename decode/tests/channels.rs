@@ -450,8 +450,12 @@ fn at_one_rank_a_block_read_through_fewer_asymmetric_halves_outranks_the_other()
     let got = combined(&through(&a, 0, None), &[(Source::Channel(Channel::Left), &through(&out, 1, None))]);
     assert_eq!(datas(&got.blocks), datas(&a));
     assert!(got.findings.is_empty(), "{:?}", got.findings);
-    // Fewer, not none.
+    // Fewer, not none; and over a reading by the peak slicer.
     let got = combined(&through(&out, 2, None), &[(Source::Channel(Channel::Left), &through(&a, 1, None))]);
+    assert_eq!(datas(&got.blocks), datas(&a));
+    let faded = Some(Finding::FadeSlicer { block: 1 });
+    let got =
+        combined(&through(&out, 1, None), &[(Source::Baseline(Baseline::Tracked), &through(&a, 0, faded))]);
     assert_eq!(datas(&got.blocks), datas(&a));
 }
 
