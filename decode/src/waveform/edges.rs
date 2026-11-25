@@ -156,14 +156,14 @@ const FADE_BLOCK_MS: f64 = 0.5;
 /// The fade slicer's minimum level as a share of the peak slicer's ([`MIN_LEVEL_FRAC`]).
 ///
 /// The minimum level must come down with the envelope, or the slicing level does not follow a
-/// dropout at all. From above, it must stay under a dropout's lobes, a share under 1.2 (0.06 of the
-/// level over 0.05); at 1.5 such a block is not read again. From below, the median lets go of a
-/// block at once, so the minimum level meets the DC blocker's residue behind its last half-wave,
-/// 0.0124 of the scale behind a ROM pilot: a share under 0.25 cuts that residue into an edge, bits
-/// out of silence that can answer a header asking a byte too many with a 0x00 no checksum catches.
-/// Half is chosen between, and it is not tied to the recording's quiet level, since a dropout is
-/// local.
-const FADE_MIN_LEVEL_SPAN: f32 = 0.5;
+/// dropout at all. From above, it must stay under the weakest lobes a dropout leaves: a block whose
+/// level sinks to 0.012 for 12.4 ms is not read again from 0.35, and lobes at 0.0186 of the scale
+/// stand under the minimum level from 0.372. From below, the median lets go of a block at once, so
+/// the minimum level meets the DC blocker's residue behind its last half-wave, 0.0124 of the scale
+/// behind a ROM pilot: a share under 0.25 cuts that residue into an edge, bits out of silence that
+/// can answer a header asking a byte too many with a 0x00 no checksum catches. 0.3 is chosen
+/// between, and it is not tied to the recording's quiet level, since a dropout is local.
+const FADE_MIN_LEVEL_SPAN: f32 = 0.3;
 
 /// The data slicer: what the level the comparator arms at follows.
 ///

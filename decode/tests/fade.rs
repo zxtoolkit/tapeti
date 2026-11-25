@@ -126,6 +126,18 @@ fn a_block_a_dropout_ended_is_read_again_by_the_fade_slicer() {
 }
 
 #[test]
+fn a_block_whose_level_sinks_to_a_hundredth_is_read_again_by_the_fade_slicer() {
+    // The fade slicer's median follows the dropout down, so inside it the minimum level is the
+    // level in force; from 0.35 of the peak slicer's share it stands over these lobes.
+    let (x, data) = faded(0.012);
+    assert!(!peak_slicer(&x).contains(&data), "test construction: the dropout ends the peak slicer's read");
+    let got = decode(&x);
+    assert!(datas(&got).contains(&data), "{:?}", got.findings);
+    assert!(got.findings.contains(&Finding::FadeSlicer { block: 1 }), "{:?}", got.findings);
+    assert!(!got.findings.iter().any(Finding::is_problem), "{:?}", got.findings);
+}
+
+#[test]
 fn a_header_read_by_the_fade_slicer_asks_for_its_block_there_too() {
     let (x, header, data) = faded_twice(0.06, 0.06);
     let read = peak_slicer(&x);
@@ -175,8 +187,8 @@ fn the_fade_block_holds_a_lobes_peak() {
 
 #[test]
 fn the_fade_floor_lies_over_a_blocks_residue() {
-    // The DC blocker leaves a residue behind the pilot's last lobe that a minimum level at a quarter of
-    // the peak slicer's cuts into an edge; at half it is none.
+    // The DC blocker leaves a residue behind the pilot's last lobe that a minimum level under a quarter
+    // of the peak slicer's cuts into an edge (from 0.24); at 0.3 it is none.
     assert_eq!(fade_edges(&pilot(0.0)), 800);
 }
 

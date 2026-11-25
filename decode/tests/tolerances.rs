@@ -592,12 +592,12 @@ fn faded(depth: f32) -> Judged {
 
 /// The edge detector's floor is a share of the loudest material within seconds, so a block that
 /// falls under it so soon after a loud one is taken for blank tape. The fade slicer, which follows
-/// the level down, reads it to 0.04; at 0.03, 20 dB over the hiss, it plays as the header's
-/// pause, its pilot said among the pause's pulses but not that a block was lost, since its bits
-/// leave no edges. A quiet program on a collection tape can measure 0.07 of the loud ones around
-/// it.
-const FADE_WHOLE: f32 = 0.04;
-const FADE_LOSS: f32 = 0.03;
+/// the level down, reads it to 0.03 (0.022 on a finer grid); at 0.02, 16 dB over the hiss, it plays
+/// as the header's pause, its pilot said among the pause's pulses but not that a block was lost,
+/// since its bits leave no edges. A quiet program on a collection tape can measure 0.07 of the loud
+/// ones around it.
+const FADE_WHOLE: f32 = 0.03;
+const FADE_LOSS: f32 = 0.02;
 const FADE_GRID: [f32; 14] = [0.5, 0.3, 0.2, 0.15, 0.12, 0.1, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02];
 
 fn fade_lost() -> Judged {
@@ -605,7 +605,7 @@ fn fade_lost() -> Judged {
 }
 
 #[test]
-fn a_block_fading_after_a_loud_one_reads_whole_to_four_hundredths() {
+fn a_block_fading_after_a_loud_one_reads_whole_to_three_hundredths() {
     holds(FADE_WHOLE, FADE_LOSS, fade_lost(), faded);
 }
 
@@ -1004,16 +1004,17 @@ fn off_speed_skewed(factor: f64, fall_us: f64) -> Judged {
 
 /// A fall slowed by a time constant `τ` crosses zero late; every pair keeps its sum but the sync's first
 /// pulse and a block's last bit, which are read alone. From 3.5 ms a run of 0 bits loses its short lobes
-/// and the fade slicer carries the tolerance, from 4 ms the band-pass, from 5 ms the tracked baseline, and
-/// further on the band-pass decode kept whole: the tape reads whole to a fall of 45 ms, two hundred times
-/// what a worn head gives; at 47.5 the header comes back with a bad checksum, the rest of it said lost, and
-/// the data block is not read. Played 17.6% slow, from 2 ms the pilot's long halves pass 3,644 T, where the
-/// ROM's sync loop runs out, and the fade slicer reads the header; it reads whole to a fall of 4,750 µs,
-/// at 5,000 the data block's pilot rises out of the header's pause late, and from 8 ms it reads whole
-/// again, to the grid's last, 100 ms. A rise and a fall that differ by a quarter of a millisecond are what
-/// one track of a worn head gives.
+/// and the fade slicer carries the tolerance, from 4.5 ms the band-pass, from 5 ms the tracked baseline,
+/// and further on the band-pass decode kept whole: the tape reads whole to a fall of 45 ms, two hundred
+/// times what a worn head gives; at 47.5 the header comes back with a bad checksum, the rest of it said
+/// lost, and the data block is not read. A rise and a fall that differ by a quarter of a millisecond are
+/// what one track of a worn head gives.
 const AZIMUTH_WHOLE_US: f64 = 45_000.0;
 const AZIMUTH_LOSS_US: f64 = 47_500.0;
+/// Played 17.6% slow, from 2 ms the pilot's long halves pass 3,644 T, where the ROM's sync loop runs out,
+/// and the fade slicer reads the header; it reads whole to a fall of 4,750 µs, at 5,000 the data block's
+/// pilot rises out of the header's pause late, and from 8 ms it reads whole again, to the grid's last,
+/// 100 ms.
 const SLOW_AZIMUTH_WHOLE_US: f64 = 4750.0;
 const SLOW_AZIMUTH_LOSS_US: f64 = 5000.0;
 
@@ -1043,8 +1044,8 @@ fn azimuth_sweeps() {
         500.0,
         1000.0,
         2000.0,
-        3000.0,
-        4000.0,
+        2500.0,
+        4500.0,
         5000.0,
         6000.0,
         8000.0,
@@ -1058,6 +1059,12 @@ fn azimuth_sweeps() {
         100_000.0,
     ];
     sweep(&grid, AZIMUTH_WHOLE_US, AZIMUTH_LOSS_US, azimuth_lost(), |t| off_speed_skewed(1.0, t));
+    // From 3 to 4.25 ms the fade slicer reads both blocks on the zero line and locks on the data block's
+    // pilot about 33 ms late, its first pulses said collapsed into the header's pause, which comes out
+    // 3.3 to 3.8% long, the bytes right; from 4.5 ms the band-pass reads the data block, the pause whole.
+    for t in [3000.0, 3500.0, 4000.0] {
+        assert_eq!(off_speed_skewed(1.0, t), (Outcome::Pause, Vec::new()), "{t} us");
+    }
     let grid = [
         25.0,
         250.0,
