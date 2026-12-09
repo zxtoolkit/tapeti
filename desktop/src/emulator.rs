@@ -104,16 +104,13 @@ pub fn sanitize(name: &str) -> String {
 }
 
 fn is_executable(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        p.is_file() && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
     }
     #[cfg(not(unix))]
-    true
+    p.is_file()
 }
 
 /// Directories to search for a program. GUI apps on macOS start with a minimal PATH, so the
